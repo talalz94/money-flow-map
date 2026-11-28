@@ -16,7 +16,7 @@ from pathlib import Path
 import aiohttp
 
 from . import SCHEMA_ID, __version__, clock, config as cfgmod, fed as fedmod, flow, history, narrative, stats
-from .connectors.base import Unauthorized
+from .connectors.base import PollConnector, Unauthorized
 from .news import NewsBook
 from .series import DXY, Derived, Instrument, StablecoinShare, Stitched, isnum
 
@@ -121,6 +121,10 @@ class Engine:
         self._backfill_task: asyncio.Task | None = None
         self._backfill_wake: asyncio.Event | None = None
         self._feed_waiters: set[asyncio.Event] = set()   # retries that a recovered feed cuts short
+        self._empty_answers: dict[str, tuple[float, int]] = {}   # instrument -> (its gap, answers without it)
+        self._ice_until: dict[str, float] = {}      # grid -> the end of ICE's DXY's last bar (10 minutes late)
+        self._ice_seen = 0.0                        # ...as of that answer
+        self._ice_tried = False                     # the last back-fill attempt asked ICE (not Yahoo's FX)
         self._save_lock = threading.Lock()  # one cache save at a time (they run in worker threads)
         self._daily_lock = asyncio.Lock()   # one daily download at a time (the half-hourly check, a pick's)
         self.resumes = 0
@@ -141,6 +145,8 @@ class Engine:
         self.stock_meta: dict = {"at": None, "universe": 0, "missing": []}
         self._stocks: dict[str, dict] = {}       # perpetual -> {"inst", "ticker", "picked_at", "ready", "owned"}
         self._stock_years: dict = {}             # perpetual -> its daily closes (series.Daily), kept once dropped
+        self._year_checked: set[str] = set()     # ...downloaded (a year, or all there is: a recent listing)
+        self._stock_book = None                  # the latest screen's book: the 1M screen runs again with it
         self._eased: dict[tuple, float] = {}     # (window, perpetual) -> the screen run at which its move eased
         self.build()
 
@@ -280,29 +286,10 @@ class Engine:
 
     def on_stock_screen(self, book, now: float, missing=()) -> None:
         """A fresh screen of the universe: rank each window, start live data for new picks."""
-        from . import stocks
-        sc, slots = self.stock_cfg, self.stock_slots()
-        z_min, score_min = float(sc.get("z_min", 2.0)), float(sc.get("score_min", 2.5))
         prev = self.stock_screen
-        res = {}
+        self._stock_book = book
         years = self._year_sigmas(now)
-        for tf in stats.TIMEFRAMES:
-            exact = self._node_reads(tf, now)
-            sig = years if tf == "1m" else None
-            r = stocks.screen(book, tf, now, z_min, score_min, slots, exact=exact, sigma=sig)
-            # stocks the map still reads (picked lately) among the best: on its numbers too, or a
-            # borderline one went in and out of the slot at every screen with unchanged prices
-            near = [s["symbol"] for s in r["top"] if s["symbol"] in self._stocks and s["symbol"] not in exact]
-            more = self._node_reads(tf, now, syms=near) if near else {}
-            if more:
-                r = stocks.screen(book, tf, now, z_min, score_min, slots, exact={**exact, **more}, sigma=sig)
-            # a shown pick whose history still has a sleep's gap is held, not dropped on hourly bars
-            # alone (it was, for good: once off the slot it was never re-read on the map)
-            held = [dict(p, held=True) for p in (prev.get(tf) or {}).get("picks", [])
-                    if p["symbol"] not in {q["symbol"] for q in r["picks"]} and self._has_holes(p["symbol"])]
-            if held and len(r["picks"]) < slots:
-                r = dict(r, picks=r["picks"] + held[:slots - len(r["picks"])])
-            res[tf] = r
+        res = {tf: self._screen_tf(book, tf, now, prev, years) for tf in stats.TIMEFRAMES}
         if clock.day_roll(now) < clock.day_roll(self.clock.now()):
             # a scan begun before 17:00 ended after it: its TODAY is the old session's; screen again
             res["today"] = dict(res["today"], picks=[], top=[], rolled=True)
@@ -314,8 +301,111 @@ class Engine:
         for r in res.values():
             for p in r["picks"]:
                 self._want_stock(p["symbol"], p["ticker"], now)
+            for sym, ticker in r.get("pending", []):
+                self._want_year(sym, ticker, now)
         self._prune_stocks(now)
         if any(before[tf] != [p["symbol"] for p in res[tf]["picks"]] for tf in res):
+            self._cache.clear()
+
+    def _screen_tf(self, book, tf: str, now: float, prev: dict, years: dict) -> dict:
+        """One window's screen. 1M ranks a stock on its year of daily closes: one whose year is not in
+        yet is not picked but "pending" (its year fetched, the screen run again once it is in). Picked on
+        hourly bars alone, a 1M pick was shown for up to 5 minutes before the next screen ranked it on
+        its year (z +1.86, under the rule, in the review's case)."""
+        from . import stocks
+        sc, slots = self.stock_cfg, self.stock_slots()
+        z_min, score_min = float(sc.get("z_min", 2.0)), float(sc.get("score_min", 2.5))
+        exact = self._node_reads(tf, now)
+        sig = years if tf == "1m" else None
+        known = set(years) | self._year_checked if tf == "1m" else None
+        r = stocks.screen(book, tf, now, z_min, score_min, slots, exact=exact, sigma=sig, known=known)
+        # stocks the map still reads (picked lately) among the best: on its numbers too, or a
+        # borderline one went in and out of the slot at every screen with unchanged prices
+        near = [s["symbol"] for s in r["top"] if s["symbol"] in self._stocks and s["symbol"] not in exact]
+        more = self._node_reads(tf, now, syms=near) if near else {}
+        if more:
+            r = stocks.screen(book, tf, now, z_min, score_min, slots, exact={**exact, **more}, sigma=sig, known=known)
+        # a shown pick whose history still has a sleep's gap is held, not dropped on hourly bars
+        # alone (it was, for good: once off the slot it was never re-read on the map)
+        held = [dict(p, held=True) for p in (prev.get(tf) or {}).get("picks", [])
+                if p["symbol"] not in {q["symbol"] for q in r["picks"]} and self._has_holes(p["symbol"])]
+        if held and len(r["picks"]) < slots:
+            r = dict(r, picks=r["picks"] + held[:slots - len(r["picks"])])
+        return r
+
+    def _want_year(self, sym: str, ticker: str, now: float) -> None:
+        """A 1M candidate ranked on hourly bars alone: its year of daily closes first (daily.json, then the
+        days since), and the 1M screen again as soon as it is in. Its 5-minute history and live feed wait
+        until it is picked on its year (it may never be: downloaded first, they were spent for nothing)."""
+        ent = self._stocks.get(sym)
+        if ent is not None:                         # read already (a pick, kept, or a candidate): its year
+            self._stock_years[sym] = ent["inst"].daily      # comes with it (_start_stock), or is asked again
+            if ent.get("year_only") and sym not in self._year_checked:
+                self._spawn(self._fetch_year(sym, ent["inst"]), f"year:{sym}")
+            return
+        key = f"binance_fut:{sym}"
+        inst = self.instruments.get(key)
+        owned = inst is None
+        if owned:                                   # (not on the map until it is picked)
+            inst = Instrument(key, "binance_fut", sym, "24/7", volume=True, label=ticker)
+            inst.extra["field"] = "index"
+            inst.calendar = "us_equity"             # a US stock: σ from NYSE trading days, like the screen
+        self._stocks[sym] = {"inst": inst, "ticker": ticker, "picked_at": now, "owned": owned, "ready": False,
+                             "year_only": True}
+        self._stock_years[sym] = inst.daily
+        self._spawn(self._fetch_year(sym, inst), f"year:{sym}")
+
+    async def _fetch_year(self, sym: str, inst: Instrument) -> None:
+        """A stock's year of daily closes: from daily.json, then the days since (a year the first time);
+        a pending 1M candidate is screened again as soon as it is in."""
+        if not inst.daily.rows:
+            history.load_daily(self.cache_dir, [inst], self.clock.now())
+        self._year_in(sym)                          # from daily.json: ranked on it before any download
+        if await self.seed_daily(only=[inst]):
+            self._year_checked.add(sym)
+        self._year_in(sym)
+
+    def _year_in(self, sym: str) -> None:
+        """A pending 1M candidate's year of daily closes is in (or all there is): the 1M screen again."""
+        r = self.stock_screen.get("1m") or {}
+        if sym not in {s for s, _ in r.get("pending", [])}:
+            return
+        now = self.clock.now()
+        years = self._year_sigmas(now)
+        if (sym not in years and sym not in self._year_checked) or self._stock_book is None:
+            return
+        new = self._screen_tf(self._stock_book, "1m", now, self.stock_screen, years)
+        before = [p["symbol"] for p in r.get("picks", [])]
+        self.stock_screen = dict(self.stock_screen, **{"1m": new})
+        self._eased = {k: v for k, v in self._eased.items() if k[0] != "1m"}
+        for p in new["picks"]:
+            self._want_stock(p["symbol"], p["ticker"], now)
+        for s, ticker in new.get("pending", []):
+            self._want_year(s, ticker, now)
+        if before != [p["symbol"] for p in new["picks"]]:
+            self._cache.clear()
+
+    def _confirm_picks(self, sym: str) -> None:
+        """A stock just read (its history in): each window that picked it on hourly bars is screened again
+        on the node's own numbers before it is shown. The hourly σ differs from the node's (by up to a
+        quarter on some days: section 11), and a pick whose node z was under the rule was shown as the
+        most unusual move until the next screen, 5 minutes later."""
+        book = self._stock_book
+        tfs = [tf for tf, r in self.stock_screen.items() if any(p["symbol"] == sym for p in (r or {}).get("picks", []))]
+        if book is None or not tfs:
+            return
+        now = self.clock.now()
+        years = self._year_sigmas(now)
+        before = {tf: [p["symbol"] for p in self.stock_screen[tf]["picks"]] for tf in tfs}
+        new = {tf: self._screen_tf(book, tf, now, self.stock_screen, years) for tf in tfs}
+        self.stock_screen = dict(self.stock_screen, **new)
+        self._eased = {k: v for k, v in self._eased.items() if k[0] not in tfs}
+        for r in new.values():
+            for p in r["picks"]:
+                self._want_stock(p["symbol"], p["ticker"], now)
+            for s, ticker in r.get("pending", []):
+                self._want_year(s, ticker, now)
+        if any(before[tf] != [p["symbol"] for p in new[tf]["picks"]] for tf in tfs):
             self._cache.clear()
 
     def _year_sigmas(self, now: float) -> dict:
@@ -366,6 +456,13 @@ class Engine:
 
     def _want_stock(self, sym: str, ticker: str, now: float) -> None:
         ent = self._stocks.get(sym)
+        if ent is not None and ent.pop("year_only", False):
+            # a 1M candidate picked on its year: on the map now, its history and live feed started
+            if ent["owned"]:
+                self.instruments.setdefault(ent["inst"].key, ent["inst"])
+                self._spawn(self._start_stock(sym), f"stock:{sym}")
+            else:
+                ent["ready"] = True
         if ent is None:
             key = f"binance_fut:{sym}"
             owned = key not in self.instruments            # a configured node may already read it
@@ -402,8 +499,9 @@ class Engine:
         # its year of daily closes (1M's σ) as saved, then the days since, now: left to the half-hourly
         # check, a 1M pick was judged on the 30-day fallback for up to half an hour after each pick (its
         # saved year was never read back), dropped when its year came, and picked again 2 h later
-        history.load_daily(self.cache_dir, [inst], now)
-        self._spawn(self.seed_daily(only=[inst]), f"daily:{sym}")
+        if not inst.daily.rows:                     # (a 1M candidate's came first)
+            history.load_daily(self.cache_dir, [inst], now)
+        self._spawn(self._fetch_year(sym, inst), f"daily:{sym}")
         delay = self.STOCK_RETRY_FIRST
         while self._stocks.get(sym) is ent:         # dropped (or picked anew, by another task): stop
             if await self._load_stock(sym, ent):
@@ -434,6 +532,7 @@ class Engine:
             ent["ready"] = True
             ent.pop("retry_in_s", None)
             self._cache.clear()
+            self._confirm_picks(sym)
             log.info("notable stock %s: history loaded, live feed on", ent["ticker"])
             return True
         except Exception as e:  # noqa: BLE001
@@ -546,6 +645,9 @@ class Engine:
             note = "The large-cap screen has not run yet (it starts once the map's history is loaded)."
         elif res.get("rolled"):
             note = "A new session began at 17:00 New York: the large-cap screen is running again."
+        elif not res.get("picks") and res.get("pending"):
+            note = (f"Checking {', '.join(t for _, t in res['pending'])} against a year of daily closes before "
+                    f"showing it: the month's move is ranked on the year, as its node reads 1M.")
         elif not res.get("picks"):
             note = (f"No large-cap stock stands out: none of {res.get('screened', 0)} moved |z| ≥ {rule['z_min']:g} "
                     f"with a score ≥ {rule['score_min']:g}.")
@@ -571,7 +673,7 @@ class Engine:
                "IBIT", "ETHA", "NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "TSLA", "COIN", "MSTR"}
         for i in self.instruments.values():
             out.add(i.symbol.replace("USDT", "").upper())
-        out |= {e["ticker"] for e in self._stocks.values()}       # the notable stock(s) of the moment
+        out |= {e["ticker"] for e in self._stocks.values() if not e.get("year_only")}   # the notable stock(s)
         return out
 
     def on_vix(self, d: dict) -> None:
@@ -789,6 +891,38 @@ class Engine:
             finally:
                 st["done"] += len(alp_insts)
 
+        async def fx_legs(d) -> bool:
+            """A back-fill of the dollar's FX legs from Yahoo's quotes of the same pairs, over their gap only,
+            and the dollar over it from them: True when every leg's gap came in. (ICE's DXY is 10 minutes
+            late and came with 60 days each time: a short outage's minutes were unknown for good.) Not
+            over FX's shut hours: the dollar holds ICE's close there (hold_close)."""
+            gapped = [(leg, min(h for h in leg.holes.values() if h is not None)) for leg in d.inputs
+                      if any(h is not None for h in leg.holes.values())]
+            if not gapped:
+                return False
+            since = min(g for _, g in gapped)
+            if now - since > 4 * 86400 or any(not clock.market_open(d.hours, t) for t in range(int(since), int(now), 300)):
+                return False
+            try:
+                for leg, gap in gapped:
+                    sym = leg.symbol.split(":")[-1].replace("_", "") + "=X"        # OANDA:EUR_USD -> EURUSD=X
+                    start = (int(gap // 300) - 1) * 300            # (from the 5-minute step before the gap)
+                    rows1 = await pollers.yahoo_fx(self.ctx.session, sym, "1m", start, now)
+                    if not rows1:
+                        return False
+                    # the 5-minute closes from the 1-minute bars (one request a pair): whole steps only
+                    end5 = int((rows1[-1][0] + 60) // 300) * 300
+                    rows5 = sorted({int(t // 300) * 300: c for t, c in rows1 if t < end5}.items())
+                    if rows5:
+                        leg.seed("g5", rows5, end5, since=start)
+                    leg.seed("g1", rows1, rows1[-1][0] + 60, since=start)
+            except Exception as e:  # noqa: BLE001 - ICE's DXY then, as before
+                log.info("history %s: Yahoo FX: %s (ICE's DXY instead)", d.key, self.keys.redact(e)[:160])
+                return False
+            d.rebuild(now, since=since)
+            st["ok"].extend(leg.key for leg, _ in gapped)
+            return True
+
         async def yahoo_dxy():
             if not cfgmod.connector_enabled(self.cfg, "yahoo"):
                 return
@@ -798,9 +932,16 @@ class Engine:
                 h = s.cfg.get("history") or {}
                 if h.get("source") != "yahoo":
                     continue
+                if only is not None and await fx_legs(s.inst):
+                    continue
+                self._ice_tried = True
                 legs = [i.key for i in s.inst.inputs]
+                # a back-fill for the legs' recent gap asks for 5 sessions, not 60 (each FX gap downloaded
+                # ICE's 60 days of 5-minute bars again)
+                gaps = [g for i in s.inst.inputs for g in i.holes.values() if g is not None]
+                rng = "5d" if only is not None and gaps and now - min(gaps) < 4 * 86400 else "60d"
                 try:
-                    rows = await pollers.yahoo_chart(self.ctx.session, h["symbol"], "5m", "60d", now=now)
+                    rows = await pollers.yahoo_chart(self.ctx.session, h["symbol"], "5m", rng, now=now)
                     rows1 = await pollers.yahoo_chart(self.ctx.session, h["symbol"], "1m", "1d", now=now)
                     d = s.inst
                     # ICE's DXY arrives 10 minutes late: seed only up to its last bar, never carry it
@@ -813,13 +954,20 @@ class Engine:
                         d.hold_close(self.clock.now())    # ICE's close over the shut hours since
                     d.extra["history_source"] = f"ICE DXY via Yahoo ({h['symbol']}), 5-minute"
                     # the FX legs have no history of their own: ICE's DXY over their gap fills the
-                    # dollar, so their holes are done once it covers them
+                    # dollar, so their holes are done once it covers them. ICE is about 10 minutes late:
+                    # what of the gap lies past its last bar (the feed still down, or back since) stays the
+                    # dollar's gap, for a later attempt. Cleared at once, the dollar's last minutes of an
+                    # FX outage stayed unknown for good, and with the feed still down each new minute
+                    # started a back-fill of its own (60 an hour)
                     span = {"g5": (rows[0][0], rows[-1][0] + 300) if rows else None,
                             "g1": (rows1[0][0], rows1[-1][0] + 60) if rows1 else None}
+                    for g, sp in span.items():
+                        if sp is not None:
+                            self._ice_until[g], self._ice_seen = sp[1], self.clock.now()
                     for leg in d.inputs:
                         for g, hole in list(leg.holes.items()):
                             if hole is not None and span[g] and span[g][0] <= hole < span[g][1]:
-                                leg.holes[g] = None
+                                leg.holes[g] = leg.missing_from(g, span[g][1])
                     st["ok"].extend(legs)
                 except Exception as e:  # noqa: BLE001
                     st["errors"].append(f"yahoo {h.get('symbol')}: {e}"[:200])
@@ -996,16 +1144,22 @@ class Engine:
         taken on the event loop: the loop adds and drops picked stocks meanwhile, and iterating the
         live dict from the thread raised "dictionary changed size during iteration". One save at a
         time: two at once (housekeeping and a back-fill) wrote the same temporary files."""
-        threads = 1
-        if insts is None:
-            # (the final save) what the next start loads first: a window close gives the save about
-            # 4.5 s; the FX legs' and Coinbase's files are read only by tools/replay_flows.py. Several
-            # files at once (SAVE_THREADS), started in that order. (The saves every 10 minutes run in a
-            # worker thread, one file at a time: nothing waits for them.)
-            insts = sorted(self.instruments.values(), key=lambda i: i.source not in HISTORY_SOURCES)
-            threads = SAVE_THREADS
-        n = 0
+        threads, whole = 1, insts is not None and len(insts) == len(self.instruments)
         with self._save_lock:
+            if insts is None:
+                # (the final save: a window close gives it about 4.5 s, a busy PC took up to 1.5 s to
+                # write every file) what changed since each instrument's cache file was written goes to
+                # this process's journal: one small file. Written whole only an instrument without a
+                # file of this format yet, the files the next start loads first (the FX legs' and
+                # Coinbase's are read only by tools/replay_flows.py), several at once (SAVE_THREADS).
+                insts = sorted(self.instruments.values(), key=lambda i: i.source not in HISTORY_SOURCES)
+                threads = SAVE_THREADS
+                try:
+                    self._journal([i for i in insts if i._cache_gen is not None])
+                    insts = [i for i in insts if i._cache_gen is None]
+                except OSError as e:
+                    log.warning("cache journal: %s (writing every file)", e)
+            n, failed = 0, False
             if threads > 1 and len(insts) > 1:
                 with ThreadPoolExecutor(min(threads, len(insts)), thread_name_prefix="save") as ex:
                     done = [(i, ex.submit(history.save, self.cache_dir, i)) for i in insts]
@@ -1015,8 +1169,48 @@ class Engine:
                 try:
                     n += f.result() if f is not None else history.save(self.cache_dir, i)
                 except OSError as e:
+                    failed = True
                     log.warning("cache %s: %s", i.key, e)
+            if whole and not failed:
+                # every instrument's file is newer than what the journals hold of it
+                history.clean_journals(self.cache_dir, {i.key for i in insts})
         log.debug("cached %d instruments", n)
+
+    def _journal(self, insts) -> int:
+        """What changed in `insts` since their cache files or their last entries were written, as one
+        line of this process's journal (under _save_lock). Returns the bytes written."""
+        entries, undo = {}, []
+        for i in insts:
+            got = history.journal_entry(i)
+            if got is not None:
+                entries[i.key], u = got
+                undo.append(u)
+        try:
+            return history.append_journal(self.cache_dir, entries, self.clock.now())
+        except OSError:
+            for u in undo:
+                u()
+            raise
+
+    def flush_journal(self, insts: list | None = None) -> int:
+        """Each minute, what changed since the last save or entry, to the journal (in a worker thread):
+        a forced end (the process killed, a crash, a power cut) loses about a minute, not the 10 since
+        the last full save. An instrument with data but no cache file of this format yet (a stream's
+        first minutes after the start's save, a stock picked since) gets its file first: there is
+        nothing to make its entries against, and a forced end lost it whole."""
+        insts = list(self.instruments.values()) if insts is None else insts
+        with self._save_lock:
+            for i in insts:
+                if i._cache_gen is None and i.g5.last_k is not None:
+                    try:
+                        history.save(self.cache_dir, i)
+                    except OSError as e:
+                        log.warning("cache %s: %s", i.key, e)
+            return self._journal(insts)
+
+    async def _flush_journal_off_loop(self) -> None:
+        insts = list(self.instruments.values())
+        await asyncio.get_running_loop().run_in_executor(None, self.flush_journal, insts)
 
     async def _save_cache_off_loop(self) -> None:
         """save_cache in a worker thread (writing every file on the loop stalled ticks, streams and
@@ -1066,12 +1260,14 @@ class Engine:
         download fills the gap, and whose REST fallback tells a refused stream from the network down:
         not an FX leg (Finnhub refusing a second copy's stream from the start would make every minute
         a gap, each back-filled from ICE's dollar)."""
-        if source not in HISTORY_SOURCES:
+        if source not in HISTORY_SOURCES and not (source == "finnhub" and cfgmod.connector_enabled(self.cfg, "yahoo")):
             return False
         for name in self.FEEDS.get(source, (source,)):
             c = self.connectors.get(name)
             if c is None or getattr(c, "auth_failed", False):
                 continue
+            if source == "finnhub" and getattr(c, "refused_until", 0.0) > self.clock.now():
+                continue        # refused (another copy holds the key's one stream): no feed, carried
             avail = getattr(c, "available", None)
             if not callable(avail) or avail()[0]:
                 return True
@@ -1551,6 +1747,7 @@ class Engine:
         delay = 60.0
         first = True
         while True:
+            t_try = self.clock.now()
             try:
                 await self.seed_history(incremental=not first)
             except Exception as e:  # noqa: BLE001
@@ -1560,11 +1757,42 @@ class Engine:
             missing = self._without_history()
             if self.seed_state.get("state") == "done" and not self.seed_state.get("errors") and not missing:
                 return
+            if self.seed_state.get("errors") and self._heard_since(t_try) is False:
+                # nothing heard since it began: the network is down. Retried once a feed is heard again,
+                # at once (on the back-off the retries failed at once all along an outage)
+                self.seed_state["retry_in_s"] = None
+                log.info("history incomplete, the network down: retrying once a feed is heard again")
+                await self._network_back(t_try)
+                delay = 60.0
+                continue
             self.seed_state["retry_in_s"] = delay
             log.info("history incomplete (%d errors, %d instruments without history): retrying in %.0f s",
                      len(self.seed_state.get("errors") or []), len(missing), delay)
             await asyncio.sleep(delay)
             delay = min(900.0, delay * 2)
+
+    NET_POLL_S = 2.0                        # how often a paused retry looks whether the network is back
+    NET_WAIT_MAX = 4 * 3600.0               # ...and how long at most (in case nothing ever reports)
+
+    def _heard_since(self, t: float) -> bool | None:
+        """Has the network been heard from since `t`: a message of any stream, or a poll answered (not a
+        cached value applied at a poller's start)? None: no connector to tell (then nothing pauses)."""
+        told = False
+        for c in self.connectors.values():
+            h = getattr(c, "health", None)
+            if h is None:
+                continue
+            told = True
+            u = h.last_ok if isinstance(c, PollConnector) else h.last_msg
+            if u is not None and u >= t:
+                return True
+        return False if told else None
+
+    async def _network_back(self, since: float) -> None:
+        """Wait until the network is heard from again after `since` (four hours at most)."""
+        t_end = self.clock.now() + self.NET_WAIT_MAX
+        while self._heard_since(since) is False and self.clock.now() < t_end:
+            await asyncio.sleep(self.NET_POLL_S)
 
     def _without_history(self) -> list[str]:
         """The instruments still without their history, for the start-up retries: none at all, or a
@@ -1603,13 +1831,14 @@ class Engine:
     # the cache saved every 10 minutes (was 30): a final save cut short (a window close on a busy PC:
     # Windows allows it about 4.5 s) leaves the files it did not reach at most this old
     SAVE_EVERY = 600.0
+    JOURNAL_EVERY = 60.0                    # ...and what changed since, to the journal each minute
 
     async def _housekeeping(self):
         """Sleep/resume detection (wall clock jumps), NTP re-sync, periodic cache saves. An error in
         one round is logged and the next round runs: nothing supervises this task, and one failed
         save once ended wake detection, back-fills, hole checks, NTP and saves for the whole run."""
         last_sync = time.time()
-        last_save = time.time()
+        last_save = last_journal = time.time()
         last_error = 0.0
         while True:
             before = time.time()
@@ -1621,8 +1850,11 @@ class Engine:
                     last_sync = time.time()
                     await self.clock.sync()
                 if time.time() - last_save > self.SAVE_EVERY:
-                    last_save = time.time()
+                    last_save = last_journal = time.time()
                     await self._save_cache_off_loop()
+                elif time.time() - last_journal > self.JOURNAL_EVERY:
+                    last_journal = time.time()
+                    await self._flush_journal_off_loop()
             except Exception:  # noqa: BLE001 - whatever it was, the next round still runs
                 if time.time() - last_error > 600:          # (a fault every 5 s logs once per 10 min)
                     last_error = time.time()
@@ -1652,6 +1884,7 @@ class Engine:
     # ── back-fill: what a sleep or a network outage left empty ──────────────────────────────
     BACKFILL_SETTLE = 10.0                  # let the network come back first
     BACKFILL_FIRST, BACKFILL_MAX = 30.0, 900.0
+    GIVE_UP_AFTER = 3                       # answers without the gap's data before it is given up
 
     @staticmethod
     def _through_closed(inst: Instrument, end: float, now: float) -> float:
@@ -1767,6 +2000,8 @@ class Engine:
                 st = {"reason": reason, "attempt": attempt, "since": clock.iso(since), "missing": sorted(todo)}
                 self.backfill_state = st
                 self._backfill_wake.clear()         # a "feeds are back" from now on counts (also mid-download)
+                ice_before = min(self._ice_until.values()) if self._ice_until else None
+                t_try, self._ice_tried = self.clock.now(), False
                 try:
                     # only what has holes, each from its own first hole: one stock's 35-day-old gap
                     # once re-downloaded 35 days of every instrument (Binance's half budget, twice)
@@ -1781,9 +2016,25 @@ class Engine:
                     log.info("history gap since %s back-filled (%s, attempt %d)", clock.iso(since), reason, attempt)
                     return
                 failed = set(st.get("failed") or [])
+                # ICE's DXY moved on since the last answer: an FX leg's gap past its last bar is still to
+                # come (ICE is about 10 minutes late). One that stopped (a holiday of its own) answers no more
+                ice = min(self._ice_until.values()) if self._ice_until and self._ice_tried else None
+                ice_moving = ice is not None and (ice_before is None or ice > ice_before)
                 for key in [k for k in left if k in todo and k not in failed and left[k] <= todo[k]]:
-                    # asked, answered, and the same gap still empty: the exchange has no data there.
-                    # (A hole that appeared during the download was not asked for: next attempt.)
+                    # asked, answered, and the same gap still empty: after three such answers (the
+                    # back-off's 30 s, 1 and 2 minutes apart) the exchange has no data there. Given up
+                    # at the first, an answer that missed one ETF once (the venue's) left its session
+                    # unknown for good, and with the network back after the close its night too: 1H
+                    # unknown all evening, all weekend after a Friday. (A hole that appeared during the
+                    # download was not asked for: next attempt.)
+                    if ice_moving and left[key] >= ice and self._dxy_of(self.instruments[key]) is not None:
+                        continue        # an FX leg's gap ICE (10 minutes late) has not reached: no answer yet
+                    gap, n = self._empty_answers.get(key, (None, 0))
+                    n = n + 1 if gap == left[key] else 1
+                    if n < self.GIVE_UP_AFTER:
+                        self._empty_answers[key] = (left[key], n)
+                        continue
+                    self._empty_answers.pop(key, None)
                     log.info("history %s: no exchange data for the gap since %s; left empty", key, clock.iso(left[key]))
                     inst = self.instruments[key]
                     inst.holes = {g: None for g in inst.holes}
@@ -1791,15 +2042,36 @@ class Engine:
                     self.backfill_state = {"state": "done", "reason": reason, "attempts": attempt,
                                            "finished": clock.iso(self.clock.now())}
                     return
-                st.update(state="retrying", retry_in_s=delay)
+                if st.get("failed") and self._heard_since(t_try) is False:
+                    # nothing heard since this attempt began: the network is down. No more attempts until
+                    # a feed is heard again, then one at once (on the back-off they failed at once all
+                    # along an outage: a start offline from 9:15 to 16:30 New York, 59 requests)
+                    st.update(state="waiting for the network", retry_in_s=None)
+                    await self._network_back(t_try)
+                    await asyncio.sleep(self.BACKFILL_SETTLE)
+                    delay = self.BACKFILL_FIRST
+                    continue
+                wait, left = delay, self.holes()
+                fx = [h for k, h in left.items() if ice is not None and h >= ice and self._dxy_of(self.instruments[k]) is not None]
+                if fx and len(fx) == len(left):
+                    # only FX legs' gaps past ICE's last bar: asked again once ICE (as late as it was at
+                    # the last answer, about 10 minutes) has their start, not before
+                    lag = self._ice_seen - ice
+                    wait = min(self.BACKFILL_MAX, max(delay, min(fx) + lag + 60 - self.clock.now()))
+                st.update(state="retrying", retry_in_s=wait)
                 log.warning("history gap since %s not back-filled yet (%d instruments, e.g. %s): retrying in %.0f s",
-                            clock.iso(since), len(left), (st.get("errors") or ["?"])[0][:120], delay)
+                            clock.iso(since), len(left), (st.get("errors") or ["?"])[0][:120], wait)
+                woke = False
                 try:
-                    await asyncio.wait_for(self._backfill_wake.wait(), timeout=delay)
+                    await asyncio.wait_for(self._backfill_wake.wait(), timeout=wait)
                     await asyncio.sleep(self.BACKFILL_SETTLE)   # the feeds just came back: let them settle
+                    woke = True
                 except asyncio.TimeoutError:
                     pass
-                delay = min(self.BACKFILL_MAX, delay * 2)
+                # the feeds came back: the back-off starts again. (Grown to 15 minutes over an outage, an
+                # answer just after it that missed one ETF waited that long for the next one, its TODAY
+                # read on the price from before the outage meanwhile.)
+                delay = self.BACKFILL_FIRST if woke else min(self.BACKFILL_MAX, delay * 2)
         finally:
             self._backfill_wake = None
 

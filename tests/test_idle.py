@@ -544,3 +544,76 @@ def test_a_held_console_write_holds_no_lock_of_pythons_stdio():
         writer.close()
     import os
     assert b"".join(got) == ("history cache saved in 0.4 s" + os.linesep).encode()   # (a line's end as the stream's own)
+
+
+_RM_APP = """
+import asyncio, logging, sys
+sys.path.insert(0, {root!r})
+logging.basicConfig(level=logging.INFO, stream=sys.stdout)
+from moneyflow import cli, config as cfgmod
+from moneyflow.engine import Engine
+from moneyflow.keys import KeyStore
+
+
+async def start(self):
+    return None
+
+
+def save_cache(self, insts=None):
+    with open({marker!r}, "w") as f:
+        f.write("saved")
+Engine.start, Engine.save_cache = start, save_cache
+cfg = cfgmod.load(paths=[], overrides={{"general": {{"data_dir": {data!r}}},
+                                       "server": {{"port": {port}, "idle_shutdown_minutes": 0}}}})
+asyncio.run(cli.serve(cfg, KeyStore(), dashboard=False, open_browser=False))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' Restart Manager")
+def test_windows_ends_a_copy_as_at_a_logoff_and_its_cache_is_saved_first(tmp_path):
+    """The end-session sequence sent by Windows itself, not posted by the test, and no one logged off:
+    the Restart Manager (what installers use to close a program that holds a file) is asked to shut down
+    a copy of the service in a process of its own (a console of its own, hidden), registered by its id
+    and start time alone. The copy hears the session's end, saves its cache first, and Windows ends it."""
+    import ctypes
+    import subprocess
+    from ctypes import wintypes
+    from pathlib import Path
+    port, marker = _free_port(), tmp_path / "saved.txt"
+    app = tmp_path / "app.py"
+    app.write_text(_RM_APP.format(root=str(Path(__file__).resolve().parents[1]), marker=str(marker),
+                                  data=str(tmp_path / "data"), port=port), encoding="utf-8")
+    out = open(tmp_path / "out.txt", "wb")
+    proc = subprocess.Popen([sys.executable, str(app)], stdout=out, stderr=subprocess.STDOUT,
+                            creationflags=0x08000000)                                    # CREATE_NO_WINDOW
+    try:
+        t0 = time.monotonic()
+        while _port_free(port) and time.monotonic() - t0 < 30 and proc.poll() is None:
+            time.sleep(0.2)                                   # the copy is serving
+        assert not _port_free(port)
+        time.sleep(1.0)                                       # (its session window is up by then)
+
+        class UniqueProcess(ctypes.Structure):
+            _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+        k32, rm = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("rstrtmgr")
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(0x1000, False, proc.pid)         # PROCESS_QUERY_LIMITED_INFORMATION
+        times = [wintypes.FILETIME() for _ in range(4)]
+        assert k32.GetProcessTimes(h, *(ctypes.byref(t) for t in times))
+        k32.CloseHandle(h)
+        session, key = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+        assert rm.RmStartSession(ctypes.byref(session), 0, key) == 0
+        try:
+            target = UniqueProcess(proc.pid, times[0])
+            assert rm.RmRegisterResources(session, 0, None, 1, ctypes.byref(target), 0, None) == 0
+            assert rm.RmShutdown(session, 0, None) == 0       # asked, not forced
+        finally:
+            rm.RmEndSession(session)
+        proc.wait(30)
+        out.close()
+        said = (tmp_path / "out.txt").read_text(encoding="utf-8", errors="replace")
+        assert marker.read_text() == "saved" and "Windows is ending the session" in said, said[-600:]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        out.close()

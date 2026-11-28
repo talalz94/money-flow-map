@@ -394,8 +394,18 @@ async def yahoo_chart(session, symbol: str, interval: str = "5m", rng: str = "60
                       now: float | None = None) -> list[tuple[float, float]]:
     """Unofficial Yahoo chart API (personal use) -> [(bar_start_ts, close)] for CLOSED bars: closed by
     `now`, the caller's NTP-corrected clock (the PC's own can be a day off)."""
+    return await _chart(session, symbol, interval, {"interval": interval, "range": rng}, now)
+
+
+async def yahoo_fx(session, symbol: str, interval: str, start: float, now: float) -> list[tuple[float, float]]:
+    """Yahoo's quotes of an FX pair (EURUSD=X ...) from `start` to `now` only, closed bars: the dollar's
+    FX legs over a gap (ICE's DXY is 10 minutes late, and 60 days of it each time)."""
+    return await _chart(session, symbol, interval, {"interval": interval, "period1": int(start), "period2": int(now)}, now)
+
+
+async def _chart(session, symbol: str, interval: str, params: dict, now: float | None) -> list[tuple[float, float]]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-    async with session.get(url, params={"interval": interval, "range": rng},
+    async with session.get(url, params=params,
                            headers={"User-Agent": BROWSER_UA}, timeout=aiohttp.ClientTimeout(total=30)) as r:
         if r.status != 200:
             raise RuntimeError(f"Yahoo chart {symbol}: HTTP {r.status}")

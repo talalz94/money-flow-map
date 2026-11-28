@@ -226,7 +226,8 @@ Each component is in σ units, clipped to ±4. Weights are in the config (`[risk
 ### 3.6 Special series
 - **US Dollar (DXY).** `50.14348112 · EURUSD^−0.576 · USDJPY^0.136 · GBPUSD^−0.119 · USDCAD^0.091 · USDSEK^0.042 · USDCHF^0.036`, computed on every OANDA tick from Finnhub.
   - **Validated live:** over 16 minutes and 323 timestamp-matched quotes, the computed value minus ICE's DXY (via Yahoo, 10 min delayed) was **mean +0.0007, sd 0.0024, max 0.011**, at a DXY of about 103.9.
-  - The history comes from ICE's DXY itself.
+  - The history comes from ICE's DXY itself; a gap in the legs (an outage) is filled from Yahoo's
+    quotes of the six pairs, and the dollar over it from them (section 9).
 - **Stablecoins (cash in crypto).** The share of total crypto market cap held in USD stablecoins:
   `S / (S + NS₀ · B(t)/B₀)`.
   - `S` is the supply from DefiLlama. `NS₀` is the non-stable cap from CoinGecko.
@@ -369,6 +370,12 @@ source) it falls back to the last 30 days' roll-to-roll moves from the 5-minute 
   Left to the half-hourly check, a 1M pick was judged on the 30-day fallback for up to half an hour
   after each pick (its saved year was never read back), and when its year came it could drop out of
   the slot, to be picked again 2 hours later.
+- **1M ranks a stock on its year of daily closes**, as its node reads 1M. A stock that stands out on
+  hourly bars alone is not shown: its year is fetched at once (`daily.json` first, then one request;
+  not its 35-day history, nor its live feed) and the 1M screen runs again as soon as it is in;
+  meanwhile the slot says it is being checked. A recent listing with less than a year is ranked on
+  what there is. (A pick made on hourly bars before its year was known showed for up to 5 minutes:
+  in the review's case one whose year said z +1.86, under the rule of 2.)
 - **Measured on real data** (27 Nov 2026, keyless: Binance, Yahoo): σ_1M against the RMS of the
   year's actual 30-day moves, from the same daily closes:
 
@@ -475,9 +482,17 @@ Pakistan) with the clock corrected by NTP. Measured on 24 Nov 2026; marketing cl
 > over any that correct by more; a correction over a day counts only when no reply is within a day,
 > and then only where another server agrees (a PC clock days off is corrected; a lone reply 1024
 > weeks off is not, nor two that agree on it beside a good one). Of the replies that agree (within
-> 0.5 s of their median), the shortest round trip wins. Every reply from one box that intercepts NTP
-> (all of them days off and agreeing) cannot be told from a PC clock days off, and is followed. A
-> server's "kiss-of-death" (zero timestamps, when many copies start at once) once set the clock 127
+> 0.5 s of their median), the shortest round trip wins. Every sync also asks an independent time over
+> HTTPS, at the same moment: Binance's server time (`api.binance.com/api/v3/time`, its market-data
+> API, no key, a host the app asks anyway; milliseconds, else the answer's Date header, also that of
+> an error answer). NTP's offset is followed only within that time's uncertainty (half the round trip
+> plus 0.25 s; plus 0.5 s for a Date header) plus one second of it: one box that intercepts NTP and
+> answers for every server with the same wrong time (days off, all agreeing) was followed, and set
+> the clock days off. Then, or when NTP has no usable answer (UDP blocked), the HTTPS time sets the
+> offset itself if it is precise (within 0.75 s) or the offset in use is further off than it can
+> tell. A sync waits at most 2 s for it, alongside NTP. Without it (offline, the host blocked) NTP is
+> taken as before, and checked at the next sync (every 30 minutes and after a wake). `/api/health`
+> shows the last check under `clock.time_check`. A server's "kiss-of-death" (zero timestamps, when many copies start at once) once set the clock 127
 > years back; a failed or doubtful sync now leaves the offset in use. The downloads leave out a bar
 > still open by this corrected clock, not by the PC's own (two days behind, they dropped the last two
 > days of closed bars as open; ahead, they kept an open one), and so does the stablecoin supply's
@@ -842,23 +857,41 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     as before.
   - After a session minute an ETF's feed missed, its close is unknown, and so are the shut steps after
     it (not live, no gap: the session's gap is what gets downloaded), until a session print or a
-    download that covers the gap fills them with the close. They held the price from before the gap,
-    and when the back-fill's answer had no bar for the ETF (an Alpaca anomaly, given up after that one
-    attempt) they stayed: TODAY read the move since the gap began, status live, until 17:00 New York
+    download that covers the gap fills them with the close (also one that comes after the gap was
+    given up). They held the price from before the gap, and when the back-fill's answer had no bar for
+    the ETF (an Alpaca anomaly, then given up after that one attempt) they stayed: TODAY read the move since the gap began, status live, until 17:00 New York
     (+0.96% where the truth was -0.04%). A cache's empty shut steps are filled with the session's
     close when it is loaded, but not across an empty session step.
   - A **back-fill** downloads the empty steps. After a failure (DNS down after waking, no network)
     it retries after 30 s, doubling to 15 min, and 10 s after a feed delivers again (time for the
     feeds to settle; also when that happens during a download, on the first live price after a
     start whose download failed, and before an ETF's first trade when its stream reports in a
-    session again). It stops only when nothing is missing, or when the exchange has no data there
-    either (a gap that appeared during a download was not asked for, so it is the next attempt's; a
-    gap older than the history starts at its oldest step). It runs
+    session again). While the network is down (nothing heard since an attempt began: no stream's
+    message, no poll answered) it asks nothing until a feed is heard again, then at once: on the
+    back-off every attempt failed at once all along an outage (a start offline from 9:15 to 16:30 New
+    York: 59 Alpaca requests, 3 now). Once the feeds deliver again, the back-off starts again from
+    30 s (grown over an outage, an answer just after it that missed one ETF waited up to 15 minutes
+    for the next). It
+    stops only when nothing is missing, or when three answers in a row had no data for a gap: the
+    exchange has none there (given up at the first, an answer that missed one ETF once left its
+    session unknown for good). A gap that appeared during a download was not asked for, so it is the
+    next attempt's; a gap older than the history starts at its oldest step. It runs
     in the background: it never holds up the auto-stop, and it stops with the app. Its state is
     under `/api/health` (`backfill`).
   - It downloads only the instruments with gaps, each from its own gap (after a sleep of many
     hours, from its newest value, not 35 days back). The dollar's six FX legs have no history of
-    their own, so a gap in them re-downloads the dollar from ICE's DXY (Yahoo). The stale-close rule
+    their own: a gap in them is downloaded from Yahoo's quotes of the same six pairs (EURUSD=X ...:
+    1-minute bars over the gap only, one request a pair, the 5-minute closes from them), and the dollar
+    over the gap is computed from its legs again. Before, it re-downloaded ICE's DXY (Yahoo), 60 days
+    each time, about 10 minutes late: a short Finnhub outage's minutes were given up at once as "no
+    exchange data" (unknown for good), and with Finnhub refused while the network was up (a second
+    copy holding its one stream) every new minute started a back-fill of its own: 60 an hour, each
+    with ICE's 60 days and a full cache save. ICE's DXY is still the dollar's history at the start,
+    and the back-fill's when Yahoo's FX quotes fail or the gap runs over FX's shut hours (5 sessions
+    for a recent gap): the part of the gap past its last bar then waits for a later answer, asked once
+    ICE (as late as it was) has the gap's start, or on the back-off while another instrument waits
+    too; ICE stopping short of the gap (a holiday of its own while FX trades) is given up after three
+    answers. The stale-close rule
     above holds for every market with shut hours, the FX legs too: one that slept over Friday's
     17:00 close holds an older price than the close all weekend, so its shut steps after the gap are
     unknown. While FX is shut and a leg is stale, the dollar's price is its own close (ICE's, once
@@ -947,7 +980,7 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
 - **Restarts reuse fresh data:** the slow sources are cached in `data/cache/`, so frequent restarts stay far from the sources' limits:
   - market cap 10 min, stablecoin supply 1 h, FRED 6 h, calendar 2 h;
   - the FOMC calendar is also cached.
-- **No network at start-up:** history is retried every 1 min (then 2, 4 … up to 15 min) until every instrument has it: its whole window, not only the minutes since the start.
+- **No network at start-up:** history is retried as soon as the network is heard from again (a stream's message or a poll's answer; until then nothing is asked, four hours at most), and every 1 min (then 2, 4 … up to 15 min) while the network is up, until every instrument has it: its whole window, not only the minutes since the start.
 - **A first download cut short** (the app stopped during it, the network down, a crash): each
   instrument's cache records how far back its downloads reached (`"from"` in its file). A window no
   download covered is downloaded from its start (35 days back), at the next start and by the retries
@@ -959,11 +992,12 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
 - **A market that opens before its feed was heard** (started offline before the open): its session
   steps are gaps, downloaded once the network is back. They were carried at the pre-open price and,
   the downloads starting from the newest value, kept for 35 days (1W read SPY +1.000% a week later,
-  true +0.613%). Only for an ETF with an Alpaca key: its feed is set up, its session can be
-  downloaded, and its REST fallback tells a refused stream from the network down. An ETF without a
-  key is carried, as before, and so is an FX leg before Finnhub is heard (with Finnhub refusing a
-  second copy's stream from the start, every minute would be a gap, each back-filled from ICE's
-  dollar).
+  true +0.613%). For an ETF with an Alpaca key (its session can be downloaded, and its REST fallback
+  tells a refused stream from the network down), and for an FX leg with a Finnhub key and Yahoo on
+  (filled from Yahoo's quotes of the pair, below): carried, the computed dollar was flat over them
+  and kept so (10 minutes 0.08% off after a 30-minute outage). An ETF without a key is carried, as
+  before, and so is an FX leg while Finnhub refuses the stream (another copy holds the key's one
+  stream: no feed at all) or with Yahoo off.
 - **Another app holds Alpaca's single stream:** the free plan allows one, and Alpaca refuses the second with code 406. The service waits 5 min between retries and meanwhile polls the latest IEX trades over REST every 20 s.
   - It waits for Alpaca's login answer before subscribing, so a refusal is never mistaken for bad keys.
   - The fallback's status says what it is doing ("standby (stream connected)", "standby (US market
@@ -976,7 +1010,8 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
   back-fill asked and failed, 32 requests over a morning in the review's run). The sources panel
   says why ("Alpaca refused the keys: ETFs are read without a key (Yahoo history, no live prints)").
   A later login that succeeds (a hiccup on Alpaca's side, the keys renewed) reads the ETFs with the
-  key again; they stayed keyless until a restart.
+  key again (they stayed keyless until a restart), and the session minutes carried meanwhile are a
+  gap from the first one since the refusal, downloaded with the key.
   What the ETFs had heard of their feed before the refusal is forgotten: the refusal comes a round
   trip after the first tick, and with that feed time every session minute became a gap, back-filled
   from Yahoo each minute all session (20 requests and a full cache save each time, about 390 a day).
@@ -1013,14 +1048,14 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     then ends normally (the log file has every line); it used to end in "Fatal Python error" once the
     selection ended. The log file also says when a window close started the stop ("the console
     window is closing: saving the history cache first...").
-  - **The limit:** Windows ends the process about 4.5 s after the close, saved or not. Most of a
-    save's time went into closing each file (Windows scans a file written to as it is closed: 1.1 of
-    a save's 1.7 s), one file at a time, so the final save now writes 8 at once. Measured on an
-    engine with every instrument's grids full (33 instruments, 12.1 MB), 5 saves each: 1.34-1.40 s
-    before, 0.43-0.53 s now; with every core busy (8 processes spinning), 4.12-4.74 s before and
-    0.94-1.52 s now. It still starts the files the next start reads first, and those a cut save
-    does not reach keep their last save (every 10 minutes). Each file is written whole or not at
-    all. The saves every 10 minutes stay one file at a time, in a worker thread: nothing waits for them.
+  - **The limit:** Windows ends the process about 4.5 s after the close, saved or not. The close
+    writes only what changed since the last full save, to the journal (below): one small file
+    write, 0.03-0.14 s, and 0.12-0.30 s with every core busy (8 processes spinning), where writing
+    every file (33 instruments, 12 MB, 8 at once) took 1.0-1.2 s and 1.6-2.2 s in the same runs
+    (this PC was running tests meanwhile; 0.43-0.53 s on an idle one). Only an instrument without a
+    file of this format yet is written whole (the first close after updating, or one picked during
+    the first download). The full saves every 10 minutes stay one file at a time, in a worker thread:
+    nothing waits for them.
   - **Logging off or shutting Windows down** ended it without the final save: Windows does not call
     the console handler in this process then (`user32.dll` is loaded by its imports, so it counts
     as a windowed program), and such a program hears of a session's end as window messages. A
@@ -1033,9 +1068,21 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     process as Windows does: 23 of 23 files saved before the message returned, 0.13 s after it was
     sent (0.94 s with every core busy); the log says "Windows is ending the session (logoff or
     shutdown): saving the history cache first...". Before, the process had no window of its own to
-    tell: nothing was saved.
-- **History** is saved to `data/cache/` every 10 minutes, after each download and on exit. The files
-  are written in a worker thread, from the list of instruments taken on the event loop (which picks
+    tell: nothing was saved. Also tested through Windows' Restart Manager, the API that ends running
+    programs the way a logoff or a shutdown does: a test copy (classed as a console program) heard
+    the session's end, saved (0.9 s, on a PC running three copies and tests) and stopped, 1.8 s after
+    the request.
+- **History** is saved to `data/cache/` every 10 minutes and after each download, every instrument's
+  file. Each minute, what changed since (the steps closed, their gaps, how far back the downloads
+  reach) is appended to a journal, `journal.<process id>.jsonl`, one line flushed to the disk: a
+  forced end (the process killed, a crash, a power cut) loses about the last minute, not the 10 since
+  the last full save (a test copy killed hard: its newest steps 33 s and 59 s old, where 223 s before;
+  about 270 KB and 0.3 s of CPU an hour). Each file has a generation, and each journal entry names
+  the one it was made against: the next start reads each file, then the journal's entries made
+  against it (an older file's entries, or a line cut short, are skipped). A full save of every
+  instrument makes every entry older than the files: the journal is removed, and so is that of a copy
+  that has ended once its files were all saved again. At a close (a window close, Ctrl+C, a logoff),
+  what changed goes to the journal (above). The files are written in a worker thread, from the list of instruments taken on the event loop (which picks
   and drops stocks meanwhile: reading its live list from the thread failed), one save at a time. An
   error in a housekeeping round is logged and the next round runs (one failed save had ended wake
   detection, back-fills and saves for the rest of the run). Each process writes its own temporary
@@ -1095,7 +1142,22 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     asked again; the ETFs' downloads (Alpaca, Yahoo) and a picked stock's recording their reach; an
     ETF's session before its feed was heard downloaded once the network is back, at 11:00 and after
     the close (the night after it the session's close), none without a key nor for an FX leg; a
-    later login clearing a refusal of the keys.
+    later login clearing a refusal of the keys;
+  - a gap given up after three answers without its data, not the first; a session downloaded after
+    its gap was given up making the night after it known; the back-off starting again when the feeds
+    come back; a later login downloading the minutes carried while the keys were refused; an FX gap
+    past ICE's last bar waiting for ICE (and on the back-off when another instrument waits too), filled
+    as ICE moves on, and given up when ICE stops; a recent FX gap asking ICE for 5 sessions;
+  - the back-fill and the start-up retries waiting for the network, not their back-off (a stream's
+    old message or a poller's cached value not taken for the network); an FX leg before Finnhub is
+    heard a gap, filled from Yahoo's quotes of its pair over the gap only, and the dollar from its
+    legs (carried while Finnhub refuses the stream, or with Yahoo off; not asked over FX's shut hours);
+    NTP checked against Binance's HTTPS time (an interceptor not followed, a PC clock days off still
+    corrected, as before without it, a lone reply ignored) in `tests/test_clock.py`; a 1M candidate
+    waiting for its year and every pick confirmed on its node's numbers before it is shown in
+    `tests/test_stocks.py`; the journal: a close writing what changed since the last full save, each
+    minute's entry, a torn line or an older file's entries skipped, a full save removing it, a
+    forced end losing about a minute.
 
 **Sleep, tested live** (24 Nov 2026, US session). The running service was **frozen for 150 s**
 (process suspended, which is what it experiences during sleep), then resumed:
@@ -1881,6 +1943,55 @@ and now:
   nothing needs (a connector's health before its feed counts as set up: every connector has one):
   removed.
 
+**Nineteenth round (28 Nov 2026): every known limitation that could be fixed.** The ten items of
+section 11's list as of 290f049, the eighteenth round's follow-ups, and every earlier round's open
+note. Checked on reproductions (offline: the real engine on a virtual clock, only the network
+stubbed), benchmarks, test copies of the app and tests, on the code before this round (290f049) and
+now:
+
+| | Before | Now |
+|---|---|---|
+| **Started offline at 9:15 New York, back at 16:30; the first answers after that without UUP's bars** (the venue's answer has them 60 s later) | the gap given up at that answer: UUP's whole session (78 five-minute steps) and its night unknown, 1H and TODAY unknown all evening; all weekend after a Friday | asked again (a gap is given up after three answers without it, not the first; and a download covering the stale minute makes the night known): right from 16:32 |
+| **The same, back at 11:00** | UUP's 9:30-11:00 (18 five-minute steps) unknown for good | right |
+| **The keys revoked at 10:30, accepted again at 11:00** | 10:30-11:00 carried (29 of 30 SPY minutes off the tape); 1H at 12:00 +0.230% (true +0.153%) | downloaded at the login (2 Alpaca requests): all right, 1H right from 11:01 |
+| **Offline from 9:15 to 16:30** (Alpaca requests, each failing at once) | 59 (back at 11:00: 15) | 3 (3): nothing asked until a feed is heard again; the session downloaded at the return, 1W right a week later |
+| **Started offline at 10:00, back at 10:30** (the FX legs before Finnhub is heard) | carried: the computed dollar 10 minutes 0.08% off, kept so | gaps, filled from Yahoo's quotes of the six pairs: 0 wrong |
+| **Finnhub refused from 11:00, the network up** (a second copy; to 12:00) | a back-fill every minute: 60, with 118 Yahoo requests (each ICE's 60 days), 59 full cache saves, 354 "no exchange data" lines | one back-fill on its back-off: 48 small requests (the gap only), 8 saves, no such line; 0 wrong, the newest minutes unknown between asks (14 at 12:00), the node stale |
+| **Finnhub silent for 5 minutes** | 11:00-11:04 of the dollar unknown for good; 10 requests of ICE's 60 days | filled: 0 unknown; 30 small requests |
+| **Every NTP server answering the same wrong time** (one box intercepting NTP; 2 days off, or 30 s) | followed: the clock 2 days (30 s) off | not followed: Binance's HTTPS time (error 0.000 s, -0.001 s); a PC clock 30 hours or 2 days off still corrected; a sync 0.26-0.33 s instead of 0.21 s |
+| **A 1M candidate whose year says z +1.86** (the rule: 2; on hourly bars +2.8) | shown for 5 minutes at a start as the month's most unusual move, and picked again at every start | never shown ("Checking X against a year of daily closes..." for the seconds that takes); 6 kline requests instead of 9 |
+| **A pick whose node's numbers fall under the rule** (any window) | shown until the next screen (5 minutes) | dropped once its history is in, before it is shown |
+| **The close's save** (33 instruments, 12 MB; 10 minutes after the last full save; Windows allows a closing window about 4.5 s) | every file: 1.0-1.2 s; 1.6-2.2 s with every core busy | the journal: 0.03-0.14 s; 0.12-0.30 s with every core busy |
+| **A hard kill** (TerminateProcess: no handler runs; a test copy) | the newest step 223 s old (up to 10 minutes) | 33 s and 59 s (the journal each minute: 269 KB and 0.3 s of CPU an hour) |
+| **Logoff and shutdown** | tested by sending the app's windows the messages | also through Windows' Restart Manager (the session's end as Windows sends it): heard, saved in 0.9 s, ended |
+
+- **Re-checked, already fixed:** a 1-minute history starting inside a 5-minute step (the eleventh
+  round), the webhook test under load, the g1 carry's resolution, the dollar after a Friday-evening
+  wake (the twelfth), an outage over the open, a thin ETF silent after the open and the long-sleep
+  lifecycles (the eleventh to fourteenth: measured again on the real engine), refused keys and the
+  clock helpers (the fourteenth), the 25 Nov flat cache (the ninth). The eighteenth round's repeated
+  1-minute download after a 16:30 return is gone with the wait for the network (one answered pair).
+- **Inherent, kept in section 11's caveats with the reason:** the stock screen's hourly σ and its
+  last-clock-hour volume ratio for candidates (a shown pick is confirmed on the node's numbers), the
+  one-off cap seeing days (no event times), no live TLT without a key, Binance's per-IP budget at a
+  first start, the dollar waiting for a first tick of all six pairs after a restart (ICE's last value,
+  marked stale, meanwhile: the honest read).
+- **Still as before** (the seventeenth and eighteenth rounds' runs, on this code): keys refused from
+  08:00 or revoked at 10:30, no back-fill; the refused stream asleep over an open, over Thanksgiving
+  and over a weekend, every step right; the day nothing trades, no back-fill; 200 outages over the
+  close and 120 in a session, none taken as covered; the review's live-run caches, the same next
+  downloads. For the minute or two until the retry, an ETF the first answer missed reads on its price
+  from before the outage (16:30:30: TODAY +0.000%, true +0.500%), as any instrument does until its
+  back-fill's download is in.
+- **Lifecycle fuzzers** (290f049 against now, the same seeds): 470 lifecycles (200 of every kind, 120
+  long sleeps, 150 short), each the same as before: none worse.
+- **Tests: 355 pass** (and 1 skipped on a clean copy: the replay test needs local recordings).
+- **Mutation check: 76 of 76 changes are caught**, on this round's code only, each part on its own
+  branch with the full suite as the baseline: 28 of the back-fill, keys, network and FX code, 13 of
+  the NTP check, 16 of the 1M pick, 19 of the journal. One more (the journal marking the steps a
+  write skips) was equivalent: removed. A test of the NTP check that timed sleeps (they stretch under
+  load) waits for events now.
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -1908,10 +2019,12 @@ More caveats:
 - **The notable-stock screen is a screen.** For stocks the map does not read yet, it uses hourly
   index bars, which cannot place where in an hour the variance came. On synthetic days with an
   opening burst, the node's σ ran 0.90 to 1.09 times the screen's by time of day (medians; single
-  days 0.74 to 1.21, worst just before the open: section 10). A stock is picked on those numbers,
-  and from the next screen on (within 5 minutes) it is ranked on the map's own. Its volume is the
-  24/7 perpetual's, not the stock exchange's, and the screen's 1H volume ratio is the last whole
-  clock hour's, where the node's is the rolling hour's. In 1H a move can fade between two screens,
+  days 0.74 to 1.21, worst just before the open: section 10). A stock is picked on those numbers and
+  confirmed on the map's own as soon as its history is in, before it is shown (1M: on its year); one
+  the node's numbers do not confirm is dropped then (it showed until the next screen, 5 minutes). Its
+  volume is the 24/7 perpetual's, not the stock exchange's, and the screen ranks candidates on the
+  last whole clock hour's 1H volume ratio (a rolling hour for all of them would take 5-minute bars,
+  12 times the data, every scan), where a shown pick's is the node's rolling hour. In 1H a move can fade between two screens,
   and the slot then says so. The reason text always quotes the node's numbers. Outside US hours a
   stock's perpetual trades thinly, and its overnight moves are perpetual price discovery (the
   map's caveat says so). Only large caps with a Binance perpetual (78 of the 138 configured) can
@@ -1925,35 +2038,26 @@ More caveats:
 
 ### Known limitations
 
-Rare cases the reviews found and left as they are, each with what it does:
+Every edge case the reviews found is fixed (the nineteenth round's note, section 10). What is left
+cannot be done from inside the app, each for the reason given:
 
-- **An offline start whose first back-fill answer has no bar for an ETF.** The session is
-  downloaded, but the ETF's night after it stays unknown, so 1H reads unknown all evening (all
-  weekend after a Friday). Nothing shown is wrong, only missing, until the next download covers it.
-- **Alpaca accepting the keys again after refusing them.** The session minutes carried while the
-  keys were refused are not downloaded again: 1H can be off for about an hour, and a few 5-minute
-  steps stay carried.
-- **Offline, the back-fill keeps asking for the gap,** backing off up to 15 minutes: more failed
-  requests than before (59 instead of 32 for a start offline from 9:15 to 16:30 New York), each
-  failing at once.
-- **An FX leg before Finnhub is first heard** (an offline start) is carried at its cached price,
-  not marked as a gap (section 9: a Finnhub stream refused from the start would otherwise make every
-  minute a gap).
-- **A short FX outage** (under about 15 minutes): ICE's dollar, about 10 minutes late, does not reach
-  the gap, so the back-fill gives it up with a "no exchange data" line per leg, and the dollar's
-  minutes of the outage stay unknown. Each back-fill for an FX leg downloads ICE's 60 days of
-  5-minute bars again.
-- **NTP:** one box that intercepts NTP and answers for every server with the same wrong time (days
-  off) cannot be told from a PC clock days off, and is followed (section 4.2).
-- **A 1M pick at a start** is made on hourly bars before the stock's year of daily closes is in, and
-  can show until the next screen (up to 5 minutes), which judges it on its year.
-- **The final save on a very busy PC:** Windows ends the process about 4.5 s after the console
-  window is closed, saved or not. Files the save did not reach keep their last save (at most
-  10 minutes old); the ones the next start reads first are written first (section 9).
-- **Logoff and shutdown** were tested by sending the app's windows the messages Windows sends at a
-  logoff and then ending the process as Windows does, not by a real logoff or shutdown. A forced
-  end (the process killed, a crash, a power cut) saves nothing: the cache is as of its last save,
-  at most 10 minutes old.
+- **No independent time while offline.** Every clock sync checks NTP against Binance's HTTPS time
+  (section 4.2). Offline, or with both NTP and that HTTPS host intercepted, there is nothing to check
+  against: NTP is followed, as any clock would, until a sync reaches the HTTPS time (every 30 minutes
+  and after a wake).
+- **Finnhub allows one stream per key.** A second copy of the app (or another program with the same
+  key) is refused. That copy's FX legs then have no live feed: the dollar is filled from Yahoo's FX
+  quotes at the back-fill's pace (up to 15 minutes between asks), its newest minutes are unknown
+  meanwhile, and its node reads stale. Run one copy (other apps can read this one's API).
+- **Without an Alpaca key (or with the keys refused) the ETFs have no live feed:** Alpaca's IEX data
+  needs a (free) key, and no other free source streams them. Their history comes from Yahoo's chart at
+  the start; after that their steps are carried (asked each minute, Yahoo's chart would be the
+  churn the seventeenth round removed), and the bonds node follows the TMF perpetual (section 3.6).
+- **A forced end** (the process killed, a crash, a power cut) cannot save anything at that moment: the
+  journal written each minute bounds the loss to about the last minute (section 9).
+- **Logoff and shutdown** were tested through Windows' Restart Manager, which sends a running program
+  the session's end the way a logoff or a shutdown does, and by sending the app's windows those
+  messages; not by logging the PC off, which would end the session running the test.
 
 ---
 

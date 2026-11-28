@@ -75,21 +75,22 @@ def test_a_month_candidate_whose_year_is_known_is_ranked_on_it():
 
 
 def test_the_month_screen_ranks_a_stock_on_its_known_year(cfg, keys):
-    """The engine hands the 1M screen the year σ of the stocks whose daily closes it knows: a stock
-    picked on hourly bars is not picked again once its year (here far more volatile) is known."""
+    """The engine hands the 1M screen the year σ of the stocks whose daily closes it knows: a stock that
+    clears the rule on hourly bars alone is not picked but waits for its year ("pending"), and once its
+    year (here far more volatile) is known it is ranked on it: not picked."""
     from conftest import filled_engine_at
     from moneyflow.series import Daily
     eng = filled_engine_at(cfg, keys, NOW)
     eng.stock_cfg = dict(eng.stock_cfg, z_min=0.3, score_min=0.0)          # (its hourly 1M z: -0.48)
     book = _book({"AAAUSDT": (-3.0, 3000.0)})
     eng.on_stock_screen(book, NOW)
-    assert [p["symbol"] for p in eng.stock_screen["1m"]["picks"]] == ["AAAUSDT"]
+    assert eng.stock_screen["1m"]["picks"] == [] and eng.stock_screen["1m"]["pending"] == [("AAAUSDT", "AAA")]
     d = Daily()
     d.merge([((int(NOW // D) - j) * D, 100.0 * (1.06 if j % 2 else 1.0), float("nan")) for j in range(300, 0, -1)], NOW)
     eng._stocks.clear()
     eng._stock_years = {"AAAUSDT": d}                       # its year: ±6% days
     eng.on_stock_screen(book, NOW)
-    assert eng.stock_screen["1m"]["picks"] == []
+    assert eng.stock_screen["1m"]["picks"] == [] and "pending" not in eng.stock_screen["1m"]
 
 
 def test_perp_symbols():
@@ -282,8 +283,10 @@ def test_after_a_start_the_hour_starts_from_real_prices_not_a_line(monkeypatch):
 
 
 def engine_with_pick(cfg, keys, now=NOW, move=0.9):
-    """An engine with the fixed nodes filled and NVDA picked for every window, its history loaded."""
+    """An engine with the fixed nodes filled and NVDA picked for every window, its history loaded (its
+    year of daily closes looked up: 1M picks only a stock ranked on its year, or with none longer)."""
     eng = filled_engine_at(cfg, keys, now)
+    eng._year_checked.add("NVDAUSDT")
     book = _book({"NVDAUSDT": (-3.0, 3000.0), "AAPLUSDT": (-0.5, 1000.0)})
     book.on_prices({"NVDAUSDT": book.last["NVDAUSDT"][0], "AAPLUSDT": book.last["AAPLUSDT"][0]}, now)
     eng.cfg = dict(eng.cfg, stocks=dict(eng.stock_cfg, z_min=0.1, score_min=0.1))
@@ -749,3 +752,135 @@ def test_the_seed_back_off_starts_over_after_a_success(monkeypatch):
     start = ny_ts(2026, 11, 25, 9, 2) + 10
     _polls(sc, start, 4)                                     # fail, fail, then it works
     assert sc._seed_backoff == sc.interval
+
+
+
+@pytest.mark.parametrize("year", ["calm", "wild", "short", "failed once"])
+def test_a_1m_candidate_waits_for_its_year_and_is_screened_again_once_it_is_in(year, cfg, keys, monkeypatch, tmp_path):
+    """1M ranks a stock on its year of daily closes, as its node reads 1M. Picked on hourly bars alone, a
+    candidate was shown until the next screen (up to 5 minutes) ranked it on its year: in the review's
+    case z +1.86, under the rule. Now it is not shown until its year is in (fetched at once: daily.json,
+    then one request), and the 1M screen runs again as soon as it is: picked on a calm year, never shown
+    on a wild one (its 35-day history and live feed not even started, its ticker not among the map's);
+    a recent listing with less than a year is ranked on what there is; a download that failed is asked
+    again at the next screen. A later start ranks it on the year saved in daily.json at once, before the
+    days since are downloaded."""
+    import types
+    from moneyflow import stats
+    from moneyflow.connectors import alpaca as alp
+    from moneyflow.engine import Engine
+    monkeypatch.setattr(stats, "TIMEFRAMES", ("1m",))              # (the other windows pick it on TODAY's -3%)
+    calls, loads, at_ask, cur = [], [], [], {}
+    step = 0.06 if year == "wild" else 0.001
+    first_day = NOW - (12 if year == "short" else 400) * D
+
+    async def daily(conn, symbols, tf, since, end=None, feed="iex"):
+        calls.append((tuple(symbols), tf))
+        at_ask.append([p["symbol"] for p in cur["e"].stock_screen.get("1m", {}).get("picks", [])])
+        if year == "failed once" and len(calls) == 1:
+            raise OSError("getaddrinfo failed")
+        return {s: [(t, 100.0 * (1 + step) ** ((t // D) % 2), 1e8)
+                    for t in range(int(-(-max(since, first_day) // D) * D), int(NOW - D), int(D))
+                    if clock.trading_day("us_equity", t + 12 * 3600)] for s in symbols}
+    monkeypatch.setattr(alp, "fetch_bars", daily)
+
+    def engine(first, now=NOW):
+        e = filled_engine_at(cfg, keys, now) if first else Engine(cfg, keys, clock.Clock(fixed=now))
+        e.cache_dir = tmp_path
+        e.stock_cfg = dict(e.stock_cfg, z_min=0.3, score_min=0.0)      # (its hourly 1M z: -0.48)
+        e.connectors = {"alpaca": types.SimpleNamespace(available=lambda: (True, ""), cfg={})}
+
+        async def loaded(sym, ent):
+            loads.append(sym)
+            return True
+        e._load_stock = loaded
+        cur["e"] = e
+        return e
+    book = _book({"AAAUSDT": (-3.0, 3000.0)})
+
+    async def run(e):
+        e.on_stock_screen(book, NOW)
+        first = dict(e.stock_screen["1m"]), e._stocks_info("1m")["note"]
+        for _ in range(50):
+            await asyncio.sleep(0)
+            busy = [t for t in e._tasks if not t.done()]
+            if busy:
+                await asyncio.gather(*busy, return_exceptions=True)
+        return first
+    eng = engine(True)
+    first, note = asyncio.run(run(eng))
+    assert first["picks"] == [] and first["pending"] == [("AAAUSDT", "AAA")] and note.startswith("Checking AAA")
+    assert calls == [(("AAA",), "1Day")]                       # one request, at once (not at the next screen)
+    if year == "failed once":                                  # still waiting; asked again at the next screen
+        assert eng.stock_screen["1m"]["picks"] == [] and eng.stock_screen["1m"]["pending"] == [("AAAUSDT", "AAA")]
+        asyncio.run(run(eng))
+        assert len(calls) == 2
+    picked = [p["symbol"] for p in eng.stock_screen["1m"]["picks"]]
+    assert "pending" not in eng.stock_screen["1m"]
+    if year == "wild":
+        assert picked == [] and loads == [] and "binance_fut:AAAUSDT" not in eng.instruments
+        assert eng._stocks_info("1m")["note"].startswith("No large-cap stock stands out")
+        assert "AAA" not in eng.watch_symbols()
+        return
+    assert picked == ["AAAUSDT"] and loads == ["AAAUSDT"] and "binance_fut:AAAUSDT" in eng.instruments
+    if year != "calm":
+        return
+    # a later start, its saved year a day old: ranked on it at once, before the days since are asked for
+    import json
+    from moneyflow import history
+    f = tmp_path / history.DAILY_FILE
+    d = json.loads(f.read_text())
+    d["instruments"]["binance_fut:AAAUSDT"]["at"] = NOW - 21 * 3600
+    f.write_text(json.dumps(d))
+    calls.clear()
+    at_ask.clear()
+    eng2 = engine(False)
+    asyncio.run(run(eng2))
+    assert calls == [(("AAA",), "1Day")] and at_ask == [["AAAUSDT"]]
+    assert [p["symbol"] for p in eng2.stock_screen["1m"]["picks"]] == ["AAAUSDT"]
+
+
+@pytest.mark.parametrize("node_moved", [False, True])
+def test_a_pick_is_confirmed_on_its_nodes_numbers_before_it_is_shown(node_moved, cfg, keys, monkeypatch, tmp_path):
+    """Picked on hourly bars, a stock was shown as soon as its history was in, until the next screen ranked
+    it on its node's own numbers 5 minutes later: with its node's z under the rule (the hourly σ differs
+    from the node's, section 11) it was shown as the most unusual move all the same. Each window that
+    picked it on hourly bars is screened again on the node's numbers the moment its history is in: kept
+    when the node says so too, dropped before it is ever shown when not."""
+    import types
+    from moneyflow import stats
+    from moneyflow.connectors import binance as bn
+    monkeypatch.setattr(stats, "TIMEFRAMES", ("today",))
+    eng = filled_engine_at(cfg, keys, NOW)
+    eng.cache_dir = tmp_path
+    eng.connectors = {}
+    lo = math.log(100.0)
+
+    def px(t):                       # its index: ±0.5% swings every hour; today down 3% too, or not
+        wave = 0.005 * math.sin(2 * math.pi * t / 3600.0)
+        drop = -0.03 * min(1.0, max(0.0, (t - ROLL) / (NOW - ROLL))) if node_moved else 0.0
+        return math.exp(lo + wave + drop)
+
+    async def klines(session, market, symbol, interval, start_ms, end_ms, price="last"):
+        step = {"1m": 60, "5m": 300}[interval]
+        t0 = -(-int(start_ms / 1000) // step) * step
+        return [(t, px(t + step), 1e6, 5e5) for t in range(t0, int(end_ms / 1000) - step + 1, step)]
+    monkeypatch.setattr(bn, "fetch_klines", klines)
+    book = _book({"NVDAUSDT": (-3.0, 3000.0)})                 # -3σ today on hourly bars
+
+    async def run():
+        eng.on_stock_screen(book, NOW)
+        first = [p["symbol"] for p in eng.stock_screen["today"]["picks"]]
+        for _ in range(50):
+            await asyncio.sleep(0)
+            busy = [t for t in eng._tasks if not t.done()]
+            if busy:
+                await asyncio.gather(*busy)
+        return first
+    first = asyncio.run(run())
+    assert first == ["NVDAUSDT"] and eng._stocks["NVDAUSDT"]["ready"]
+    picks = eng.stock_screen["today"]["picks"]
+    if node_moved:
+        assert [p["symbol"] for p in picks] == ["NVDAUSDT"] and picks[0].get("exact")
+    else:
+        assert picks == []                                     # its node: no move today

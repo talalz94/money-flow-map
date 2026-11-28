@@ -120,6 +120,7 @@ class AlpacaStream(StreamConnector):
         the REST fallback. Asked again, every back-fill and start-up retry failed all day."""
         if not self.auth_failed:
             self.log.warning("Alpaca refused the keys (%s): ETFs read without a key from now on", why[:160])
+            self.refused_at = self.now()
         self.auth_failed = True
         self.health.detail = KEYS_REFUSED
         # ...and what they had heard of their feed is forgotten: the refusal comes a round trip after the
@@ -148,6 +149,12 @@ class AlpacaStream(StreamConnector):
         if self.auth_failed:                # refused before, accepted now: the ETFs are read with the key again
             self.auth_failed = False
             self.log.warning("Alpaca accepts the keys again: ETFs read with the key")
+            # ...and the session minutes carried meanwhile are a gap, downloaded with the key (left
+            # carried, 1H read off for about an hour and some 5-minute steps stayed carried for good)
+            since = getattr(self, "refused_at", None)
+            if since is not None:
+                for inst in self.subs.values():
+                    inst.carried_since(since, self.now())
         self.health.detail = "authenticated"
         syms = sorted(self.subs)
         await ws.send_str(jsonutil.dumps({"action": "subscribe", "trades": syms,

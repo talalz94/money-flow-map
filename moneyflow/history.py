@@ -43,50 +43,248 @@ def _oldest_first(ring, last_k: int, size: int) -> list:
     return list(ring[i:] + ring[:i])
 
 
+def _rings(inst: Instrument) -> list:
+    return [r for r in (inst.g1, inst.g5, inst.v5) if r is not None]
+
+
+def _meta(inst: Instrument) -> tuple:
+    """What the cache keeps besides the grids: its gaps and how far back its downloads reach."""
+    return tuple(sorted((n, h) for n, h in inst.holes.items() if h is not None)), inst.dl_from
+
+
+def _remark(rings, marks) -> None:
+    """A write that failed: what it took as written is marked again (with what was marked since)."""
+    for r, m in zip(rings, marks):
+        if m is not None and (r.dirty is None or m < r.dirty):
+            r.dirty = m
+
+
 def save(dirpath: Path, inst: Instrument) -> bool:
     if inst.g5.last_k is None:
         return False
     dirpath.mkdir(parents=True, exist_ok=True)
-    out = {"v": VERSION, "key": inst.key}
-    for name in ("g1", "g5"):
-        g = getattr(inst, name)
-        if g.last_k is None:
-            continue
-        k0 = g.last_k - g.size + 1
-        vals = _oldest_first(g.vals, g.last_k, g.size)
-        live = _oldest_first(g.live, g.last_k, g.size)
-        # trim leading unknowns
-        i = next((n for n, v in enumerate(vals) if v == v), len(vals))
-        out[name] = {"k0": k0 + i, "c": _pack(vals[i:]), "l": live[i:]}
-    if inst.v5 is not None and inst.v5.last_k is not None:
-        v = inst.v5
-        k0 = v.last_k - v.size + 1
-        qs, tbs = _oldest_first(v.q, v.last_k, v.size), _oldest_first(v.tb, v.last_k, v.size)
-        i = next((n for n, x in enumerate(qs) if x == x), len(qs))
-        out["v5"] = {"k0": k0 + i, "q": _pack(qs[i:]), "tb": _pack(tbs[i:])}
-    # the gaps a download has yet to fill: an old cache's one-time whole download (mark_holes) is a gap
-    # at its first value that nothing in the data shows, so a stop before it succeeded lost it for good
-    holes = {name: h for name, h in inst.holes.items() if h is not None}
-    if holes:
-        out["holes"] = holes
-    # how far back real downloads reach (None: never; a cache of only live minutes)
-    out["from"] = inst.dl_from
-    # this process's own temporary file: a copy started while this one still saves (the port is
-    # free by then) must not write into the same one
-    tmp = _file(dirpath, inst).with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_bytes(jsonutil.dumps_compact_bytes(out))
-    for wait in (0.05, 0.1, 0.2, 0.4, None):
-        try:
-            tmp.replace(_file(dirpath, inst))
-            return True
-        except PermissionError:
-            # Windows refuses while another process has the file open (a copy loading it at its
-            # start): try again shortly, and leave no temporary file behind if it stays refused
-            if wait is None:
-                tmp.unlink(missing_ok=True)
-                raise
-            time.sleep(wait)
+    # what is written from here on is marked again (the journal's next entry); a failed save marks
+    # back what it took
+    rings = _rings(inst)
+    marks = [r.dirty for r in rings]
+    for r in rings:
+        r.dirty = None
+    meta = _meta(inst)
+    gen = f"{time.time():.6f}.{os.getpid()}"
+    try:
+        out = {"v": VERSION, "key": inst.key, "gen": gen}
+        for name in ("g1", "g5"):
+            g = getattr(inst, name)
+            if g.last_k is None:
+                continue
+            k0 = g.last_k - g.size + 1
+            vals = _oldest_first(g.vals, g.last_k, g.size)
+            live = _oldest_first(g.live, g.last_k, g.size)
+            # trim leading unknowns
+            i = next((n for n, v in enumerate(vals) if v == v), len(vals))
+            out[name] = {"k0": k0 + i, "c": _pack(vals[i:]), "l": live[i:]}
+        if inst.v5 is not None and inst.v5.last_k is not None:
+            v = inst.v5
+            k0 = v.last_k - v.size + 1
+            qs, tbs = _oldest_first(v.q, v.last_k, v.size), _oldest_first(v.tb, v.last_k, v.size)
+            i = next((n for n, x in enumerate(qs) if x == x), len(qs))
+            out["v5"] = {"k0": k0 + i, "q": _pack(qs[i:]), "tb": _pack(tbs[i:])}
+        # the gaps a download has yet to fill: an old cache's one-time whole download (mark_holes) is a
+        # gap at its first value that nothing in the data shows, so a stop before it succeeded lost it
+        holes = dict(meta[0])
+        if holes:
+            out["holes"] = holes
+        # how far back real downloads reach (None: never; a cache of only live minutes)
+        out["from"] = inst.dl_from
+        # this process's own temporary file: a copy started while this one still saves (the port is
+        # free by then) must not write into the same one
+        tmp = _file(dirpath, inst).with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_bytes(jsonutil.dumps_compact_bytes(out))
+        for wait in (0.05, 0.1, 0.2, 0.4, None):
+            try:
+                tmp.replace(_file(dirpath, inst))
+                break
+            except PermissionError:
+                # Windows refuses while another process has the file open (a copy loading it at its
+                # start): try again shortly, and leave no temporary file behind if it stays refused
+                if wait is None:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                time.sleep(wait)
+    except BaseException:
+        _remark(rings, marks)
+        raise
+    inst._cache_gen, inst._saved_meta = gen, meta
     return True
+
+
+# ── the journal: what changed since each cache file was written ─────────────────────────────────────
+# Each minute (and at a close) the steps written since, with the gaps and download reach, are appended
+# to this process's journal, one line, made against each file's generation: a close writes one small
+# file instead of every instrument's (Windows ends the process about 4.5 s after a console window is
+# closed, saved or not: on a busy PC the whole save took up to 1.5 s, and a forced end lost up to the 10
+# minutes since the last full save). The load applies a file's own entries after it; a full save of
+# every instrument makes them all older than the files.
+JOURNAL_GLOB = "journal.*.jsonl"
+JOURNAL_MAX_AGE = 40 * 86400.0               # (a journal of an ended copy kept for files it did not save)
+
+
+def _journal_file(dirpath: Path) -> Path:
+    return dirpath / f"journal.{os.getpid()}.jsonl"
+
+
+def _steps(ring, k0: int, last_k: int, size: int) -> list:
+    """A ring buffer's steps k0 .. last_k (at most `size`), oldest first."""
+    n = last_k - k0 + 1
+    i = k0 % size
+    if i + n <= size:
+        return list(ring[i:i + n])
+    return list(ring[i:]) + list(ring[:i + n - size])
+
+
+def journal_entry(inst: Instrument):
+    """(entry, undo): what changed in `inst` since its cache file or its last entry was written: the
+    steps from the oldest one written since, its gaps and download reach. None: nothing changed, or it
+    has no cache file of this format yet (its next full save writes one). The marks are taken here (a
+    step written meanwhile is marked again, for the next entry); `undo()` puts them back if the entry
+    is not written."""
+    gen = inst._cache_gen
+    if gen is None:
+        return None
+    rings = _rings(inst)
+    marks = [r.dirty for r in rings]
+    for r in rings:
+        r.dirty = None
+    out: dict = {"b": gen}
+    for name, r, m in zip(("g1", "g5", "v5"), rings, marks):
+        if m is None or r.last_k is None:
+            continue
+        k0 = max(m, r.last_k - r.size + 1)
+        if name == "v5":
+            out[name] = {"k0": k0, "q": _pack(_steps(r.q, k0, r.last_k, r.size)),
+                         "tb": _pack(_steps(r.tb, k0, r.last_k, r.size))}
+        else:
+            out[name] = {"k0": k0, "c": _pack(_steps(r.vals, k0, r.last_k, r.size)),
+                         "l": _steps(r.live, k0, r.last_k, r.size)}
+    meta, before = _meta(inst), inst._saved_meta
+    if len(out) == 1 and meta == before:
+        return None
+    out["h"], out["f"] = dict(meta[0]), inst.dl_from
+    inst._saved_meta = meta
+
+    def undo():
+        _remark(rings, marks)
+        inst._saved_meta = before
+    return out, undo
+
+
+def append_journal(dirpath: Path, entries: dict, now: float) -> int:
+    """One line of entries ({instrument key: journal entry}) appended to this process's journal and
+    flushed to the disk (a power cut keeps it). Returns the bytes written."""
+    if not entries:
+        return 0
+    dirpath.mkdir(parents=True, exist_ok=True)
+    line = jsonutil.dumps_compact_bytes({"t": now, "i": entries}) + b"\n"
+    with open(_journal_file(dirpath), "ab") as f:
+        f.write(line)
+        f.flush()
+        os.fsync(f.fileno())
+    return len(line)
+
+
+_journals: dict = {}
+
+
+def _journal_entries(dirpath: Path) -> dict:
+    """{instrument key: [entry, ...] in the order written} from every journal in the folder (this
+    process's and those of copies that ended), read once while they are unchanged. A line cut short (a
+    process ended while writing it) is skipped."""
+    sig = []
+    try:
+        files = sorted(dirpath.glob(JOURNAL_GLOB))
+        for f in files:
+            st = f.stat()
+            sig.append((f.name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return {}
+    hit = _journals.get(str(dirpath))
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    rows = []
+    for f in files:
+        try:
+            raw = f.read_bytes()
+        except OSError:
+            continue
+        for line in raw.split(b"\n"):
+            if not line.strip():
+                continue
+            try:
+                d = jsonutil.loads(line)
+                t, items = float(d["t"]), list(d["i"].items())
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            rows.extend((t, key, e) for key, e in items if isinstance(e, dict))
+    rows.sort(key=lambda r: r[0])
+    by_key: dict = {}
+    for _, key, e in rows:
+        by_key.setdefault(key, []).append(e)
+    _journals[str(dirpath)] = (sig, by_key)
+    return by_key
+
+
+def clean_journals(dirpath: Path, saved: set) -> int:
+    """After a full save of every instrument (`saved`: their keys), this process's journal is older than
+    the files, and so is that of a copy that has ended if it holds only instruments in `saved` (or is
+    over 40 days old): removed. Returns how many."""
+    n = 0
+    try:
+        files = list(dirpath.glob(JOURNAL_GLOB))
+    except OSError:
+        return 0
+    for f in files:
+        parts = f.name.split(".")
+        pid = int(parts[1]) if len(parts) == 3 and parts[1].isdigit() else None
+        try:
+            if pid != os.getpid():
+                if pid is not None and _alive(pid):
+                    continue
+                if time.time() - f.stat().st_mtime < JOURNAL_MAX_AGE:
+                    keys = {key for line in f.read_bytes().split(b"\n") if line.strip()
+                            for key in _line_keys(line)}
+                    if not keys <= saved:
+                        continue
+            f.unlink()
+            n += 1
+        except OSError:
+            pass
+    _journals.pop(str(dirpath), None)
+    return n
+
+
+def _line_keys(line: bytes) -> list:
+    try:
+        return list(jsonutil.loads(line)["i"])
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def _put_steps(g, part: dict, now: float) -> None:
+    k_now = int(now // g.step)
+    for n, (v, lv) in enumerate(zip(part["c"], part["l"])):
+        k = part["k0"] + n
+        if k >= k_now or k <= k_now - g.size:
+            continue
+        g.put(k, NaN if v is None else float(v), bool(lv))
+
+
+def _put_volumes(v5, part: dict, now: float) -> None:
+    k_now = int(now // v5.step)
+    for n, (q, tb) in enumerate(zip(part["q"], part["tb"])):
+        k = part["k0"] + n
+        if k >= k_now or k <= k_now - v5.size:
+            continue
+        v5.put(k, NaN if q is None else q, NaN if tb is None else tb)
 
 
 DAILY_FILE = "daily.json"
@@ -193,28 +391,30 @@ def load(dirpath: Path, inst: Instrument, now: float) -> int | None:
     if version not in (1, 2, 3, 4, VERSION) or d.get("key") != inst.key:
         return None
     for name in ("g1", "g5"):
-        part = d.get(name)
-        if not part:
-            continue
-        g = getattr(inst, name)
-        k_now = int(now // g.step)
-        for n, (v, lv) in enumerate(zip(part["c"], part["l"])):
-            k = part["k0"] + n
-            if k >= k_now or k <= k_now - g.size:
-                continue
-            g.put(k, NaN if v is None else float(v), bool(lv))
-        if inst.hours == "us_regular":
-            # any version: a start-up download that failed until after the first roll left shut hours
-            # empty in format 4 too (and later starts download only from the newest value)
-            _session_closes(g, inst.hours, rewrite=version < 3)
+        if d.get(name):
+            _put_steps(getattr(inst, name), d[name], now)
     if inst.v5 is not None and d.get("v5"):
-        part = d["v5"]
-        k_now = int(now // inst.v5.step)
-        for n, (q, tb) in enumerate(zip(part["q"], part["tb"])):
-            k = part["k0"] + n
-            if k >= k_now or k <= k_now - inst.v5.size:
+        _put_volumes(inst.v5, d["v5"], now)
+    # ...then what the journal holds of what changed since this file was written (its own entries only:
+    # one made against an older file is older than this one; a cache written before has none)
+    gen = d.get("gen")
+    inst._cache_gen = gen if isinstance(gen, str) else None
+    last = None
+    if inst._cache_gen is not None:
+        for e in _journal_entries(dirpath).get(inst.key, ()):
+            if e.get("b") != inst._cache_gen:
                 continue
-            inst.v5.put(k, NaN if q is None else q, NaN if tb is None else tb)
+            for name in ("g1", "g5"):
+                if e.get(name):
+                    _put_steps(getattr(inst, name), e[name], now)
+            if inst.v5 is not None and e.get("v5"):
+                _put_volumes(inst.v5, e["v5"], now)
+            last = e
+    if inst.hours == "us_regular":
+        # any version: a start-up download that failed until after the first roll left shut hours
+        # empty in format 4 too (and later starts download only from the newest value)
+        for g in (inst.g1, inst.g5):
+            _session_closes(g, inst.hours, rewrite=version < 3)
     g = inst.g5
     if g.last_k is not None and not (inst.price == inst.price):
         # the newest step that held data (its live flag), not a stretch carried after it: a cache saved
@@ -228,8 +428,9 @@ def load(dirpath: Path, inst: Instrument, now: float) -> int | None:
         if k is not None:
             inst.price = g.get(k)
             inst.ts = (k + 1) * g.step
-    if "from" in d:
-        f = d["from"]
+    src = last if last is not None and "f" in last else None
+    if src is not None or "from" in d:
+        f = src["f"] if src is not None else d["from"]
         inst.dl_from = float(f) if isinstance(f, (int, float)) and math.isfinite(f) else None
     elif inst.g5.last_k is not None:
         # an older cache: its first value is as far as it reaches (a first download cut short left one
@@ -244,10 +445,15 @@ def load(dirpath: Path, inst: Instrument, now: float) -> int | None:
             k = j
         inst.dl_from = None if k is None else k * g.step
     mark_holes(inst, untrusted=version == 1 or (inst.hours == "us_regular" and version < 5), now=now)
-    for name, h in (d.get("holes") or {}).items():   # (saved gaps: at the oldest step its grid holds)
+    saved = last.get("h") if last is not None else d.get("holes")   # (the journal's are the newer)
+    for name, h in (saved if isinstance(saved, dict) else {}).items():   # (at the oldest step its grid holds)
         g = getattr(inst, name, None) if name in inst.holes else None
         if g is not None and isinstance(h, (int, float)) and math.isfinite(h):
             inst._hole(name, max(float(h), (int(now // g.step) - g.size + 1) * g.step))
+    # what was just read is in the cache already: nothing to journal until something changes
+    for r in _rings(inst):
+        r.dirty = None
+    inst._saved_meta = _meta(inst)
     return inst.g5.last_k
 
 

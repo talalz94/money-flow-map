@@ -1,5 +1,7 @@
 import datetime as dt
 
+import pytest
+
 from conftest import ny_ts
 from moneyflow import clock
 
@@ -266,3 +268,143 @@ def test_downloads_keep_the_bars_closed_by_the_corrected_clock_not_the_pcs(monke
         return k, c, y
     for rows in asyncio.run(go()):
         assert [r[0] for r in rows] == closed
+
+
+
+# ── NTP cross-checked against an HTTPS time ────────────────────────────────────────────────────────
+def _ntp_and_https(monkeypatch, ntp: dict, https):
+    """Stub NTP answers per server ((offset, rtt) or an exception) and the HTTPS time ((offset,
+    uncertainty) or an exception)."""
+    def query(srv, timeout=2.0):
+        a = ntp[srv]
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    def https_time(url=None, timeout=None):
+        if isinstance(https, Exception):
+            raise https
+        return https
+    monkeypatch.setattr(clock, "sntp_query", query)
+    monkeypatch.setattr(clock, "https_time", https_time)
+    return clock.Clock(servers=tuple(ntp))
+
+
+def test_ntp_that_every_server_answers_days_off_is_not_followed_where_the_https_time_disagrees(monkeypatch):
+    """One box intercepting NTP can answer for every server with the same wrong time: four replies two
+    days off, all agreeing, set the clock two days back (market hours, the 17:00 roll and every data
+    age two days off). Binance's HTTPS time (TLS, asked at the same moment) says the PC is right: NTP
+    is not followed, and the HTTPS time (milliseconds) sets the offset."""
+    two_days = -172800.0
+    ntp = {s: (two_days + i / 100, 0.02 + i / 100) for i, s in enumerate("abcd")}
+    c = _ntp_and_https(monkeypatch, ntp, (0.05, 0.3))
+    assert c.sync_blocking() and c.server == "https api.binance.com" and abs(c.offset - 0.05) < 1e-9
+    assert c.info()["time_check"] == {"https_offset_ms": 50.0, "https_uncertainty_ms": 300.0, "ntp_followed": False}
+    # an HTTPS time of whole seconds only (a Date header) that agrees with the clock in use: kept as it is
+    c = _ntp_and_https(monkeypatch, ntp, (0.4, 1.0))
+    assert not c.sync_blocking() and c.offset == 0.0 and c.server is None
+
+
+def test_a_pc_clock_days_off_is_still_corrected_where_ntp_and_the_https_time_agree(monkeypatch):
+    """A PC clock 30 hours or 2 days behind (a wrong date after a BIOS reset): the NTP servers agree, and
+    so does the HTTPS time: NTP is followed, as before."""
+    ntp = {"a": (108000.2, 0.03), "b": (108000.1, 0.02), "c": (108000.3, 0.04), "d": OSError("x")}
+    c = _ntp_and_https(monkeypatch, ntp, (108000.4, 0.3))
+    assert c.sync_blocking() and c.server == "b" and abs(c.offset - 108000.1) < 1e-9
+    assert c.info()["time_check"]["ntp_followed"] is True
+    ntp = {"a": (172800.0, 0.03), "b": (172800.2, 0.05), "c": OSError("x"), "d": OSError("x")}
+    c = _ntp_and_https(monkeypatch, ntp, (172799.7, 0.6))
+    assert c.sync_blocking() and c.server == "a" and abs(c.offset - 172800.0) < 1e-9
+
+
+def test_ntp_agreeing_with_the_https_time_is_followed_with_its_own_precision(monkeypatch):
+    """The usual case: NTP within the HTTPS time's uncertainty (plus a second): NTP's offset, not the
+    coarser HTTPS one. (The development PC's clock ran 0.95 s fast.)"""
+    ntp = {"a": (-0.95, 0.03), "b": (-0.951, 0.02), "c": (-0.96, 0.04), "d": OSError("x")}
+    c = _ntp_and_https(monkeypatch, ntp, (-0.7, 0.35))
+    assert c.sync_blocking() and c.server == "b" and abs(c.offset + 0.951) < 1e-9
+    c = _ntp_and_https(monkeypatch, ntp, (-0.95 + 1.3, 0.35))           # within the bound (0.35 + 1.0)
+    assert c.sync_blocking() and c.server == "b"
+    c = _ntp_and_https(monkeypatch, ntp, (-0.95 + 1.36, 0.35))          # just beyond the bound (0.35 + 1.0)
+    assert c.sync_blocking() and c.server == "https api.binance.com"
+
+
+def test_without_an_https_time_ntp_is_taken_as_before(monkeypatch):
+    """Offline or HTTPS blocked: no cross-check, NTP as before (even every server two days off, all
+    agreeing: there is nothing to tell it from a PC clock two days off); checked at the next sync."""
+    ntp = {s: (-172800.0 + i / 100, 0.02 + i / 100) for i, s in enumerate("abcd")}
+    c = _ntp_and_https(monkeypatch, ntp, OSError("getaddrinfo failed"))
+    assert c.sync_blocking() and c.server == "a" and abs(c.offset + 172800.0) < 1e-9
+    assert c.info()["time_check"] is None
+
+
+def test_a_lone_ntp_reply_days_off_is_ignored_and_the_https_time_used_if_ntp_has_nothing_else(monkeypatch):
+    """One well-formed NTP reply 1024 weeks off is not taken (as before); with no other NTP answer (UDP
+    blocked, or that one only) a precise HTTPS time sets the offset, one of whole seconds only where the
+    offset in use is further off than it can tell."""
+    week1024 = -1024 * 7 * 86400.0
+    ntp = {"a": (week1024, 0.01), "b": OSError("x"), "c": OSError("x"), "d": OSError("x")}
+    c = _ntp_and_https(monkeypatch, ntp, OSError("offline"))
+    assert not c.sync_blocking() and c.offset == 0.0                       # as before
+    c = _ntp_and_https(monkeypatch, ntp, (0.1, 0.3))
+    assert c.sync_blocking() and abs(c.offset - 0.1) < 1e-9
+    c = _ntp_and_https(monkeypatch, {s: OSError("x") for s in "abcd"}, (7.0, 1.2))   # coarse, but 7 s off
+    assert c.sync_blocking() and abs(c.offset - 7.0) < 1e-9
+
+
+def test_the_https_time_is_read_from_binances_answer_or_its_date_header():
+    """serverTime in milliseconds, taken at the middle of the round trip (uncertainty: half of it plus the
+    server's own time); else the answer's Date header (whole seconds: its middle); else nothing."""
+    t0, t3 = 1795528800.0, 1795528800.2
+    off, unc = clock.parse_https_time(b'{"serverTime":1795528800350}', None, t0, t3)
+    assert abs(off - 0.25) < 1e-6 and abs(unc - (0.1 + clock.HTTPS_SERVER_S)) < 1e-6
+    off, unc = clock.parse_https_time(b"<html>forbidden</html>", "Sat, 28 Nov 2026 20:00:03 GMT", t0, t3)
+    d = 1795896003.0
+    assert abs(off - (d + 0.5 - (t0 + 0.1))) < 1e-6 and abs(unc - (0.1 + 0.5 + clock.HTTPS_SERVER_S)) < 1e-6
+    with pytest.raises(OSError):
+        clock.parse_https_time(b'{"serverTime": true}', None, t0, t3)
+    with pytest.raises(OSError):
+        clock.parse_https_time(b"", "not a date", t0, t3)
+
+
+def test_an_error_answer_still_gives_its_date(monkeypatch):
+    """Binance answering 451 or 403 (a region it refuses) still dates its answer: its Date header."""
+    import email.message
+    import urllib.error
+    import urllib.request
+    hdrs = email.message.Message()
+    hdrs["Date"] = "Sat, 28 Nov 2026 20:00:03 GMT"
+
+    def refuse(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 451, "Unavailable For Legal Reasons", hdrs, None)
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    body, date, t0, t3 = clock.fetch_https_time()
+    assert body == b"" and date == "Sat, 28 Nov 2026 20:00:03 GMT" and t0 <= t3
+    off, _ = clock.parse_https_time(body, date, t0, t3)
+    assert abs(off - (1795896003.5 - (t0 + t3) / 2)) < 1e-6
+
+
+def test_the_https_time_is_asked_alongside_ntp_and_waited_for(monkeypatch):
+    """The cross-check adds no time to a sync but its own beyond NTP's: asked on a thread of its own while
+    NTP's servers answer (here the first NTP query waits for it to have been asked), and waited for (up
+    to its timeout) before NTP's offset is taken: an answer that comes after NTP's last server counts."""
+    import threading
+    asked, ntp_done, https_asked = [], threading.Event(), threading.Event()
+
+    def query(srv, timeout=2.0):
+        if not asked:
+            asked.append(https_asked.wait(2.0))                          # the HTTPS time already asked?
+        else:
+            asked.append(True)
+        if len(asked) == 4:
+            ntp_done.set()
+        return (-172800.0, 0.03)                                          # every server two days off
+
+    def https_time(url=None, timeout=None):
+        https_asked.set()
+        ntp_done.wait(5.0)                                                # answers after NTP's last server
+        return (0.05, 0.3)
+    monkeypatch.setattr(clock, "sntp_query", query)
+    monkeypatch.setattr(clock, "https_time", https_time)
+    c = clock.Clock(servers=("a", "b", "c", "d"))
+    assert c.sync_blocking() and asked[0] is True and abs(c.offset - 0.05) < 1e-9

@@ -18,6 +18,17 @@ def ny_ts(y, m, d, hh=0, mm=0) -> float:
     return dt.datetime(y, m, d, hh, mm, tzinfo=NY).timestamp()
 
 
+@pytest.fixture(autouse=True)
+def _no_yahoo_fx(monkeypatch):
+    """Offline: Yahoo's FX quotes (the FX legs' back-fill) fail unless a test stubs them (the dollar
+    then comes from ICE's DXY, as the tests written before them expect)."""
+    from moneyflow.connectors import pollers
+
+    async def offline(*a, **k):
+        raise OSError("Yahoo FX not stubbed in this test")
+    monkeypatch.setattr(pollers, "yahoo_fx", offline)
+
+
 @pytest.fixture
 def cfg(tmp_path):
     """Defaults only (no user files), data in a temp folder."""
@@ -58,3 +69,14 @@ def keys():
     k.set("ALPACA_SECRET", "TESTSECRET67890")
     k.set("FINNHUB_KEY", "finnhubtesttoken")
     return k
+
+
+@pytest.fixture(autouse=True)
+def _no_https_time(monkeypatch):
+    """No test asks Binance for the time (the clock's HTTPS cross-check of NTP): offline, as without a
+    network. The cross-check's own tests stub it themselves."""
+    from moneyflow import clock
+
+    def offline(url=None, timeout=None):
+        raise OSError("no network in tests")
+    monkeypatch.setattr(clock, "https_time", offline)

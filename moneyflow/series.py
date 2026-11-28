@@ -39,13 +39,14 @@ class Grid:
     """Ring buffer of step closes. Step k covers [k*step, (k+1)*step); vals[k] is the last value
     seen in it. Unwritten or invalidated steps read as NaN."""
 
-    __slots__ = ("step", "size", "vals", "live", "last_k")
+    __slots__ = ("step", "size", "vals", "live", "last_k", "dirty")
 
     def __init__(self, step: int, size: int):
         self.step, self.size = step, size
         self.vals = array("d", [NaN]) * size
         self.live = bytearray(size)
         self.last_k: int | None = None
+        self.dirty: int | None = None     # the oldest step written since the cache last had it (history)
 
     def k_of(self, ts: float) -> int:
         return int(ts // self.step)
@@ -64,6 +65,9 @@ class Grid:
         i = k % self.size
         self.vals[i] = value
         self.live[i] = 1 if live else 0
+        # (the skipped steps are past the newest one: a load writing k invalidates them the same way)
+        if self.dirty is None or k < self.dirty:
+            self.dirty = k
 
     def get(self, k: int) -> float:
         last = self.last_k
@@ -105,13 +109,14 @@ def _newest_value(g: Grid, k_now: int) -> int | None:
 class VolumeRing:
     """Per-step traded volume aligned with a Grid (quote currency; taker-buy part optional)."""
 
-    __slots__ = ("step", "size", "q", "tb", "last_k")
+    __slots__ = ("step", "size", "q", "tb", "last_k", "dirty")
 
     def __init__(self, step: int, size: int):
         self.step, self.size = step, size
         self.q = array("d", [NaN]) * size
         self.tb = array("d", [NaN]) * size
         self.last_k: int | None = None
+        self.dirty: int | None = None     # (as Grid's)
 
     def put(self, k: int, q: float, tb: float = NaN) -> None:
         last = self.last_k
@@ -126,6 +131,8 @@ class VolumeRing:
             self.last_k = k
         i = k % self.size
         self.q[i], self.tb[i] = q, tb
+        if self.dirty is None or k < self.dirty:
+            self.dirty = k
 
     def get(self, k: int) -> tuple[float, float]:
         last = self.last_k
@@ -217,6 +224,10 @@ class Instrument:
         # down, a crash) left minutes of data, every later download started from them, and the 35 days
         # before them were never fetched (σ unknown on every window, for weeks).
         self.dl_from: float | None = None
+        # its cache file's generation (history.save writes a new one each time; None: no file of this
+        # format yet), which the journal's entries of what changed since are made against
+        self._cache_gen: str | None = None
+        self._saved_meta = None             # (its gaps, its download reach) as the cache last had them
         # Its live feed is set up (the engine's tick says so: an ETF with its key): a market that opens
         # before that feed was heard at all this run has its session steps unknown, gaps to download
         # (roll). Without a feed (an ETF without a key) they are carried, as before.
@@ -314,6 +325,27 @@ class Instrument:
         h = self.holes.get(grid)
         if h is None or t0 < h:
             self.holes[grid] = t0
+
+    def missing_from(self, grid: str, t: float) -> float | None:
+        """The first open step from `t` on that the grid has no value for (None: none)."""
+        g = self.g1 if grid == "g1" else self.g5
+        if g.last_k is None:
+            return None
+        for k in range(-int(-t // g.step), g.last_k + 1):
+            if g.get(k) != g.get(k) and clock.market_open(self.hours, (k + 1) * g.step - 1):
+                return k * g.step
+        return None
+
+    def carried_since(self, since: float, now: float) -> None:
+        """Its steps from `since` to `now` were carried, not read (its feed's keys refused meanwhile): a gap
+        from the first open one in each grid, for the back-fill."""
+        for name, g in (("g1", self.g1), ("g5", self.g5)):
+            k = int(since // g.step)
+            while (k + 1) * g.step <= now:
+                if clock.market_open(self.hours, (k + 1) * g.step - 1):
+                    self._hole(name, k * g.step)
+                    break
+                k += 5 if g.step == G1_STEP and (k * g.step) % G5_STEP == 0 else 1   # (sessions open on 5-minute steps)
 
     def note_message(self, recv_ts: float, ev_ts: float | None = None) -> None:
         """A message that proves the feed is alive without a new price (e.g. an unchanged quote)."""
@@ -613,10 +645,18 @@ class Instrument:
             (since is not None and h < until and since <= max(h, (k_until - g.size + 2) * step))
             or (by_k and max(by_k) * step >= h
                 and (k_first * step <= h or k_first <= k_until - g.size + 2)))
+        # An ETF's price stale since a session minute its feed missed, with no gap left to fill (the
+        # back-fill gave it up): a download that covers that minute makes it current all the same.
+        # Left stale, a session downloaded after a give-up kept the night after it unknown (1H unknown
+        # all evening, all weekend after a Friday).
+        sf = self._stale_from if session and h is None else None
+        stale_covered = sf is not None and (
+            (since is not None and since <= sf < until)
+            or (bool(by_k) and max(by_k) * step >= sf and k_first * step <= sf))
         if unknown:                          # the gap is from what this answer left unknown
             t_u = min(unknown) * step
             self.holes[grid] = t_u if h is None or covered else min(h, t_u)
-        elif covered:
+        elif covered or stale_covered:
             # the exchange's own data now covers the gap. A step the roll closed during the download,
             # after its end, is still empty if the feed missed it or, before the first live price, if
             # it came after the gap: the next attempt's (cleared with the gap, a minute closed while a

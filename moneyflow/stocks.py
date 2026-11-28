@@ -250,12 +250,15 @@ def from_node(r: float, sig: float, rvol, price: float) -> dict | None:
 
 
 def screen(book: "StockBook", tf: str, now: float, z_min: float, score_min: float, slots: int,
-           exact: dict | None = None, sigma: dict | None = None) -> dict:
+           exact: dict | None = None, sigma: dict | None = None, known: set | None = None) -> dict:
     """Rank the universe for one window: {"picks": [...], "top": [...], "screened": n}. `exact` holds the
     map's own numbers, {perpetual: (log return, σ, rvol, price)}, for stocks it already reads (the
     current and recent picks): those are ranked on exactly what their node shows, so a pick never
     disagrees with its node after the next screen. The others use the hourly bars, with `sigma`
-    {perpetual: σ} where a better one is known (1M: a stock's year of daily closes)."""
+    {perpetual: σ} where a better one is known (1M: a stock's year of daily closes). `known` (1M): the
+    stocks that may be picked, those ranked on their year (or whose year was fetched and is too short
+    to say more): one that clears the rule on hourly bars alone is not picked but listed under
+    "pending" [(perpetual, ticker)], for its year to be fetched and the screen to run again."""
     rows = []
     for sym, h in book.hourly.items():
         px = book.last.get(sym)
@@ -270,11 +273,17 @@ def screen(book: "StockBook", tf: str, now: float, z_min: float, score_min: floa
         s.update(symbol=sym, ticker=book.ticker.get(sym, sym.removesuffix("USDT")))
         rows.append(s)
     rows.sort(key=lambda s: -s["score"])
-    picks = [s for s in rows if abs(s["z"]) >= z_min and s["score"] >= score_min][:max(0, slots)]
+    clear = [s for s in rows if abs(s["z"]) >= z_min and s["score"] >= score_min]
+    picks = [s for s in clear if known is None or s["symbol"] in known][:max(0, slots)]
     for i, s in enumerate(picks):
         s["rank"] = i + 1
         s["why"] = why_text(s, tf, len(rows))
-    return {"picks": picks, "top": rows[:5], "screened": len(rows)}
+    out = {"picks": picks, "top": rows[:5], "screened": len(rows)}
+    if known is not None:
+        pending = [(s["symbol"], s["ticker"]) for s in clear if s["symbol"] not in known][:max(0, slots)]
+        if pending:
+            out["pending"] = pending
+    return out
 
 
 TF_PHRASE = {"1h": "in the last hour", "today": "today", "1w": "this week", "1m": "this month"}

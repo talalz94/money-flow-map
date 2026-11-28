@@ -30,6 +30,15 @@ _NTP_DELTA = 2208988800
 NTP_MAX_OFFSET_S = 86400.0     # a correction over a day: a bad reply, unless another server agrees
 NTP_MAX_RTT_S = 5.0
 NTP_AGREE_S = 0.5              # replies whose offsets agree within this
+# An independent time over HTTPS, asked alongside NTP: Binance's server time (its market-data API, no
+# key, a host the app asks anyway; milliseconds), else the answer's Date header (seconds). TLS makes it
+# hard to forge where NTP's plain UDP is not: one box intercepting NTP and answering for every server
+# with the same wrong time (days off, all agreeing) was followed.
+HTTPS_TIME_URL = "https://api.binance.com/api/v3/time"
+HTTPS_TIMEOUT_S = 2.0          # (as one NTP server's): a sync waits at most this for it
+HTTPS_SERVER_S = 0.25          # the server's own time between receiving the request and answering
+HTTPS_AGREE_S = 1.0            # NTP within this of the HTTPS time (beyond its uncertainty): confirmed
+HTTPS_PRECISE_S = 0.75         # an HTTPS time this certain is used itself where NTP is not followed
 
 
 class NTPError(ValueError):
@@ -81,6 +90,49 @@ def sntp_query(server: str, timeout: float = 2.0) -> tuple[float, float]:
     return parse_sntp_reply(data, sent, t0, t3)
 
 
+def parse_https_time(body: bytes, date: str | None, t0: float, t3: float) -> tuple[float, float]:
+    """(offset_s, uncertainty_s) of the local clock from an HTTPS answer to a request sent at t0 and
+    answered at t3: its JSON `serverTime` (ms), else its Date header (whole seconds: the true time is
+    within that second). offset = true time - local time."""
+    import email.utils
+    import json
+    half = max(0.0, t3 - t0) / 2
+    try:
+        ms = json.loads(body or b"{}").get("serverTime")
+    except (ValueError, AttributeError):
+        ms = None
+    if isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms > 0:
+        return ms / 1000.0 - (t0 + half), half + HTTPS_SERVER_S
+    if date:
+        try:
+            d = email.utils.parsedate_to_datetime(date).timestamp()
+        except (TypeError, ValueError, IndexError, OverflowError):
+            d = None
+        if d is not None:
+            return d + 0.5 - (t0 + half), half + 0.5 + HTTPS_SERVER_S
+    raise OSError("no time in the answer")
+
+
+def fetch_https_time(url: str = HTTPS_TIME_URL, timeout: float = HTTPS_TIMEOUT_S) -> tuple[bytes, str | None, float, float]:
+    """One HTTPS request for the time: (body, Date header, sent at, answered at). An error answer (HTTP
+    4xx/5xx: a region Binance refuses) still carries the server's Date header."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "moneyflow/1.0"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body, date = r.read(4096), r.headers.get("Date")
+    except urllib.error.HTTPError as e:
+        body, date = b"", (e.headers.get("Date") if e.headers is not None else None)
+    return body, date, t0, time.time()
+
+
+def https_time(url: str = HTTPS_TIME_URL, timeout: float = HTTPS_TIMEOUT_S) -> tuple[float, float]:
+    """(offset_s, uncertainty_s) of the local clock against the HTTPS time."""
+    return parse_https_time(*fetch_https_time(url, timeout))
+
+
 def pick_offset(replies: list[tuple[str, float, float]]) -> tuple[str, float, float] | None:
     """The reply to trust among (server, offset, rtt): of those within NTP_AGREE_S of the replies'
     median offset, the shortest round trip. Replies within a day win over any that correct by more:
@@ -106,12 +158,14 @@ def pick_offset(replies: list[tuple[str, float, float]]) -> tuple[str, float, fl
 class Clock:
     """Epoch seconds corrected by the measured NTP offset. `fixed` freezes time (tests/replay)."""
 
-    def __init__(self, servers=NTP_SERVERS, fixed: float | None = None):
+    def __init__(self, servers=NTP_SERVERS, fixed: float | None = None, https_url: str | None = HTTPS_TIME_URL):
         self.servers = tuple(servers)
+        self.https_url = https_url
         self.offset = 0.0
         self.rtt = None
         self.synced_at = None
         self.server = None
+        self.time_check: dict | None = None     # the last sync's HTTPS cross-check (info)
         self._fixed = fixed
 
     def now(self) -> float:
@@ -126,8 +180,26 @@ class Clock:
         if self._fixed is not None:
             self._fixed += seconds
 
+    def _https_check(self, out: dict) -> None:
+        try:
+            out["time"] = https_time(self.https_url)
+        except Exception as e:  # noqa: BLE001 - offline, blocked, no time in the answer: no check
+            out["error"] = f"{type(e).__name__}: {e}"[:160]
+
     def sync_blocking(self) -> bool:
-        """Measure the offset; a failed or doubtful sync leaves the one in use (the PC's clock at first)."""
+        """Measure the offset; a failed or doubtful sync leaves the one in use (the PC's clock at first).
+        NTP is cross-checked against an HTTPS time asked at the same moment (no time added): an NTP
+        offset more than HTTPS_AGREE_S beyond the HTTPS time's own uncertainty from it is not followed
+        (one box intercepting NTP can answer for every server), and then, or when NTP has no usable
+        answer, the HTTPS time sets the offset itself if it is precise or the offset in use is further off
+        than it can tell. Without an HTTPS time (offline, blocked) NTP is taken as before."""
+        import threading
+        import urllib.parse
+        check: dict = {}
+        th = None
+        if self.https_url:
+            th = threading.Thread(target=self._https_check, args=(check,), name="https-time", daemon=True)
+            th.start()
         replies = []
         for srv in self.servers:
             try:
@@ -139,6 +211,29 @@ class Clock:
                 continue
             replies.append((srv, off, rtt))
         best = pick_offset(replies)
+        if th is not None:
+            th.join(HTTPS_TIMEOUT_S + 1.0)
+        h = check.get("time")
+        self.time_check = None if h is None else {"https_offset_ms": round(h[0] * 1000, 1),
+                                                  "https_uncertainty_ms": round(h[1] * 1000, 1), "ntp_followed": None}
+        if h is not None:
+            bound = h[1] + HTTPS_AGREE_S
+            if best is not None and abs(best[1] - h[0]) > bound:
+                log.warning("NTP %s corrects the clock by %+.1f s but the HTTPS time says %+.1f s (within %.1f s): "
+                            "NTP not followed", best[0], best[1], h[0], bound)
+                best = None
+            if best is None:
+                self.time_check["ntp_followed"] = False
+                if h[1] <= HTTPS_PRECISE_S or abs(self.offset - h[0]) > bound:
+                    host = urllib.parse.urlsplit(self.https_url).hostname or "?"
+                    self.server, self.offset, self.rtt = f"https {host}", h[0], 2 * max(0.0, h[1] - HTTPS_SERVER_S)
+                    self.synced_at = time.time()
+                    log.info("clock offset %+.0f ms (HTTPS time, uncertainty %.0f ms)", self.offset * 1000, h[1] * 1000)
+                    return True
+                log.warning("NTP not usable; the HTTPS time agrees with the clock offset in use (%+.0f ms)",
+                            self.offset * 1000)
+                return False
+            self.time_check["ntp_followed"] = True
         if best is None:
             why = ("no usable reply" if not replies else "its one reply corrects over a day" if len(replies) == 1
                    else "the servers disagree")
@@ -157,7 +252,8 @@ class Clock:
     def info(self) -> dict:
         return {"offset_ms": round(self.offset * 1000, 1), "ntp_server": self.server,
                 "ntp_rtt_ms": None if self.rtt is None else round(self.rtt * 1000, 1),
-                "synced_at": iso(self.synced_at) if self.synced_at else None}
+                "synced_at": iso(self.synced_at) if self.synced_at else None,
+                "time_check": self.time_check}
 
 
 # ── formatting ──────────────────────────────────────────────────────────────────────────────────
