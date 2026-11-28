@@ -219,7 +219,10 @@ Each component is in σ units, clipped to ±4. Weights are in the config (`[risk
 | Tech leadership | z(Nasdaq 100) − z(S&P 500) | 0.05 |
 
 - `S` = the weighted mean of the available components. `score = round(100 · tanh(S / 1.5))`.
-- Labels: ≤ −60 RISK-OFF, −60…−20 leaning risk-off, ±20 mixed, 20…60 leaning risk-on, ≥ 60 RISK-ON.
+- Labels, the same on both sides: ≤ −60 RISK-OFF, −59…−20 leaning risk-off, −19…+19 mixed, +20…+59
+  leaning risk-on, ≥ +60 RISK-ON (the score is a whole number). The gauge's colour and the narrative's
+  risk line use the same bounds (−60 read leaning while +60 read RISK-ON, and −20 read MIXED in the
+  risk-off red).
 - Missing inputs, such as HYG/IEF outside US hours, drop out and the weights are renormalised. `coverage` reports the live share of weight.
 - Because z-scores remove scale, a leveraged or futures-based proxy (UVXY ≈ 1.5× short-term VIX futures) gives a z close to that of what it tracks.
 
@@ -568,7 +571,8 @@ Run `python -m moneyflow check --seconds 120` to measure again. It writes a JSON
 - **DefiLlama:** free, no key. Uses 1 call per hour, plus history twice a day.
 - **FRED:** 120 calls/min per key. Uses 3 calls per 6 h.
 - **Cboe delayed quotes and Yahoo:** delayed data for personal use. Yahoo's API is unofficial, so it is used sparingly: VIX once a minute while VIX is calculated, DXY history at start, 1M's daily closes (4 symbols, or 10 without an Alpaca key) once a day, and (only without an Alpaca key) two history requests per ETF at start. `[connectors.yahoo] enabled = false` stops every one of them.
-- **federalreserve.gov:** public domain. Polled once a day.
+- **federalreserve.gov:** public domain. Polled once a day, also across restarts and wakes (within a
+  day of the last fetch the cache is used; it was fetched at every start and after every wake).
 - **Forex Factory weekly export:** polled every 2 h.
 - **RSS:** publishers' public feeds. Each is polled every 3 min with ETag / If-Modified-Since. Headlines link back to the publisher.
 
@@ -595,6 +599,10 @@ env_files = [".env", "../my-other-project/.env"]
 [general]
 local_timezone = "Asia/Karachi"   # the second clock; "" (the default) = this PC's own zone
 ```
+A `local_timezone` that is not in the tz database (e.g. "Asia/Islamabad"; Pakistan's is Asia/Karachi)
+stops the start with a config error, like the other mistakes; it used to pass, and then every snapshot
+failed (the API answered 500, the dashboard stayed empty).
+
 Only the four key names above are read from those files. Other secrets in them, such as e-mail
 passwords or exchange trading keys, are never loaded. Values are never printed, logged, cached or
 served:
@@ -734,7 +742,12 @@ external requests** (no CDNs, no web fonts).
 **Interaction**
 - Hover a node (or **tap** it on a touch screen) to see its price, source, data age and latency, plus a larger chart of the move.
 - On a **phone** the map re-flows into two columns with shorter labels and compact badges. The legend moves below the map.
-- The news wire shows headlines immediately and loops seamlessly. New headlines join at the end of a loop, so it never jumps back.
+- The news wire shows headlines immediately and loops seamlessly. New headlines join at the end of a
+  loop, so it never jumps back; with MOTION OFF or the OS asking for reduced motion (the wire stands
+  still) they are shown at once, and a moving wire held under the mouse shows them after two loops at
+  most. Each headline's age is counted from when it was published and kept current every 15 s. (A still
+  wire kept the page load's headlines, ages frozen, for as long as it was open: "60s ago" on a 2-hour-old
+  headline.)
 - The hover card also shows:
   - the move and σ in all four windows, and the typical 1σ move;
   - relative volume and net taker flow;
@@ -869,7 +882,11 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     session again). While the network is down (nothing heard since an attempt began: no stream's
     message, no poll answered) it asks nothing until a feed is heard again, then at once: on the
     back-off every attempt failed at once all along an outage (a start offline from 9:15 to 16:30 New
-    York: 59 Alpaca requests, 3 now). Once the feeds deliver again, the back-off starts again from
+    York: 59 Alpaca requests, 2 now, also in the default config). A poll round with no answer counts
+    for nothing: RSS's round in which every feed failed is a failed round (it ended the wait every 3
+    minutes in the default config, 80 attempts in a 4-hour outage where 1 is enough, and showed RSS
+    green), and the stock screen's rounds waiting for the map's history ask nothing. Once the feeds
+    deliver again, the back-off starts again from
     30 s (grown over an outage, an answer just after it that missed one ETF waited up to 15 minutes
     for the next). It
     stops only when nothing is missing, or when three answers in a row had no data for a gap: the
@@ -882,7 +899,16 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     hours, from its newest value, not 35 days back). The dollar's six FX legs have no history of
     their own: a gap in them is downloaded from Yahoo's quotes of the same six pairs (EURUSD=X ...:
     1-minute bars over the gap only, one request a pair, the 5-minute closes from them), and the dollar
-    over the gap is computed from its legs again. Before, it re-downloaded ICE's DXY (Yahoo), 60 days
+    over the gap is computed from its legs again. While a leg's feed stays down (Finnhub refusing this
+    copy, or its stream down with the network up), every minute is a gap: it is refilled from Yahoo's
+    quotes at most every 5 minutes (one request a pair), never over a minute the feed covered again
+    (Yahoo's newest bar can still be forming), and a back-fill that refilled only the FX legs writes no
+    file (their files are not read at a start; the journal each minute carries their steps). It was a
+    back-fill and a full rewrite of every cache file each minute: in an hour refused, 59 back-fills,
+    64 full saves and 354 Yahoo requests; now 12, none beyond the 10-minute saves, and 72. At a start,
+    each leg without a price takes the last hour of Yahoo's quotes of its pair (not over FX's shut
+    hours): with Finnhub refusing this copy from its start the legs had no price, nothing was asked,
+    and the dollar kept the start's ICE value all day. Before, it re-downloaded ICE's DXY (Yahoo), 60 days
     each time, about 10 minutes late: a short Finnhub outage's minutes were given up at once as "no
     exchange data" (unknown for good), and with Finnhub refused while the network was up (a second
     copy holding its one stream) every new minute started a back-fill of its own: 60 an hour, each
@@ -994,11 +1020,11 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
   the downloads starting from the newest value, kept for 35 days (1W read SPY +1.000% a week later,
   true +0.613%). For an ETF with an Alpaca key (its session can be downloaded, and its REST fallback
   tells a refused stream from the network down), and for an FX leg with a Finnhub key and Yahoo on
-  (filled from Yahoo's quotes of the pair, below): carried, the computed dollar was flat over them
-  and kept so (10 minutes 0.08% off after a 30-minute outage). An ETF without a key is carried, as
-  before, and so is an FX leg while Finnhub refuses the stream (another copy holds the key's one
-  stream: no feed at all) or with Yahoo off.
-- **Another app holds Alpaca's single stream:** the free plan allows one, and Alpaca refuses the second with code 406. The service waits 5 min between retries and meanwhile polls the latest IEX trades over REST every 20 s.
+  (filled from Yahoo's quotes of the pair, below). An ETF without a key is carried, as before, and so
+  is an FX leg with Yahoo off. A Finnhub refusing this copy (another copy holds the key's one stream)
+  is a feed that does not deliver: its legs' minutes are gaps, refilled from Yahoo's quotes every 5
+  minutes.
+- **Another app holds Alpaca's single stream:** the free plan allows one, and Alpaca refuses the second with code 406. The service waits 5 min between retries and meanwhile polls the latest IEX trades over REST every 20 s while the network is up. With the network down (nothing heard for 30 s: no stream's message, no poll answered) a failed round backs off, 10 s doubling to 15 min, and the wait ends as soon as anything is heard again: in a 4-hour outage 22 requests instead of 713, and the ETFs' first price 2.1 s after the network's return (9.9 s before).
   - It waits for Alpaca's login answer before subscribing, so a refusal is never mistaken for bad keys.
   - The fallback's status says what it is doing ("standby (stream connected)", "standby (US market
     closed)", "polling (stream down)"); it was cleared right after each round, so the sources panel
@@ -1011,7 +1037,13 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
   says why ("Alpaca refused the keys: ETFs are read without a key (Yahoo history, no live prints)").
   A later login that succeeds (a hiccup on Alpaca's side, the keys renewed) reads the ETFs with the
   key again (they stayed keyless until a restart), and the session minutes carried meanwhile are a
-  gap from the first one since the refusal, downloaded with the key.
+  gap from the first one since the refusal, downloaded with the key. A refusal of Alpaca's REST API
+  after a login the stream accepted refuses REST only (a REST-only permission or feed problem, an
+  incident on its REST side): the ETFs' history and daily closes come from Yahoo, the stream keeps its
+  prints, and the REST fallback asks nothing; each later accepted login asks REST again once.
+  Refusing the stream too, the back-fill at such a login read the ETFs as without a key again 15 s
+  later, stale until the close. Refused before any accepted login, the keys are refused everywhere,
+  as above.
   What the ETFs had heard of their feed before the refusal is forgotten: the refusal comes a round
   trip after the first tick, and with that feed time every session minute became a gap, back-filled
   from Yahoo each minute all session (20 requests and a full cache save each time, about 390 a day).
@@ -1080,8 +1112,14 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
   about 270 KB and 0.3 s of CPU an hour). Each file has a generation, and each journal entry names
   the one it was made against: the next start reads each file, then the journal's entries made
   against it (an older file's entries, or a line cut short, are skipped). A full save of every
-  instrument makes every entry older than the files: the journal is removed, and so is that of a copy
-  that has ended once its files were all saved again. At a close (a window close, Ctrl+C, a logoff),
+  instrument makes every entry older than the files: the journals are removed, those of copies that
+  have ended too (also one with a stock this run does not have: picked again, a stock downloads from
+  its newest cached value; kept, such journals stayed up to 40 days and were read again at every full
+  save and every pick's load). A running copy's journal is its own. When Windows keeps refusing to
+  replace one file (read-only, or held open without delete sharing), that instrument's entries are
+  kept, merged into one in this process's journal (3 hours of a refusal: 2 KB, where every minute's
+  line of every instrument had piled up: 331 KB), and its data comes back at the next start. An
+  instrument with minutes but no 5-minute step yet gets a file too. At a close (a window close, Ctrl+C, a logoff),
   what changed goes to the journal (above). The files are written in a worker thread, from the list of instruments taken on the event loop (which picks
   and drops stocks meanwhile: reading its live list from the thread failed), one save at a time. An
   error in a housekeeping round is logged and the next round runs (one failed save had ended wake
@@ -1157,7 +1195,16 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     waiting for its year and every pick confirmed on its node's numbers before it is shown in
     `tests/test_stocks.py`; the journal: a close writing what changed since the last full save, each
     minute's entry, a torn line or an older file's entries skipped, a full save removing it, a
-    forced end losing about a minute.
+    forced end losing about a minute;
+  - a REST refusal after the stream's login refusing REST only; a poll round with no answer not taken
+    for the network (RSS with every feed failing, the stock screen waiting); the Alpaca fallback
+    backing off while the network is down and asking at once when it is heard; ended runs' journals
+    with their picks removed, a refused file's entries merged, an instrument without a 5-minute step
+    getting a file; an FX gap while Finnhub stays down refilled every 5 minutes without a file write,
+    a copy refused from its start filled from Yahoo, no Yahoo at a start over FX's shut hours; the
+    risk labels symmetric at their bounds and the narrative's level with them (`tests/test_flow.py`,
+    `tests/test_narrative.py`); a `local_timezone` that is not a zone stopping the start and the FOMC
+    page once a day (`tests/test_fed_news_config.py`); WebSocket input that is not an object ignored.
 
 **Sleep, tested live** (24 Nov 2026, US session). The running service was **frozen for 150 s**
 (process suspended, which is what it experiences during sleep), then resumed:
@@ -1257,7 +1304,7 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
   - path-traversal attempts are all 404, with nothing leaked;
   - foreign Host headers are refused;
   - write methods get 405;
-  - malformed, binary and oversized WebSocket input neither crashes nor blocks anything, and a stalled client doesn't stall others;
+  - malformed (not JSON, or JSON that is not an object), binary and oversized WebSocket input neither crashes nor blocks anything (valid JSON that was not an object raised and dropped the connection), and a stalled client doesn't stall others;
   - no key appears in any response.
 - **More recovery and calendar tests:**
   - the network down for a while, then back;
@@ -1955,8 +2002,8 @@ now:
 | **The same, back at 11:00** | UUP's 9:30-11:00 (18 five-minute steps) unknown for good | right |
 | **The keys revoked at 10:30, accepted again at 11:00** | 10:30-11:00 carried (29 of 30 SPY minutes off the tape); 1H at 12:00 +0.230% (true +0.153%) | downloaded at the login (2 Alpaca requests): all right, 1H right from 11:01 |
 | **Offline from 9:15 to 16:30** (Alpaca requests, each failing at once) | 59 (back at 11:00: 15) | 3 (3): nothing asked until a feed is heard again; the session downloaded at the return, 1W right a week later |
-| **Started offline at 10:00, back at 10:30** (the FX legs before Finnhub is heard) | carried: the computed dollar 10 minutes 0.08% off, kept so | gaps, filled from Yahoo's quotes of the six pairs: 0 wrong |
-| **Finnhub refused from 11:00, the network up** (a second copy; to 12:00) | a back-fill every minute: 60, with 118 Yahoo requests (each ICE's 60 days), 59 full cache saves, 354 "no exchange data" lines | one back-fill on its back-off: 48 small requests (the gap only), 8 saves, no such line; 0 wrong, the newest minutes unknown between asks (14 at 12:00), the node stale |
+| **Started offline at 10:00, back at 10:30** (the FX legs before Finnhub is heard) | carried: the computed dollar 10 minutes 0.08% off, kept so (on a harness that gave the legs a cached price: the app loads none, and in the real engine the dollar over such an outage came from ICE, right before and after: the twentieth round's review) | gaps, filled from Yahoo's quotes of the six pairs: 0 wrong |
+| **Finnhub refused from 11:00, the network up** (a second copy; to 12:00) | a back-fill every minute: 60, with 118 Yahoo requests (each ICE's 60 days), 59 full cache saves, 354 "no exchange data" lines | the dollar's minutes filled from Yahoo's quotes (0 wrong), but still a back-fill and a full rewrite of every cache file each minute (59 back-fills, 64 saves, 354 small requests in the hour; this round's test stand-in never returned Yahoo's newest minute): fixed in the twentieth round |
 | **Finnhub silent for 5 minutes** | 11:00-11:04 of the dollar unknown for good; 10 requests of ICE's 60 days | filled: 0 unknown; 30 small requests |
 | **Every NTP server answering the same wrong time** (one box intercepting NTP; 2 days off, or 30 s) | followed: the clock 2 days (30 s) off | not followed: Binance's HTTPS time (error 0.000 s, -0.001 s); a PC clock 30 hours or 2 days off still corrected; a sync 0.26-0.33 s instead of 0.21 s |
 | **A 1M candidate whose year says z +1.86** (the rule: 2; on hourly bars +2.8) | shown for 5 minutes at a start as the month's most unusual move, and picked again at every start | never shown ("Checking X against a year of daily closes..." for the seconds that takes); 6 kline requests instead of 9 |
@@ -1992,6 +2039,49 @@ now:
   write skips) was equivalent: removed. A test of the NTP check that timed sleeps (they stretch under
   load) waits for events now.
 
+**Twentieth round (29 Nov 2026): the review of dbff1b2.** The nine issues it confirmed (four new in
+the nineteenth round) and one more found while fixing them. Checked on the review's own harnesses
+(offline: the real engine on a virtual clock, every provider stubbed; the real dashboard script in
+node), on the code before this round (dbff1b2) and now:
+
+| | Before | Now |
+|---|---|---|
+| **Alpaca's REST refusing the keys all day, the stream accepting them** (a login again at 10:10) | the back-fill at that login refused the keys everywhere again: the ETFs stale to the close (SPY TODAY -0.677% at 15:55, true -0.148%), 109 of 150 SPY minutes wrong | REST refused only, the stream's prints kept: every read right, 0 wrong |
+| **30 runs on one folder, each ending with a pick** | ended runs' journals kept up to 40 days: 26 files, 412 KB, read again at every full save (0.08 s) and every pick's load | removed at the next full save: the last run's only, 0.002 s |
+| **One cache file refused for 3 hours** | this process's journal grew every minute: 331 KB | 2 KB (that instrument's entries merged); its data back at the next start |
+| **A 4-hour outage with RSS on** (the default) | the wait for the network ended at each RSS round: 80 back-fill attempts, 1,040 Binance, 160 Yahoo and 80 Alpaca requests failing; RSS shown green | 1 attempt, 13 / 2 / 1, as with RSS off; RSS shown failing |
+| **Started offline 9:15-16:30 with RSS on** | 151 Alpaca 5-minute requests | 2 |
+| **The Alpaca REST fallback in a 4-hour outage** | 713 requests, one every 20 s, all failing | 22 (backing off); the ETFs' first price 2.1 s after the return (9.9 s) |
+| **Finnhub refusing this copy for an hour after it was heard** | 59 back-fills, 64 full saves, 354 Yahoo requests | 12, the 6 ten-minute saves only, 72; the dollar right |
+| **Finnhub's stream down 3 hours, the network up** | 175 back-fills, 199 saves, 1,050 requests | 35, 18, 210; 180 of 180 minutes right |
+| **Finnhub refusing this copy from its own start** (3 hours) | the dollar frozen at the start's ICE value: 180 of 180 minutes unknown | filled from Yahoo's quotes every 5 minutes: 179 right (the newest unknown), 0 wrong |
+| **The news wire with MOTION OFF or reduced motion** | new headlines never shown, ages frozen ("60s ago" 2 hours later) | shown at once, ages current |
+| **The same with MOTION ON, a quiet half hour** | ages stale until the next headline | current (every 15 s) |
+| **local_timezone = "Asia/Islamabad"** | accepted; then every snapshot failed (API 500, dashboard empty) | a config error at the start |
+| **The risk meter at -60 / -20** | LEANING RISK-OFF / MIXED drawn in the risk-off red | RISK-OFF / LEANING RISK-OFF, as +60 / +20 read on the other side |
+| **WebSocket input [] / "1h" / 1 / null** | an error, the connection dropped | ignored, the connection stays |
+| **The FOMC page at a start or a wake within a day of the last fetch** | fetched | from the cache |
+
+- **Corrected in the nineteenth round's note:** its Finnhub-refused row (its test's stand-in never
+  returned Yahoo's newest minute: with Yahoo current it was a back-fill and a full save each minute)
+  and its offline-start FX row (a harness gave the legs a cached price the app does not load).
+- **Still as before** (the earlier rounds' runs, on this code): an offline start back at 11:00 or
+  16:30 (every session step right, 1W right a week later), a first answer without UUP's bars (right
+  from 16:32; the weekend after a Friday right), the keys accepted again (0 off), keys refused or
+  revoked (no back-fill), the refused stream asleep over an open, Thanksgiving or a weekend (every
+  step right), the day nothing trades (no back-fill), 200 outages over the close and 120 in a session
+  (none taken as covered), the review's live-run caches (the same next downloads).
+- **Lifecycle fuzzers** (dbff1b2 against now, the same seeds): 470 lifecycles, each the same as
+  before: none worse.
+- **Tests: 372 pass** (and 1 skipped on a clean copy: the replay test needs local recordings).
+- **Hard kills** (the review's kill test on the journal: 6 × 3 runs, and 8 × 4 within 0.7 s of each
+  start): 0 values corrupt, 0 lost.
+- **Mutation check: 53 of 53 changes are caught**, on this round's code only, each part on its own
+  branch with the full suite as the baseline: 18 of the Alpaca REST, poll and fallback code, 14 of the
+  journals' cleanup, 11 of the FX legs' cadence and start, 10 of the time zone, the risk bounds, the
+  WebSocket input and the FOMC page. The wire's change, in the dashboard's script, is checked in node
+  on the real script with a real snapshot. Two FX tests were too weak at first: strengthened.
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -2009,8 +2099,10 @@ More caveats:
 - **Outside US hours** the HYG/IEF credit component drops out of the risk meter.
 - **After a restart, the dollar needs a first tick from all six FX pairs.** Usually that takes
   seconds. In the rollover lull just after 17:00 New York it took up to 11 minutes (24 Nov). Until
-  then the node shows ICE's last DXY, marked stale, and the Finnhub source lists the silent pairs
-  ("no tick yet from …").
+  then it is computed from Yahoo's quotes of the pairs taken at the start (the last hour's; a leg
+  that has ticked uses its own), marked stale, and the Finnhub source lists the silent pairs ("no tick
+  yet from …"). (The legs had no price before their first tick, so the node showed ICE's last value,
+  10 minutes late.)
 - **σ adapts to the recent regime.** After a volatile month the same % move earns a smaller σ.
 - **Edges are inference.** Several assets falling while one rises will draw edges from all of
   them. The correlation weighting keeps co-moving pairs out, but it cannot prove causation.
@@ -2046,9 +2138,9 @@ cannot be done from inside the app, each for the reason given:
   against: NTP is followed, as any clock would, until a sync reaches the HTTPS time (every 30 minutes
   and after a wake).
 - **Finnhub allows one stream per key.** A second copy of the app (or another program with the same
-  key) is refused. That copy's FX legs then have no live feed: the dollar is filled from Yahoo's FX
-  quotes at the back-fill's pace (up to 15 minutes between asks), its newest minutes are unknown
-  meanwhile, and its node reads stale. Run one copy (other apps can read this one's API).
+  key) is refused. That copy's FX legs then have no live feed: the dollar is filled from Yahoo's quotes
+  of the pairs every 5 minutes (one request a pair), its newest minutes unknown meanwhile, and its node
+  reads stale. Run one copy (other apps can read this one's API).
 - **Without an Alpaca key (or with the keys refused) the ETFs have no live feed:** Alpaca's IEX data
   needs a (free) key, and no other free source streams them. Their history comes from Yahoo's chart at
   the start; after that their steps are carried (asked each minute, Yahoo's chart would be the

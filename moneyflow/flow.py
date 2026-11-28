@@ -173,15 +173,19 @@ DEFAULT_COMPONENTS = [
     RiskComponent("tech_leadership", "spread", ["ndx", "spx"], 0.05, "Nasdaq 100 vs S&P 500"),
 ]
 
-REGIMES = [(-100, -60, "RISK-OFF"), (-60, -20, "LEANING RISK-OFF"), (-20, 20, "MIXED"),
-           (20, 60, "LEANING RISK-ON"), (60, 101, "RISK-ON")]
+RISK_LEAN, RISK_FULL = 20, 60      # |score| from which the meter leans, and from which it is RISK-ON / OFF
 
 
 def regime_label(score: float) -> str:
-    for lo, hi, name in REGIMES:
-        if lo <= score < hi:
-            return name
-    return "RISK-OFF" if score < 0 else "RISK-ON"
+    """Symmetric about 0: <= -60 RISK-OFF, -60 < s <= -20 LEANING RISK-OFF, -20 < s < 20 MIXED, 20 <= s < 60
+    LEANING RISK-ON, >= 60 RISK-ON. (Half-open ranges read -60 as leaning but +60 as RISK-ON, and -20 as
+    MIXED while the gauge drew it in the risk-off red.) The gauge's colour and the narrative's level use
+    the same bounds."""
+    a = abs(score)
+    if a < RISK_LEAN:
+        return "MIXED"
+    side = "RISK-ON" if score > 0 else "RISK-OFF"
+    return side if a >= RISK_FULL else "LEANING " + side
 
 
 def risk_composite(z: dict[str, float], components=None, scale: float = 1.5, clip: float = 4.0) -> dict:

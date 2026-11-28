@@ -60,8 +60,8 @@ def _remark(rings, marks) -> None:
 
 
 def save(dirpath: Path, inst: Instrument) -> bool:
-    if inst.g5.last_k is None:
-        return False
+    if inst.g5.last_k is None and inst.g1.last_k is None:
+        return False                    # (minutes only, no 5-minute step yet: a file too, for the journal)
     dirpath.mkdir(parents=True, exist_ok=True)
     # what is written from here on is marked again (the journal's next entry); a failed save marks
     # back what it took
@@ -213,18 +213,9 @@ def _journal_entries(dirpath: Path) -> dict:
     rows = []
     for f in files:
         try:
-            raw = f.read_bytes()
+            rows.extend(_rows(f.read_bytes()))
         except OSError:
             continue
-        for line in raw.split(b"\n"):
-            if not line.strip():
-                continue
-            try:
-                d = jsonutil.loads(line)
-                t, items = float(d["t"]), list(d["i"].items())
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-            rows.extend((t, key, e) for key, e in items if isinstance(e, dict))
     rows.sort(key=lambda r: r[0])
     by_key: dict = {}
     for _, key, e in rows:
@@ -233,27 +224,56 @@ def _journal_entries(dirpath: Path) -> dict:
     return by_key
 
 
-def clean_journals(dirpath: Path, saved: set) -> int:
-    """After a full save of every instrument (`saved`: their keys), this process's journal is older than
-    the files, and so is that of a copy that has ended if it holds only instruments in `saved` (or is
-    over 40 days old): removed. Returns how many."""
-    n = 0
+JOURNAL_RUNNING_MAX_AGE = 86400.0             # (a running copy writes its journal each minute)
+
+
+def clean_journals(dirpath: Path, saved: set, failed: set = frozenset()) -> int:
+    """After a full save of every instrument (`saved`: their keys; `failed`: those whose file was not
+    replaced), what the journals hold of the instruments just written is older than their files; of an
+    instrument this process does not have (a stock a copy that ended had picked) it is dropped: picked
+    again, a stock downloads from its newest cached value, so at most those minutes are fetched again.
+    (Kept for an ended copy, such a journal stayed up to 40 days and was read again at every full save
+    and every picked stock's load: one more for each run that ended with a pick.) What is left, the
+    entries of an instrument whose file was not replaced (they apply to its older file), moves into this
+    process's journal, merged into one entry per instrument and file: one file Windows kept refusing to
+    replace had left every minute's line of every instrument in it for as long as the refusal held. A
+    running copy's journal is its own (one untouched for a day is not: a process id used again).
+    Returns how many files were removed."""
+    now = time.time()
     try:
         files = list(dirpath.glob(JOURNAL_GLOB))
     except OSError:
         return 0
+    own, rows, done = _journal_file(dirpath), [], []
     for f in files:
         parts = f.name.split(".")
         pid = int(parts[1]) if len(parts) == 3 and parts[1].isdigit() else None
         try:
-            if pid != os.getpid():
-                if pid is not None and _alive(pid):
-                    continue
-                if time.time() - f.stat().st_mtime < JOURNAL_MAX_AGE:
-                    keys = {key for line in f.read_bytes().split(b"\n") if line.strip()
-                            for key in _line_keys(line)}
-                    if not keys <= saved:
-                        continue
+            if f != own and pid is not None and _alive(pid) and now - f.stat().st_mtime < JOURNAL_RUNNING_MAX_AGE:
+                continue
+            if failed:
+                rows.extend(r for r in _rows(f.read_bytes()) if r[1] in failed and now - r[0] < JOURNAL_MAX_AGE)
+            done.append(f)
+        except OSError:
+            pass                                      # (unread: left as it is)
+    kept = False
+    if rows:
+        # written before the files it replaces are removed (a stop in between leaves entries twice:
+        # applied again, an entry changes nothing)
+        tmp = own.with_suffix(".tmp")
+        try:
+            tmp.write_bytes(b"".join(jsonutil.dumps_compact_bytes({"t": t, "i": {key: e}}) + b"\n"
+                                     for t, key, e in _merged(rows)))
+            tmp.replace(own)
+            kept = True
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            return 0                                  # (nothing removed that was not moved)
+    n = 0
+    for f in done:
+        if kept and f == own:
+            continue
+        try:
             f.unlink()
             n += 1
         except OSError:
@@ -262,11 +282,49 @@ def clean_journals(dirpath: Path, saved: set) -> int:
     return n
 
 
-def _line_keys(line: bytes) -> list:
-    try:
-        return list(jsonutil.loads(line)["i"])
-    except (ValueError, KeyError, TypeError):
-        return []
+def _rows(raw: bytes) -> list:
+    """[(time, instrument key, entry)] of a journal's lines (a line cut short is skipped)."""
+    out = []
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            d = jsonutil.loads(line)
+            t, items = float(d["t"]), list(d["i"].items())
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        out.extend((t, key, e) for key, e in items if isinstance(e, dict))
+    return out
+
+
+def _merged(rows: list) -> list:
+    """[(time, key, entry)]: an instrument's entries made against one file, one after another, as one
+    entry (the steps written last win; the gaps and download reach of the last one), at the time of the
+    last one. Each entry starts at or before the step after the previous one's end: the steps are one run."""
+    by: dict = {}
+    for t, key, e in sorted(rows, key=lambda r: r[0]):
+        by.setdefault((key, e.get("b")), []).append((t, e))
+    out = []
+    for (key, b), es in by.items():
+        m: dict = {"b": b}
+        for name, cols in (("g1", ("c", "l")), ("g5", ("c", "l")), ("v5", ("q", "tb"))):
+            steps: dict = {}
+            for _, e in es:
+                part = e.get(name)
+                if isinstance(part, dict):
+                    for i, vals in enumerate(zip(*(part.get(c) or [] for c in cols))):
+                        steps[part["k0"] + i] = vals
+            if steps:
+                k0, k1 = min(steps), max(steps)
+                blank = (None, False) if name != "v5" else (None, None)
+                m[name] = {"k0": k0, **{c: [steps.get(k, blank)[j] for k in range(k0, k1 + 1)]
+                                        for j, c in enumerate(cols)}}
+        last = es[-1][1]
+        for f in ("h", "f"):
+            if f in last:
+                m[f] = last[f]
+        out.append((es[-1][0], key, m))
+    return sorted(out, key=lambda r: r[0])
 
 
 def _put_steps(g, part: dict, now: float) -> None:

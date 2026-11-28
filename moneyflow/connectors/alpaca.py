@@ -22,6 +22,7 @@ def _hdr(keys) -> dict:
 
 
 KEYS_REFUSED = "Alpaca refused the keys: ETFs are read without a key (Yahoo history, no live prints)"
+REST_REFUSED = "Alpaca's REST refuses the keys the stream accepts: ETF history from Yahoo, prints from the stream"
 
 
 class StreamRefused(Exception):
@@ -97,6 +98,10 @@ class AlpacaStream(StreamConnector):
         self.quote_syms = {s.upper() for s in cfg.get("quote_symbols", [])}
         self.refused_until = 0.0
         self.auth_failed = False
+        # REST refuses the keys while the stream accepts them (a REST-only permission or feed problem,
+        # an incident on Alpaca's REST side): the ETFs' history comes from Yahoo, their prints from the stream
+        self.rest_refused = False
+        self.accepted = False               # a login of the stream's accepted (auth_failed: refused since)
 
     def add(self, symbol: str, inst) -> None:
         self.subs[symbol.upper()] = inst
@@ -130,6 +135,20 @@ class AlpacaStream(StreamConnector):
         for inst in self.subs.values():
             inst._seen_ts, inst._live_seen = float("nan"), False
 
+    def rest_refused_now(self, why: str) -> None:
+        """Alpaca's REST refused the keys (HTTP 401/403). After a login the stream accepted since the keys'
+        last refusal, that refuses REST only: the ETFs' history comes from Yahoo and the stream keeps its
+        prints. Refusing the stream too, the back-fill at a login the stream accepted, asking REST, read
+        the ETFs as without a key again 15 s later, stale until the close. Before any such login: the keys
+        are refused everywhere (keys_refused: one request, then read as without a key)."""
+        if self.accepted and not self.auth_failed:
+            if not self.rest_refused:
+                self.log.warning("Alpaca's REST refuses the keys the stream accepts (%s): ETF history from Yahoo, "
+                                 "prints from the stream", why[:160])
+            self.rest_refused = True
+            return
+        self.keys_refused(why)
+
     def url(self):
         return self.cfg.get("ws_url", "wss://stream.data.alpaca.markets/v2/iex")
 
@@ -146,6 +165,9 @@ class AlpacaStream(StreamConnector):
         except StreamRefused as e:
             self.refused(e.code, str(e))
             raise
+        # a login accepted: REST is asked again too (keys renewed, a REST incident over: it may accept them
+        # now; refusing, it refuses REST only, rest_refused_now), one request at the next download at most
+        self.accepted, self.rest_refused = True, False
         if self.auth_failed:                # refused before, accepted now: the ETFs are read with the key again
             self.auth_failed = False
             self.log.warning("Alpaca accepts the keys again: ETFs read with the key")
@@ -311,6 +333,9 @@ class AlpacaFallback(PollConnector):
         if self.auth_failed:
             self.health.detail = KEYS_REFUSED
             return STANDBY
+        if getattr(self.stream, "rest_refused", False):
+            self.health.detail = REST_REFUSED
+            return STANDBY
         now, subs = self.now(), self.stream.subs.values()
         if self.stream.health.state == "connected" and self.stream.ws is not None:
             if now - (getattr(self.stream.health, "last_msg", None) or 0.0) <= self.STREAM_QUIET_S:
@@ -328,8 +353,8 @@ class AlpacaFallback(PollConnector):
             j = await self.get_json(url, params={"symbols": ",".join(sorted(self.stream.subs)),
                                                  "feed": self.cfg.get("feed", "iex")}, headers=_hdr(self.keys))
         except Unauthorized as e:
-            self.stream.keys_refused(f"REST fallback: {e}")
-            self.health.detail = KEYS_REFUSED
+            self.stream.rest_refused_now(f"REST fallback: {e}")
+            self.health.detail = KEYS_REFUSED if self.auth_failed else REST_REFUSED
             return STANDBY
         recv = self.now()
         for sym, t in (j.get("trades") or {}).items():
@@ -342,6 +367,27 @@ class AlpacaFallback(PollConnector):
 
     def next_interval(self):
         return 20.0 if self.stream.health.state != "connected" else 60.0
+
+    # nothing heard this long when a round fails: the network is down
+    NET_DOWN_S, NET_POLL_S = 30.0, 2.0
+
+    def error_delay(self) -> float:
+        return self.backoff.next()          # 10 s doubling to 15 min; pause() keeps it to 20 s while the network is up
+
+    async def pause(self, delay: float, failed: bool) -> None:
+        """After a failed round with the network down (nothing heard for NET_DOWN_S: no stream's message, no
+        poll answered), the back-off (10 s doubling to 15 min), cut short as soon as anything is heard again:
+        asked every 20 s all along an outage, 713 requests failed in 4 hours, and the ETFs resume within
+        seconds of the network's return all the same. With the network up, a failed round waits 20 s at
+        most, as before, and a good one the interval (20 s while the stream is down, refused or silent)."""
+        heard = getattr(getattr(self.ctx, "engine", None), "_heard_since", None)
+        t = self.now()
+        if not failed or not callable(heard) or heard(t - self.NET_DOWN_S) is not False:
+            await self.sleep(min(delay, self.next_interval()) if failed else delay)
+            return
+        end = t + delay
+        while self.now() < end and heard(t) is False:
+            await self.sleep(min(self.NET_POLL_S, end - self.now()))
 
 
 def nan_to_none(x):

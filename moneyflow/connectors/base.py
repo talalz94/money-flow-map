@@ -338,6 +338,14 @@ class PollConnector(Connector):
         (The Alpaca fallback's standby rounds: as far as the network is known up.)"""
         return now
 
+    def error_delay(self) -> float:
+        """The wait after a failed round: the back-off (10 s doubling to 15 min), at most the interval."""
+        return min(self.next_interval(), self.backoff.next())
+
+    async def pause(self, delay: float, failed: bool) -> None:
+        """The wait before the next round (`failed`: this one raised)."""
+        await self.sleep(delay)
+
     async def run(self) -> None:
         ok, why = self.available()
         if not ok:
@@ -354,6 +362,7 @@ class PollConnector(Connector):
                 except Exception as e:  # noqa: BLE001 - a bad cache must not stop the poller
                     self.error(e, "cache")
         while True:
+            failed = False
             try:
                 # the last round's text (an error, "from cache") goes when a round starts, and what this
                 # round's poll says of itself stays ("standby (stream connected)"): cleared after every
@@ -385,5 +394,5 @@ class PollConnector(Connector):
             except Exception as e:  # noqa: BLE001
                 self.error(e, "poll")
                 self.health.state = "error"
-                delay = min(self.next_interval(), self.backoff.next())
-            await self.sleep(delay)
+                delay, failed = self.error_delay(), True
+            await self.pause(delay, failed)

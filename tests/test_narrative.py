@@ -55,3 +55,12 @@ def test_fed_and_caveats():
                            "caveats": ["US stock market closed."]})
     assert out[0]["id"] == "fed_close" and out[0]["level"] == "warn"
     assert out[-1]["id"] == "caveat"
+
+
+
+def test_the_risk_lines_level_follows_its_label_at_the_boundaries():
+    """The risk line was "info" (a grey dot) at +-20, where the meter reads LEANING RISK-ON / OFF."""
+    def level(score):
+        out = narrative.build("today", {}, [], {"score": score, "label": "x", "coverage": 1.0})
+        return next(b["level"] for b in out if b["id"] == "risk_regime")
+    assert [level(s) for s in (-21, -20, -19, 19, 20, 21)] == ["down", "down", "info", "info", "up", "up"]

@@ -368,6 +368,8 @@ def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
                         j = json.loads(msg.data)
                     except ValueError:
                         continue
+                    if not isinstance(j, dict):
+                        continue        # valid JSON but not an object ([], "1h", 1, null): ignored, as malformed input is
                     t = str(j.get("tf", "")).lower()
                     if t in TFS or t == "all":
                         hub.ws_clients[ws] = t

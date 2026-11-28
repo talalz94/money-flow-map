@@ -38,7 +38,7 @@ from array import array
 from collections import deque
 
 from . import clock, stats
-from .connectors.base import PollConnector
+from .connectors.base import STANDBY, PollConnector
 
 H = 3600.0
 D = 86400.0
@@ -463,9 +463,10 @@ class StockScanner(PollConnector):
                 continue
         self.book.on_prices(prices, now)
 
-    async def poll(self) -> None:
+    async def poll(self):
         if self.engine.seed_state.get("state") != "done":
-            return                              # the map's own history first (and Binance's budget)
+            self.health.detail = "waiting for the map's history"
+            return STANDBY                      # the map's own history first (and Binance's budget)
         now = self.now()
         await self._universe()
         await self._hourly(now)
@@ -473,6 +474,11 @@ class StockScanner(PollConnector):
         await self._prices(now)
         self.health.mark_msg(now)
         self.engine.on_stock_screen(self.book, now, missing=self.missing)
+
+    def heard(self, result, now: float) -> float | None:
+        """A round that waited for the map's history asked nothing: no sign of the network (taken as a poll
+        answered, it ended the start-up retries' wait for the network at an offline start)."""
+        return None if result == STANDBY else now
 
     def next_interval(self) -> float:
         if self.soon:

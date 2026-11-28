@@ -3149,13 +3149,14 @@ def test_the_etfs_downloads_record_how_far_back_they_reached(with_key, cfg, keys
 
 
 @pytest.mark.parametrize("case", ["heard_later", "refused", "no_yahoo"])
-def test_an_fx_leg_before_finnhub_is_heard_is_a_gap_unless_finnhub_refuses_it(case, cfg, keys, monkeypatch, tmp_path):
+def test_an_fx_leg_before_finnhub_is_heard_is_a_gap_unless_yahoo_is_off(case, cfg, keys, monkeypatch, tmp_path):
     """Started offline on a weekday, Finnhub not heard yet: the FX legs' minutes were carried at the
     cached price (the computed dollar flat over them, and kept so in its history: 10 minutes 0.08% off
     after a 30-minute outage). They are gaps now, filled from Yahoo's quotes of the same pairs, over
     the gap only (1-minute bars, one request a pair; the 5-minute closes from them), and the dollar
-    over them from its legs. Not while Finnhub refuses the stream (HTTP 429: another copy holds the
-    key's one stream: no feed, carried, as before), nor with Yahoo switched off (nothing to fill them)."""
+    over them from its legs. Also while Finnhub refuses the stream (HTTP 429: another copy holds the
+    key's one stream): carried, the dollar was flat, or with no price at all (a start) frozen at ICE's
+    start value. Not with Yahoo switched off (nothing to fill them): carried, as before."""
     from conftest import ny_ts
     from moneyflow.connectors import pollers
     from moneyflow.connectors.base import Health
@@ -3178,7 +3179,7 @@ def test_an_fx_leg_before_finnhub_is_heard_is_a_gap_unless_finnhub_refuses_it(ca
         clk.set_fixed(t)
         eng.tick()
     k5 = int(t0 // G5_STEP) + 1
-    if case != "heard_later":
+    if case == "no_yahoo":
         assert all(leg.holes == {"g1": None, "g5": None} for leg in legs) and not eng.holes()
         assert all(leg.g5.get(k5) == 1.1 for leg in legs)
         return
@@ -3623,8 +3624,8 @@ def test_a_journal_older_than_its_cache_file_is_ignored(cfg, keys):
 def test_each_minute_the_journal_gets_what_changed_and_a_full_save_clears_the_journals(cfg, keys, monkeypatch):
     """Each minute what changed since goes to the journal (nothing written when nothing changed); a full
     save of every instrument makes every entry older than the files: this process's journal is removed,
-    and so is an ended copy's that holds only instruments saved; a running copy's is kept, and an ended
-    copy's with an instrument this one does not have (a stock it had picked)."""
+    and so is an ended copy's, also one with an instrument this one does not have (a stock it had
+    picked: picked again, it downloads from its newest cached value); a running copy's is kept."""
     import os
     from conftest import ny_ts
     from moneyflow import history
@@ -3649,7 +3650,7 @@ def test_each_minute_the_journal_gets_what_changed_and_a_full_save_clears_the_jo
     running.write_bytes(line)
     monkeypatch.setattr(history, "_alive", lambda p: p in (os.getpid(), 4))
     eng.save_cache(list(eng.instruments.values()))
-    assert not mine.exists() and not gone.exists() and other.exists() and running.exists()
+    assert not mine.exists() and not gone.exists() and not other.exists() and running.exists()
 
 
 def test_a_forced_end_loses_at_most_the_minute_since_the_last_journal_line(cfg, keys):
@@ -3742,3 +3743,495 @@ def test_an_instrument_without_a_cache_file_gets_one_at_the_next_journal_line(cf
     assert history._file(eng.cache_dir, cb).exists() and cb._cache_gen is not None
     now = t0 + 2 * 60 + 30
     assert _same(eng, _restart(cfg, keys, eng, now), now) == []
+
+
+
+def test_ended_runs_journals_do_not_pile_up_with_the_stocks_they_had_picked(cfg, keys):
+    """An ended run's journal with a stock it had picked (one this run does not have) was kept up to 40
+    days, and every full save and every picked stock's load read all of them again: one more for each run
+    that ended with a pick (the review's 30 runs: 26 kept; at 200, a pick's load blocked the event loop
+    0.74 s). The next full save removes them: what they held of a stock not here is fetched again if it is
+    picked again (from its newest cached value)."""
+    import os
+    from conftest import ny_ts
+    from moneyflow import history
+    t0 = ny_ts(2026, 11, 24, 15, 0)
+    eng = _journal_engine(cfg, keys, t0)
+    for run in range(5):                                            # five runs that ended, each with a pick
+        pid = 999900 + run
+        (eng.cache_dir / f"journal.{pid}.jsonl").write_bytes(
+            b'{"t": %d, "i": {"binance_fut:NVDAUSDT": {"b": "x", "g1": {"k0": 1, "c": [1.0], "l": [true]}}}}\n' % (t0 + run))
+        _minutes(eng, t0, run * 10 + 1, run * 10 + 10, flush=True)
+        eng.save_cache(list(eng.instruments.values()))              # the full save
+        left = sorted(f.name for f in eng.cache_dir.glob("journal.*.jsonl"))
+        assert left == [], left
+    assert history._journal_entries(eng.cache_dir) == {}
+    import time as _time
+    reused = eng.cache_dir / "journal.4.jsonl"                    # its process id now another program's
+    reused.write_bytes(b'{"t": 1, "i": {"binance_fut:NVDAUSDT": {"b": "x"}}}\n')
+    day_old = _time.time() - 2 * 86400
+    os.utime(reused, (day_old, day_old))
+    fresh = eng.cache_dir / "journal.5.jsonl"                     # a running copy's, written a minute ago
+    fresh.write_bytes(reused.read_bytes())
+    real_alive = history._alive
+    history._alive = lambda p: p in (os.getpid(), 4, 5)
+    try:
+        eng.save_cache(list(eng.instruments.values()))
+    finally:
+        history._alive = real_alive
+    assert not reused.exists() and fresh.exists()
+
+
+def test_a_file_windows_keeps_refusing_leaves_only_its_entries_merged_in_the_journal(cfg, keys, monkeypatch):
+    """One cache file Windows keeps refusing to replace (read-only, or held open without delete sharing)
+    stopped every journal cleanup: this process's journal grew by every minute's line of every instrument
+    for as long as the refusal held, and an ended copy's stayed too (the review: 110 KB an hour with 17
+    instruments, read again whole at the next start). At each full save the journals now keep only that
+    instrument's entries, merged into one in this process's journal; its data still comes back."""
+    import json
+    import os
+    from conftest import ny_ts
+    from moneyflow import history
+    t0 = ny_ts(2026, 11, 24, 15, 0)
+    eng = _journal_engine(cfg, keys, t0)
+    sol = eng.instruments["binance_spot:SOLUSDT"]
+    real = history.save
+
+    def save(d, i):
+        if i.key == sol.key:
+            raise PermissionError(13, "Access is denied")             # (after the replace's retries)
+        return real(d, i)
+    monkeypatch.setattr(history, "save", save)
+    mine = eng.cache_dir / f"journal.{os.getpid()}.jsonl"
+    ended = eng.cache_dir / "journal.999993.jsonl"
+    sizes = []
+    for block in range(4):                                          # 40 minutes: each minute's line, a full save each 10
+        _minutes(eng, t0, block * 10 + 1, block * 10 + 10, flush=True)
+        if block == 1:
+            ended.write_bytes(mine.read_bytes()                     # an ended copy's lines (SOLUSDT among them)
+                              + b'{"t": 1, "i": {"binance_spot:SOLUSDT": {"b": "ancient"}}}\n')   # (40 days old)
+        if block == 2:
+            k = sol.g1.last_k - 5                                   # a step written again since (a back-fill)
+            sol.g1.put(k, 77.7, False)
+            sol.dl_from = t0 - 31 * 86400
+            eng.flush_journal()
+        eng.save_cache(list(eng.instruments.values()))
+        lines = [json.loads(x) for x in mine.read_bytes().split(b"\n") if x.strip()]
+        assert len(lines) == 1 and set(lines[0]["i"]) == {sol.key}  # one entry, of that instrument only
+        sizes.append(mine.stat().st_size)
+        if block >= 1:
+            assert not ended.exists()                               # (its entries moved in, merged)
+    assert sizes[-1] < 4000                                         # one instrument's 40 minutes, not every line
+    now = t0 + 40 * 60 + 30
+    again = _restart(cfg, keys, eng, now)
+    assert _same(eng, again, now) == []                             # its data comes back at the next start
+    assert again.instruments[sol.key].g1.get(k) == 77.7 and again.instruments[sol.key].dl_from == t0 - 31 * 86400
+    monkeypatch.setattr(history, "save", real)                      # the refusal ends: the next full save
+    eng.save_cache(list(eng.instruments.values()))
+    assert not mine.exists()
+
+
+def test_an_instrument_with_minutes_but_no_5_minute_step_gets_a_file_for_the_journal(cfg, keys):
+    """A start without a cache whose download failed: a stream's first minutes, before its first
+    5-minute step, were neither saved nor journaled (the save needed a 5-minute step), so a forced end
+    lost them (the review's killed copy: 4 instruments' first 4 minutes). They get a file too."""
+    from conftest import ny_ts
+    from moneyflow import history
+    from moneyflow.series import Grid
+    t0 = ny_ts(2026, 11, 24, 15, 0)
+    eng = _journal_engine(cfg, keys, t0)
+    cb = eng.instruments["coinbase:BTC-USD"]
+    history._file(eng.cache_dir, cb).unlink()
+    cb._cache_gen, cb.g5 = None, Grid(cb.g5.step, cb.g5.size)        # (no 5-minute step yet)
+    _minutes(eng, t0, 1, 3, flush=True)
+    assert cb.g5.last_k is None and cb.g1.last_k is not None and history._file(eng.cache_dir, cb).exists()
+    now = t0 + 3 * 60 + 30
+    again = _restart(cfg, keys, eng, now)
+    assert _same(eng, again, now) == [] and again.instruments[cb.key].g1.last_k == cb.g1.last_k
+
+
+# ── round 20: REST refusing the keys the stream accepts; a poll round with no answer ─────────────────
+def test_a_rest_refusal_after_the_streams_login_refuses_rest_only(cfg, keys, monkeypatch, tmp_path):
+    """Alpaca's stream accepts the keys, its REST API refuses them (a REST-only permission or feed
+    problem, an incident on Alpaca's REST side). Every REST refusal refused the keys everywhere: after a
+    login the stream accepted, the back-fill asking REST read the ETFs as without a key again 15 s later,
+    the stream's prints dropped, stale until the close. A refusal after such a login refuses REST only:
+    the ETFs' history comes from Yahoo, the stream's prints stay theirs, the fallback asks no REST, and
+    nothing asks REST again until the stream's next accepted login (once). Before any accepted login a
+    refusal still refuses the keys everywhere (one request, then read as without a key)."""
+    import json
+    from conftest import ny_ts
+    from moneyflow.connectors import alpaca as alp, binance as bn, pollers
+    from moneyflow.connectors.base import STANDBY, Unauthorized
+    now = ny_ts(2026, 11, 24, 10, 0)
+    eng, clk = _gap_engine(cfg, keys, now, tmp_path)
+    eng.cfg = dict(eng.cfg, connectors=dict(eng.cfg["connectors"], yahoo={"enabled": True}))
+    eng.make_connectors()
+    asked = []
+
+    async def bars(conn, symbols, tf, since, end=None, feed="iex"):
+        asked.append(tf)
+        raise Unauthorized("HTTP 401 forbidden")
+
+    async def chart(session, symbol, interval="5m", rng="60d", now=None):
+        step = {"5m": 300, "1m": 60, "1d": 86400}[interval]
+        t0 = int((now - (5 if rng == "5d" else 60) * 86400) // step) * step
+        return [(t, 80.0) for t in range(t0, int(now) - step, step) if clock.market_open("us_regular", t + step - 1)]
+    klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
+    monkeypatch.setattr(alp, "fetch_bars", bars)
+    monkeypatch.setattr(pollers, "yahoo_chart", chart)
+    monkeypatch.setattr(bn, "fetch_klines", klines)
+    stream, rest = eng.connectors["alpaca"], eng.connectors["alpaca_rest"]
+
+    class WS:
+        async def send_str(self, s):
+            pass
+
+        async def receive(self, timeout=None):
+            return types.SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps([{"T": "success", "msg": "authenticated"}]))
+    asyncio.run(stream.on_open(WS()))                       # the stream's login accepted
+    asyncio.run(eng.seed_history())                         # REST refuses: REST only
+    hyg = eng.instruments["alpaca:HYG"]
+    assert asked == ["5Min"] and not stream.auth_failed and stream.rest_refused and stream.available()[0]
+    assert hyg.extra["history_source"] == "Yahoo chart (Alpaca's REST refused the keys)" and hyg.price == 80.0
+    stream.on_text('[{"T": "t", "S": "HYG", "p": 81.0, "s": 100, "t": "2026-11-24T15:00:30Z"}]', now + 30)
+    assert hyg.live_seen and hyg.price == 81.0                                  # the stream's prints stay
+    stream.health.state, stream.ws = "reconnecting", None                       # (the stream down a while)
+    assert asyncio.run(rest.poll()) == STANDBY and "REST refuses" in rest.health.detail
+    asyncio.run(eng.seed_history(incremental=True))
+    assert asked == ["5Min"]                                # nothing asks REST again meanwhile
+    async def daily_bars(conn, symbols, tf, since, end=None, feed="iex"):
+        asked.append(tf)
+        raise Unauthorized("HTTP 401 forbidden")
+    monkeypatch.setattr(alp, "fetch_bars", daily_bars)
+    asyncio.run(eng.seed_daily(force=True))
+    assert "1Day" not in asked                              # the daily closes from Yahoo too
+    asyncio.run(stream.on_open(WS()))                       # the next accepted login asks it once more:
+    asyncio.run(eng.seed_daily(force=True))                 # the daily closes' REST refusal, REST only
+    assert asked[-1] == "1Day" and not stream.auth_failed and stream.rest_refused
+    asyncio.run(stream.on_open(WS()))
+    monkeypatch.setattr(alp, "fetch_bars", bars)
+    asyncio.run(eng.seed_history(incremental=True))         # ...the history's
+    assert asked[-1] == "5Min" and asked.count("5Min") == 2 and not stream.auth_failed and stream.rest_refused
+    asyncio.run(stream.on_open(WS()))
+
+    async def latest_refused(url, params=None, headers=None, timeout=None):
+        raise Unauthorized("HTTP 403 forbidden")
+    rest.get_json = latest_refused
+    clk.set_fixed(now + 120)                                # (past the fallback's first 30 s)
+    assert asyncio.run(rest.poll()) == STANDBY                # ...the fallback's (the stream down)
+    assert not stream.auth_failed and stream.rest_refused
+    # before any accepted login: refused everywhere, as before
+    eng2, _ = _gap_engine(cfg, keys, now, tmp_path)
+    eng2.cfg = eng.cfg
+    eng2.make_connectors()
+    asyncio.run(eng2.seed_history())
+    assert eng2.connectors["alpaca"].auth_failed and not eng2.connectors["alpaca"].available()[0]
+
+
+def test_a_poll_round_with_no_answer_is_not_the_network_heard(cfg, keys, tmp_path):
+    """RSS on by default: a round in which every feed failed (the network down) ended normally, so it set
+    the poller's last_ok, and Engine._heard_since took it for the network heard: the back-fill's and the
+    start-up retries' wait for the network ended every 3 minutes all along an outage (80 attempts in
+    4 hours where 1 is enough), and the sources strip showed RSS green. Such a round fails now; one with
+    any answer (a 304 too) does not. The stock screen's rounds that wait for the map's history ask
+    nothing: no sign of the network either."""
+    from moneyflow.connectors.base import STANDBY
+    from moneyflow.connectors.pollers import RssFeeds
+    from moneyflow.stocks import StockScanner
+
+    class Resp:
+        status, headers = 304, {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+    up = {"on": False}
+
+    def get(url, headers=None, timeout=None):
+        if not up["on"]:
+            raise OSError(11001, "getaddrinfo failed")
+        return Resp()
+    ctx = ctx_for(types.SimpleNamespace(get=get))
+    ctx.engine = types.SimpleNamespace(on_news=lambda items: None, seed_state={"state": "running"})
+    rss = RssFeeds(ctx, {"feeds": [{"url": "https://a.example/rss", "name": "a"}, {"url": "https://b.example/rss", "name": "b"}]})
+
+    async def stop(delay):
+        raise asyncio.CancelledError
+    rss.sleep = stop
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(rss.run())                                  # one round, every feed failing
+    assert rss.health.last_ok is None and rss.health.state == "error" and "no feed answered" in (rss.health.last_error or "")
+    up["on"] = True
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(rss.run())                                  # an answer (not modified): the network up
+    assert rss.health.last_ok is not None and rss.health.state == "ok"
+    # the stock screen waiting for the map's history: not a poll answered
+    scan = StockScanner(ctx, {"universe": ["NVDA"]})
+    scan.sleep = stop
+    assert asyncio.run(scan.poll()) == STANDBY and scan.heard(STANDBY, 100.0) is None
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(scan.run())
+    assert scan.health.last_ok is None
+    # ...as the engine sees them: nothing heard since an attempt began
+    eng, clk = _gap_engine(cfg, keys, 1795528800.0, tmp_path)
+    rss.health.last_ok, rss.health.last_msg = None, 1795528800.0
+    eng.connectors = {"rss": rss, "stocks": scan}
+    assert eng._heard_since(1795528800.0 - 60) is False
+
+
+
+def test_the_alpaca_fallback_backs_off_while_the_network_is_down_and_resumes_when_it_is_heard(keys):
+    """The REST fallback (the stream down) asked for the latest trades every 20 s all along an outage: 713
+    failed requests in 4 hours. With the network down (nothing heard for 30 s: no stream's message, no
+    poll answered) a failed round backs off (10 s doubling to 15 min), cut short as soon as anything is
+    heard again: the first round after the network's return within seconds. With the network up, a
+    failed round waits 20 s at most and a good one 20 s, as before."""
+    from conftest import ny_ts
+    from moneyflow.connectors.alpaca import AlpacaFallback
+    from moneyflow.connectors.base import Health
+    from moneyflow.series import Instrument
+    t0 = ny_ts(2026, 11, 23, 10, 0)
+    back = t0 + 4 * 3600
+    ctx = ctx_for(None)
+    ctx.keys = keys
+    ctx.clock.set_fixed(t0)
+    heard_at = {"t": t0 - 1}                     # the network last heard just before the outage
+    ctx.engine = types.SimpleNamespace(_heard_since=lambda t: heard_at["t"] is not None and heard_at["t"] >= t)
+    spy = Instrument("alpaca:SPY", "alpaca", "SPY", "us_regular")
+    stream = types.SimpleNamespace(health=Health("alpaca", "stream", "x"), ws=None, subs={"SPY": spy},
+                                   refused_until=t0 + 300, auth_failed=False, rest_refused=False,
+                                   available=lambda: (True, ""))
+    stream.health.state = "reconnecting"
+    fb = AlpacaFallback(ctx, {}, stream)
+    fb.started = t0 - 600
+    asked, answered, waits = [], [], []
+
+    async def get_json(url, params=None, headers=None, timeout=None):
+        asked.append(ctx.clock.now())
+        if heard_at["t"] < back and ctx.clock.now() < back:
+            raise OSError(11001, "getaddrinfo failed")
+        answered.append(ctx.clock.now())
+        return {"trades": {"SPY": {"p": 600.0, "t": "2026-11-23T19:00:01Z"}}}
+    fb.get_json = get_json
+
+    async def vsleep(seconds):
+        waits.append(seconds)
+        now = ctx.clock.now()
+        if now < back <= now + seconds:
+            heard_at["t"] = back + 0.5         # the network back: a stream's message half a second later
+        ctx.clock.set_fixed(now + seconds)
+        if len(answered) >= 3:
+            raise asyncio.CancelledError
+    fb.sleep = vsleep
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(fb.run())
+    down = [t for t in asked if t < back]
+    assert 10 <= len(down) <= 30                                    # backed off (713 at 20 s)
+    assert answered and answered[0] - back <= fb.NET_POLL_S + 1      # resumed within seconds of the return
+    assert answered[1] - answered[0] == 20.0 and answered[2] - answered[1] == 20.0    # then every 20 s
+    # the network up (a feed heard just now) and REST failing: 20 s at most between rounds, as before
+    ctx.clock.set_fixed(back + 10_000)
+    heard_at["t"] = ctx.clock.now()
+    fb.backoff.reset()
+    for _ in range(6):
+        fb.backoff.next()                                            # (a back-off already long)
+    waits.clear()
+
+    async def short(seconds):
+        waits.append(seconds)
+        raise asyncio.CancelledError
+    fb.sleep = short
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(fb.pause(fb.error_delay(), True))
+    assert waits == [20.0]
+
+
+# ── round 20: the dollar's FX legs while Finnhub is down or refuses this copy ─────────────────────────
+def _fx_engine(cfg, keys, t0, tmp_path):
+    from conftest import ny_ts  # noqa: F401
+    from moneyflow.connectors.base import Health
+    eng, clk = _gap_engine(cfg, keys, t0, tmp_path)
+    eng.cfg = dict(eng.cfg, connectors=dict(eng.cfg["connectors"], yahoo={"enabled": True}))
+    fh = types.SimpleNamespace(available=lambda: (True, ""), cfg={}, health=Health("finnhub", "stream", "x"),
+                               refused_until=0.0)
+    eng.connectors["finnhub"] = fh
+    usd = eng.series["usd"].inst
+    return eng, clk, fh, usd, list(usd.inputs)
+
+
+def _yahoo_fx(lag_s=0.0, asked=None):
+    """Yahoo's quotes of a pair, 1-minute bars to the newest closed minute (`lag_s` late): EURUSD 1.08,
+    the others 1.0 + their index / 10, as the legs' live prices in these tests."""
+    async def fx(session, symbol, interval, start, now):
+        if asked is not None:
+            asked.append((symbol, interval, start, now))
+        px = 1.08 if symbol == "EURUSD=X" else 1.25
+        return [(k * 60, px) for k in range(int(start // 60), int((now - lag_s) // 60))]
+    return fx
+
+
+@pytest.mark.parametrize("lag_s", [0.0, 75.0])
+def test_an_fx_gap_while_finnhub_stays_down_is_refilled_every_5_minutes_and_writes_no_file(
+        lag_s, cfg, keys, monkeypatch, tmp_path):
+    """Finnhub refusing this copy after it was heard (a second copy took the key's one stream), or its
+    stream down with the network up: every minute was a gap, a back-fill (Yahoo's quotes up to the newest
+    closed minute) and a full rewrite of every cache file: 59 back-fills and 64 saves an hour, 354 Yahoo
+    requests. The legs' gap is refilled at most every 5 minutes (also with Yahoo's bars 75 s late), and
+    a back-fill that refilled only the FX legs (their files are not read at a start; the journal each
+    minute carries their steps) writes no file."""
+    from conftest import ny_ts
+    from moneyflow.connectors import pollers
+    t0 = ny_ts(2026, 11, 24, 10, 0)
+    eng, clk, fh, usd, legs = _fx_engine(cfg, keys, t0, tmp_path)
+    feed = lambda t: [leg.on_price(1.08 if "EUR" in leg.symbol else 1.25, t, t) for leg in legs]   # noqa: E731
+    _tick(eng, clk, t0, t0 + 600, feed=feed)
+    fh.refused_until = t0 + 7200                           # refused from 10:10 (no message since)
+    _tick(eng, clk, t0 + 630, t0 + 750)
+    assert all(leg.holes["g1"] is not None for leg in legs)
+    asked, saves, started = [], [], []
+    monkeypatch.setattr(pollers, "yahoo_fx", _yahoo_fx(lag_s, asked))
+
+    async def save():
+        saves.append(clk.now())
+    eng._save_cache_off_loop = save
+    asyncio.run(asyncio.wait_for(eng._backfill("network outage"), timeout=10))
+    refilled = eng._fx_refilled
+    assert refilled == clk.now() and saves == [] and len(asked) >= len(legs) and len(asked) % len(legs) == 0
+    eng.want_backfill = lambda reason: started.append((clk.now(), reason))
+    for m in range(1, 5):                                  # a gap each minute: none asked before 5 minutes
+        _tick(eng, clk, clk.now() + 10, refilled + 60 * m)
+        eng.check_holes()
+    assert started == [] and any(leg.holes["g1"] is not None for leg in legs)
+    _tick(eng, clk, clk.now() + 10, refilled + 300)
+    eng.check_holes()
+    assert len(started) == 1
+    # inside a back-fill that goes on (Yahoo's quotes two minutes late, the feed still down): the next ask at
+    # the cadence, not on the back-off's 30 s
+    eng.BACKFILL_MAX = 900.0
+    eng._fx_refilled = clk.now()
+    monkeypatch.setattr(pollers, "yahoo_fx", _yahoo_fx(150.0))
+    state = {}
+
+    async def one_wait():
+        task = asyncio.ensure_future(eng._backfill("network outage"))
+        while eng.backfill_state.get("state") not in ("retrying", "done"):
+            await asyncio.sleep(0.005)
+        state.update(eng.backfill_state)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    _tick(eng, clk, clk.now() + 10, clk.now() + 130)
+    eng.backfill_state = {"state": "idle"}                 # (the last back-fill's state is gone)
+    asyncio.run(asyncio.wait_for(one_wait(), timeout=10))
+    assert state.get("state") == "retrying" and state["retry_in_s"] > 60
+    assert state["retry_in_s"] == pytest.approx(eng._fx_refilled + eng.FX_REFILL_S - clk.now())
+
+
+def test_a_back_fill_that_refills_an_etf_still_saves_every_file(cfg, keys, monkeypatch, tmp_path):
+    """(The full save is skipped only after a back-fill that refilled nothing a start reads.)"""
+    from moneyflow.connectors import binance as bn
+    t0 = 1795528800.0
+    eng, clk = _gap_engine(cfg, keys, t0, tmp_path)
+    btc = eng.instruments["binance_spot:BTCUSDT"]
+    btc.on_price(100.0, t0, t0)
+    eng.tick()
+    clk.set_fixed(t0 + 3600)
+    eng.tick()
+    klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
+    monkeypatch.setattr(bn, "fetch_klines", klines)
+    saves = []
+
+    async def save():
+        saves.append(clk.now())
+    eng._save_cache_off_loop = save
+    asyncio.run(asyncio.wait_for(eng._backfill("network outage"), timeout=10))
+    assert btc.holes == {"g1": None, "g5": None} and len(saves) == 1
+
+
+def test_a_copy_finnhub_refuses_from_its_start_has_its_dollar_filled_from_yahoos_fx_quotes(
+        cfg, keys, monkeypatch, tmp_path):
+    """Finnhub refusing this copy from its own start (HTTP 429 at every handshake: another program holds
+    the key's one stream): the legs' files are not read at a start, so they had no price, nothing rolled,
+    nothing was asked, and the dollar kept the start's ICE value all day (stale, 1H unknown). Each leg
+    without a price takes the last hour of Yahoo's quotes of its pair at the start, and a refused Finnhub
+    is a feed that does not deliver: its minutes are gaps, refilled from Yahoo's quotes, and the dollar
+    over them is computed from its legs."""
+    from conftest import ny_ts
+    from moneyflow.connectors import binance as bn, pollers
+    t0 = ny_ts(2026, 11, 24, 10, 0)
+    eng, clk, fh, usd, legs = _fx_engine(cfg, keys, t0, tmp_path)
+    fh.refused_until = t0 + 86400
+    asked = []
+    monkeypatch.setattr(pollers, "yahoo_fx", _yahoo_fx(0.0, asked))
+    legs[0].price = 1.08                                   # (one already priced: not asked)
+
+    async def chart(session, symbol, interval="5m", rng="60d", now=None):
+        if symbol != "DX-Y.NYB":
+            return []
+        step = 300 if interval == "5m" else 60
+        return [(k * step, 100.0) for k in range(int((t0 - 86400) // step), int((t0 - 600) // step))]
+    monkeypatch.setattr(pollers, "yahoo_chart", chart)
+    klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
+    monkeypatch.setattr(bn, "fetch_klines", klines)
+    asyncio.run(eng.seed_history())
+    assert all(leg.price == leg.price for leg in legs) and len(asked) == len(legs) - 1  # priced at the start
+    assert legs[0].symbol.split(":")[1].replace("_", "") + "=X" not in [a[0] for a in asked]
+    assert eng._feed_expected("finnhub")
+    _tick(eng, clk, t0 + 10, t0 + 900)                     # 15 minutes, Finnhub refusing
+    assert all(leg.holes["g1"] is not None for leg in legs)
+    asyncio.run(asyncio.wait_for(eng._backfill("network outage"), timeout=10))
+    k = int((t0 + 600) // 60)
+    want = usd.value_step("g1", k)
+    assert want == want and usd.g1.get(k) == pytest.approx(want)        # the dollar from its legs, not frozen
+    assert all(leg.holes == {"g1": None, "g5": None} for leg in legs)
+
+
+
+def test_yahoos_fx_quotes_are_not_asked_at_a_start_over_fxs_shut_hours(cfg, keys, monkeypatch, tmp_path):
+    """(A Saturday start: the legs keep no price till Sunday's open, the dollar ICE's close.)"""
+    from conftest import ny_ts
+    from moneyflow.connectors import binance as bn, pollers
+    t0 = ny_ts(2026, 11, 28, 12, 0)
+    eng, clk, fh, usd, legs = _fx_engine(cfg, keys, t0, tmp_path)
+    asked = []
+    monkeypatch.setattr(pollers, "yahoo_fx", _yahoo_fx(0.0, asked))
+
+    async def chart(session, symbol, interval="5m", rng="60d", now=None):
+        return []
+    monkeypatch.setattr(pollers, "yahoo_chart", chart)
+    klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
+    monkeypatch.setattr(bn, "fetch_klines", klines)
+    asyncio.run(eng.seed_history())
+    assert asked == [] and all(leg.price != leg.price for leg in legs)
+
+
+def test_an_fx_refill_after_the_feed_came_back_leaves_its_live_minutes(cfg, keys, monkeypatch, tmp_path):
+    """Yahoo's newest bar can be one still forming (its quotes a minute late): a refill after Finnhub came
+    back wrote it over a minute the feed had covered again, and with no refill after it that minute stayed
+    wrong (one a leg after a refused hour). The refill stops at the first minute the feed covered again."""
+    from conftest import ny_ts
+    from moneyflow.connectors import pollers
+    t0 = ny_ts(2026, 11, 24, 10, 0)
+    eng, clk, fh, usd, legs = _fx_engine(cfg, keys, t0, tmp_path)
+    feed = lambda t: [leg.on_price(1.08 if "EUR" in leg.symbol else 1.25, t, t) for leg in legs]   # noqa: E731
+
+    async def no_ice(session, symbol, interval="5m", rng="60d", now=None):
+        return []
+    monkeypatch.setattr(pollers, "yahoo_chart", no_ice)
+
+    async def fx(session, symbol, interval, start, now):     # Yahoo: 9.99 (as a bar still forming would read)
+        return [(k * 60, 9.99) for k in range(int(start // 60), int(now // 60))]
+    monkeypatch.setattr(pollers, "yahoo_fx", fx)
+    _tick(eng, clk, t0, t0 + 590, feed=feed)               # (the last quote at 10:09:50)
+    _tick(eng, clk, t0 + 600, t0 + 810)                    # silent from 10:10...
+    asyncio.run(asyncio.wait_for(eng._backfill("network outage"), timeout=10))     # (a refill meanwhile)
+    _tick(eng, clk, t0 + 820, t0 + 900)
+    _tick(eng, clk, t0 + 905, t0 + 1200, feed=feed)        # ...back at 10:15
+    late = int((t0 + 840) // 60)                            # a minute missed after the first refill
+    back = int((t0 + 905) // 60) + 1                        # a minute the feed covered again
+    assert all(leg.g1.get(late) != leg.g1.get(late) for leg in legs)
+    asyncio.run(asyncio.wait_for(eng._backfill("the feeds are back"), timeout=10))
+    assert all(leg.g1.get(late) == 9.99 for leg in legs)                             # the gap: from Yahoo
+    assert all(leg.g1.get(back) in (1.08, 1.25) and leg.g1.is_live(back) for leg in legs)   # the live minute kept

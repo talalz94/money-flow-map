@@ -15,6 +15,7 @@
     data: null, tf: store.get("tf", null), motion: store.get("motion", !reduceMotion), hidden: document.hidden,
     serverOffset: 0, hover: null, layout: null, staticCanvas: document.createElement("canvas"),
     particles: [], lastFrame: 0, newsVersion: -1, lastPanel: 0, receivedAt: 0,
+    wirePending: false, wirePendingSince: 0, wireLoopS: 40,
   };
   const COL = { in: "#22d38a", out: "#ff4d6d", neu: "#8b97a8", amber: "#f2b84b", text: "#e8edf3", muted: "#8592a3" };
   const canvas = $("map"), ctx = canvas.getContext("2d");
@@ -94,8 +95,11 @@
     buildParticles();
     if (Date.now() - S.lastPanel > 900 || !S.lastPanel) { renderPanel(); S.lastPanel = Date.now(); }
     if (d.news_version !== S.newsVersion) {
-      // new headlines join at the end of the current scroll cycle, so the ticker never jumps back
-      if (S.newsVersion < 0 || !$("wireInner").querySelector(".wi")) renderWire(); else S.wirePending = true;
+      // new headlines join at the end of the current scroll cycle, so the ticker never jumps back. A still
+      // wire (MOTION OFF, or the OS asking for reduced motion: its animation is paused and never ends a
+      // cycle) shows them at once: it kept the page load's headlines, ages frozen, for as long as it was open
+      if (S.newsVersion < 0 || !$("wireInner").querySelector(".wi") || !S.motion) renderWire();
+      else if (!S.wirePending) { S.wirePending = true; S.wirePendingSince = Date.now(); }
       S.newsVersion = d.news_version;
     }
     if (!S.motion || S.hidden) blit();
@@ -110,7 +114,8 @@
   function markTf() { document.querySelectorAll(".tfs button").forEach((b) => b.classList.toggle("on", b.dataset.tf === S.tf)); }
   const motionBtn = $("motionBtn");
   function markMotion() { motionBtn.textContent = S.motion ? "MOTION ON" : "MOTION OFF"; document.body.classList.toggle("still", !S.motion); }
-  motionBtn.addEventListener("click", () => { S.motion = !S.motion; store.set("motion", S.motion); markMotion(); if (S.motion) loop(); else blit(); });
+  motionBtn.addEventListener("click", () => { S.motion = !S.motion; store.set("motion", S.motion); markMotion();
+    if (S.motion) loop(); else { blit(); if (S.wirePending) renderWire(); } });
   markMotion();
   document.addEventListener("visibilitychange", () => {
     S.hidden = document.hidden; document.body.classList.toggle("hidden", S.hidden);
@@ -563,23 +568,40 @@
   // ── news wire ───────────────────────────────────────────────────────────────────────
   function renderWire() {
     const d = S.data, td = tfData(); if (!d) return;
-    const items = [];
+    const items = [], now = nowServer();
     const flowLines = (td ? td.narrative : []).filter((b) => ["crypto_to_cash", "bonds_bid_safety", "strongest_flow", "dollar_haven", "fear_spike", "broad_liquidation"].includes(b.id)).slice(0, 2);
     for (const b of flowLines) items.push(`<span class="wi"><span class="tag flow">MONEY FLOW</span><span>${esc(b.text)}</span></span>`);
     for (const n of d.news.slice(0, 22)) {
       const tag = n.tags && n.tags[0] ? `<span class="tag">${esc(n.tags[0])}</span>` : "";
       const title = n.url ? `<a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a>` : esc(n.title);
-      items.push(`<span class="wi">${tag}${title}<span class="src">${esc(n.source)} · ${fmtAge(n.age_s)} ago</span></span>`);
+      // its age from when it was published (server time), so it stays right however long it is shown
+      const pub = n.age_s == null ? null : d.generated_ts - n.age_s;
+      const age = pub == null ? "—" : fmtAge(Math.max(0, now - pub));
+      items.push(`<span class="wi">${tag}${title}<span class="src">${esc(n.source)} · <span class="age"${pub == null ? "" : ` data-pub="${pub}"`}>${age}</span> ago</span></span>`);
     }
     const inner = $("wireInner");
     if (!items.length) { inner.innerHTML = `<span class="muted">waiting for headlines…</span>`; return; }
     const one = items.join("");
     inner.innerHTML = `<div class="wire-copy">${one}</div><div class="wire-copy" aria-hidden="true">${one}</div>`;
     const w = (inner.scrollWidth || 4000) / 2;
-    inner.style.animationDuration = Math.max(40, w / 70) + "s";            // ~70 px per second
+    S.wireLoopS = Math.max(40, w / 70);
+    inner.style.animationDuration = S.wireLoopS + "s";                      // ~70 px per second
     S.wirePending = false;
   }
+  function refreshWireAges() {               // in place: the scroll goes on where it is
+    const inner = $("wireInner"), now = nowServer();
+    if (!inner.querySelectorAll) return;
+    for (const el of inner.querySelectorAll(".age[data-pub]")) el.textContent = fmtAge(Math.max(0, now - Number(el.dataset.pub)));
+  }
   $("wireInner").addEventListener("animationiteration", () => { if (S.wirePending && !S.hidden) renderWire(); });
+  // The ages are kept current (they were written once, and in quiet hours read "30s ago" on a headline
+  // half an hour old), and a still wire's new headlines shown; a moving wire whose cycle did not end
+  // (held under the mouse) shows them after two cycles at most
+  setInterval(() => {
+    if (S.hidden || !S.data) return;
+    const late = S.wirePending && Date.now() - S.wirePendingSince > Math.max(120000, 2000 * S.wireLoopS);
+    if (S.wirePending && (!S.motion || late)) renderWire(); else refreshWireAges();
+  }, 15000);
 
   // read-only hooks for tests and the console (no effect on the page)
   window.__mfDebug = { nodePos: () => S.nodePos, layout: () => S.layout, tf: () => S.tf, motion: () => S.motion,

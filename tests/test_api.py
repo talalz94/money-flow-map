@@ -240,6 +240,8 @@ def test_websocket_and_sse_streams(cfg, keys):
             ws = await c.ws_connect("/ws?tf=today")
             m = json.loads((await ws.receive(timeout=5)).data)
             assert m["type"] == "snapshot" and m["tf"] == "today" and m["data"]["timeframe"] == "today"
+            for junk in ("[]", '"1h"', "1", "null", "not json"):       # valid JSON but not an object, or none:
+                await ws.send_str(junk)                                   # ignored, the connection stays
             await ws.send_str(json.dumps({"tf": "1h"}))
             m = json.loads((await ws.receive(timeout=5)).data)
             assert m["tf"] == "1h" and m["data"]["timeframe"] == "1h"

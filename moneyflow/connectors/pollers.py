@@ -25,7 +25,7 @@ import aiohttp
 
 from .. import clock, fed as fedmod, jsonutil
 from ..news import parse_rss
-from .base import PollConnector
+from .base import STANDBY, PollConnector
 
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130.0 Safari/537.36")
@@ -198,8 +198,23 @@ class FedCalendar(PollConnector):
     title = "Federal Reserve FOMC calendar"
     interval = 86400.0
 
+    def _cache_age(self, cache) -> float | None:
+        try:
+            age = time.time() - float(json.loads(cache.read_text(encoding="utf-8"))["fetched_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return age if 0 <= age < self.interval else None
+
     async def poll(self):
         cache = self.ctx.data_dir / "fomc.json"
+        # The page once a day: a start or a wake's kick within a day of the last fetch uses the cache (the
+        # engine loads it at the start). It was fetched at every start and after every wake.
+        age = self._cache_age(cache)
+        self._left = None
+        if age is not None:
+            self._left = self.interval - age
+            self.health.detail = f"from cache ({age / 3600:.1f} h old)"
+            return STANDBY
         async with self.session.get(fedmod.FOMC_URL, headers={"User-Agent": POLITE_UA},
                                     timeout=aiohttp.ClientTimeout(total=60)) as r:
             if r.status != 200:
@@ -211,6 +226,13 @@ class FedCalendar(PollConnector):
         cache.write_text(json.dumps({"fetched_at": time.time(), "meetings": meetings}), encoding="utf-8")
         self.health.mark_msg(self.now())
         self.engine.on_fomc(meetings)
+
+    def heard(self, result, now: float) -> float | None:
+        return None if result == STANDBY else now      # a round from the cache asked nothing: no network heard
+
+    def next_interval(self) -> float:
+        left = getattr(self, "_left", None)
+        return max(60.0, left) if left is not None else self.interval
 
     def load_cache(self) -> None:
         p = self.ctx.data_dir / "fomc.json"
@@ -328,7 +350,7 @@ class RssFeeds(PollConnector):
         return (bool(self.feeds), "no feeds")
 
     async def poll(self):
-        got = 0
+        got, answered, err = 0, 0, None
         for f in self.feeds:
             url, name = f["url"], f.get("name", f["url"])
             hdr = {"User-Agent": BROWSER_UA, "Accept": "application/rss+xml, application/xml, text/xml, */*"}
@@ -339,6 +361,7 @@ class RssFeeds(PollConnector):
                 hdr["If-Modified-Since"] = v["lm"]
             try:
                 async with self.session.get(url, headers=hdr, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                    answered += 1
                     if r.status == 304:
                         self.feed_state[name] = {"status": "not modified", "at": self.now()}
                         continue
@@ -349,6 +372,7 @@ class RssFeeds(PollConnector):
                     self.validators[url] = {"etag": r.headers.get("ETag"), "lm": r.headers.get("Last-Modified")}
             except Exception as e:  # noqa: BLE001 - one dead feed must not stop the others
                 self.feed_state[name] = {"status": f"error {type(e).__name__}", "at": self.now()}
+                err = err or e
                 continue
             items = parse_rss(body, name)
             self.feed_state[name] = {"status": f"ok ({len(items)} items)", "at": self.now()}
@@ -356,6 +380,12 @@ class RssFeeds(PollConnector):
                 got += len(items)
                 self.engine.on_news(items)
             await asyncio.sleep(0.5)
+        if self.feeds and not answered:
+            # no feed answered at all (the network down): a failed round, not an "ok" one. Taken as a
+            # poll answered, it ended the back-fill's and the start-up retries' wait for the network every
+            # 3 minutes all along an outage (80 attempts in 4 hours where 1 is enough), and the sources
+            # strip showed RSS green while every feed failed
+            raise RuntimeError(f"no feed answered ({type(err).__name__}: {err})"[:200])
         self.health.mark_msg(self.now(), got)
         self.health.detail = ", ".join(f"{k}: {v['status']}" for k, v in self.feed_state.items())[:300]
 

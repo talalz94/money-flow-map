@@ -167,7 +167,7 @@ def build(tf: str, nodes: dict[str, dict], edges: list[dict], risk: dict, ctx: d
     if risk.get("score") is not None:
         add("risk_regime", f"Risk meter: {risk['label']} {risk['score']:+d} "
                            f"({int(round(risk.get('coverage', 0) * 100))}% of inputs live).",
-            "down" if risk["score"] < -20 else ("up" if risk["score"] > 20 else "info"))
+            "down" if risk["score"] <= -20 else ("up" if risk["score"] >= 20 else "info"))     # (as its label: flow.regime_label)
     fed = ctx.get("fed") or {}
     if fed.get("days") is not None:
         d = fed["days"]

@@ -90,3 +90,52 @@ def test_config_merge_by_id_and_validation(tmp_path):
 
 def test_default_risk_weights_sum_to_one(cfg):
     assert sum(c["weight"] for c in cfg["risk"]["components"]) == pytest.approx(1.0)
+
+
+
+def test_a_local_timezone_that_is_not_a_zone_stops_the_start(tmp_path):
+    """A name not in the tz database ("Asia/Islamabad"; Pakistan's is Asia/Karachi) passed the check, and
+    then every snapshot raised: the API answered 500 and the dashboard stayed empty."""
+    for zone in ("Asia/Islamabad", "PKT", "UTC+5"):
+        f = tmp_path / "tz.toml"
+        f.write_text('[general]' + chr(10) + f'local_timezone = "{zone}"' + chr(10), encoding="utf-8")
+        with pytest.raises(cfgmod.ConfigError, match="local_timezone"):
+            cfgmod.load(paths=[f])
+    for zone in ("Asia/Karachi", ""):
+        f = tmp_path / "tz.toml"
+        f.write_text('[general]' + chr(10) + f'local_timezone = "{zone}"' + chr(10), encoding="utf-8")
+        assert cfgmod.load(paths=[f])["general"]["local_timezone"] == zone
+
+
+@pytest.mark.parametrize("hours_old", [2.0, 30.0])
+def test_the_fomc_page_is_fetched_once_a_day_not_at_every_start_or_wake(hours_old, tmp_path):
+    """README: "polled once a day". It was fetched at every start and after every wake (a wake kicks
+    every poller). Within a day of the last fetch the round asks nothing (its cache is loaded at the
+    start), does not count as the network heard, and waits for the rest of the day."""
+    import asyncio
+    import json
+    import time
+    import types
+    from moneyflow.connectors.base import STANDBY
+    from moneyflow.connectors.pollers import FedCalendar
+    from moneyflow.keys import KeyStore
+    from moneyflow import clock
+    (tmp_path / "fomc.json").write_text(json.dumps({"fetched_at": time.time() - hours_old * 3600, "meetings": []}),
+                                        encoding="utf-8")
+    asked = []
+
+    class Session:
+        def get(self, url, **kw):
+            asked.append(url)
+            raise OSError("offline")
+    ctx = types.SimpleNamespace(engine=types.SimpleNamespace(on_fomc=lambda m: None), clock=clock.Clock(),
+                                keys=KeyStore(), session=Session(), data_dir=tmp_path)
+    fc = FedCalendar(ctx, {})
+    if hours_old < 24:
+        assert asyncio.run(fc.poll()) == STANDBY and asked == []
+        assert fc.heard(STANDBY, 1.0) is None
+        assert fc.next_interval() == pytest.approx((24 - hours_old) * 3600, abs=5)
+    else:
+        with pytest.raises(OSError):
+            asyncio.run(fc.poll())
+        assert len(asked) == 1 and fc.next_interval() == 86400.0

@@ -132,6 +132,16 @@ def validate(cfg: dict) -> None:
     for p in st.get("positions", []) or []:
         if len(p) != 2 or not all(0 <= float(v) <= 1 for v in p):
             raise ConfigError("stocks.positions: each slot needs [x, y] within 0..1")
+    zone = cfg.get("general", {}).get("local_timezone", "") or ""
+    if zone:
+        # a name not in the tz database passed here, and then every snapshot raised (the API's 500s, the
+        # dashboard's stream closed at once, an empty page)
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(zone)
+        except Exception:  # noqa: BLE001 - not found, malformed, not a string
+            raise ConfigError(f"general.local_timezone {zone!r} is not a time zone: use an IANA name such as "
+                              f"\"Asia/Karachi\", or \"\" for this PC's own") from None
     tf = cfg.get("general", {}).get("default_timeframe", "today")
     if tf not in ("1h", "today", "1w", "1m"):
         raise ConfigError(f"general.default_timeframe {tf!r} must be 1h, today, 1w or 1m")

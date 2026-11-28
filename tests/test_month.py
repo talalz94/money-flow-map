@@ -348,7 +348,7 @@ def test_yahoo_switched_off_is_asked_nothing_for_daily_closes(cfg, keys, monkeyp
     refused["on"] = True                                     # the keys refused: not Yahoo instead either
     e = Engine(off, keys, clock.Clock(fixed=now))
     e.cache_dir = tmp_path / "refused"
-    e.connectors = {"alpaca": types.SimpleNamespace(available=lambda: (True, ""), cfg={}, keys_refused=lambda why: None)}
+    e.connectors = {"alpaca": types.SimpleNamespace(available=lambda: (True, ""), cfg={}, rest_refused_now=lambda why: None)}
     calls.clear()
     asyncio.run(e.seed_daily())
     assert [c for c in calls if c[0] == "alpaca"] and not [c for c in calls if c[0] == "yahoo"]

@@ -125,6 +125,7 @@ class Engine:
         self._ice_until: dict[str, float] = {}      # grid -> the end of ICE's DXY's last bar (10 minutes late)
         self._ice_seen = 0.0                        # ...as of that answer
         self._ice_tried = False                     # the last back-fill attempt asked ICE (not Yahoo's FX)
+        self._fx_refilled = -math.inf               # the FX legs' last refill from Yahoo's FX quotes
         self._save_lock = threading.Lock()  # one cache save at a time (they run in worker threads)
         self._daily_lock = asyncio.Lock()   # one daily download at a time (the half-hourly check, a pick's)
         self.resumes = 0
@@ -827,8 +828,10 @@ class Engine:
                         rows = await pollers.yahoo_chart(self.ctx.session, i.symbol, "5m", rng, now=now)
                         if rows:
                             i.seed("g5", rows, self._through_closed(i, rows[-1][0] + 300, now))
+                            ac = self.connectors.get("alpaca")
                             i.extra["history_source"] = (
-                                "Yahoo chart (Alpaca refused the keys)" if getattr(self.connectors.get("alpaca"), "auth_failed", False)
+                                "Yahoo chart (Alpaca refused the keys)" if getattr(ac, "auth_failed", False)
+                                else "Yahoo chart (Alpaca's REST refused the keys)" if getattr(ac, "rest_refused", False)
                                 else "Yahoo chart (no Alpaca key)")
                         # 1-minute bars too (two sessions cover the 1-day grid): without them the
                         # 1-minute bonds series fills US hours from the proxy, 0.03% off the real TLT
@@ -845,7 +848,7 @@ class Engine:
             if not alp_insts:
                 return
             conn = self.connectors.get("alpaca")
-            if conn is None or not conn.available()[0]:
+            if conn is None or not conn.available()[0] or getattr(conn, "rest_refused", False):
                 try:
                     await keyless()
                 finally:
@@ -881,8 +884,9 @@ class Engine:
                     st["ok"].append(i.key)
             except Unauthorized as e:
                 # the keys refused (HTTP 401/403): read the ETFs as without a key from now on, not retried
-                # every 30 s to 15 min all day (each back-fill and each start-up retry asked again)
-                conn.keys_refused(f"history download: {e}")
+                # every 30 s to 15 min all day (each back-fill and each start-up retry asked again); REST
+                # alone when the stream has accepted them since (rest_refused_now): history from Yahoo
+                conn.rest_refused_now(f"history download: {e}")
                 await keyless()
             except Exception as e:  # noqa: BLE001
                 st["errors"].append(self.keys.redact(f"alpaca: {e}")[:200])
@@ -905,23 +909,52 @@ class Engine:
                 return False
             try:
                 for leg, gap in gapped:
-                    sym = leg.symbol.split(":")[-1].replace("_", "") + "=X"        # OANDA:EUR_USD -> EURUSD=X
-                    start = (int(gap // 300) - 1) * 300            # (from the 5-minute step before the gap)
-                    rows1 = await pollers.yahoo_fx(self.ctx.session, sym, "1m", start, now)
-                    if not rows1:
+                    if not await fx_quotes(leg, (int(gap // 300) - 1) * 300, gap):    # (from the 5-minute step before)
                         return False
-                    # the 5-minute closes from the 1-minute bars (one request a pair): whole steps only
-                    end5 = int((rows1[-1][0] + 60) // 300) * 300
-                    rows5 = sorted({int(t // 300) * 300: c for t, c in rows1 if t < end5}.items())
-                    if rows5:
-                        leg.seed("g5", rows5, end5, since=start)
-                    leg.seed("g1", rows1, rows1[-1][0] + 60, since=start)
             except Exception as e:  # noqa: BLE001 - ICE's DXY then, as before
                 log.info("history %s: Yahoo FX: %s (ICE's DXY instead)", d.key, self.keys.redact(e)[:160])
                 return False
             d.rebuild(now, since=since)
             st["ok"].extend(leg.key for leg, _ in gapped)
+            self._fx_refilled = self.clock.now()
             return True
+
+        async def fx_quotes(leg, start, gap=None) -> bool:
+            """An FX leg's steps from Yahoo's quotes of its pair (EURUSD=X ...), `start` to now: 1-minute bars,
+            one request, and the 5-minute closes from them (whole steps only). False: none came."""
+            sym = leg.symbol.split(":")[-1].replace("_", "") + "=X"        # OANDA:EUR_USD -> EURUSD=X
+            rows1 = await pollers.yahoo_fx(self.ctx.session, sym, "1m", start, now)
+            if gap is not None:
+                # not over the minutes its feed covered again since the gap: Yahoo's newest bar can be one
+                # still forming (its quotes a minute late), and written over a live minute it stayed wrong
+                g = leg.g1
+                last = g.last_k if g.last_k is not None else -1
+                empty = next((k for k in range(int(gap // 60), last + 1) if g.get(k) != g.get(k)), None)
+                live = None if empty is None else next((k for k in range(empty, last + 1) if g.is_live(k)), None)
+                if live is not None:
+                    rows1 = [r for r in rows1 if r[0] < live * 60]
+            if not rows1:
+                return False
+            end5 = int((rows1[-1][0] + 60) // 300) * 300
+            rows5 = sorted({int(t // 300) * 300: c for t, c in rows1 if t < end5}.items())
+            if rows5:
+                leg.seed("g5", rows5, end5, since=start)
+            leg.seed("g1", rows1, rows1[-1][0] + 60, since=start)
+            return True
+
+        async def fx_start(d) -> None:
+            """At the start, each FX leg without a price (their files are not read at a start) takes the last
+            hour of Yahoo's quotes of its pair: its price until Finnhub's first tick. With Finnhub refusing this
+            copy from its start (another program holding the key's one stream), the legs had no price, nothing
+            rolled and nothing asked Yahoo: the dollar kept the start's ICE value all day."""
+            if any(not clock.market_open(d.hours, t) for t in range(int(now) - 3600, int(now), 300)):
+                return                  # (over FX's shut hours: the dollar holds ICE's close there)
+            for leg in d.inputs:
+                if leg.price != leg.price:
+                    try:
+                        await fx_quotes(leg, (int(now // 300) - 12) * 300)
+                    except Exception as e:  # noqa: BLE001 - without it as before: Finnhub's first tick
+                        log.info("history %s: Yahoo FX at the start: %s", leg.key, self.keys.redact(e)[:160])
 
         async def yahoo_dxy():
             if not cfgmod.connector_enabled(self.cfg, "yahoo"):
@@ -972,6 +1005,8 @@ class Engine:
                 except Exception as e:  # noqa: BLE001
                     st["errors"].append(f"yahoo {h.get('symbol')}: {e}"[:200])
                     st["failed"].extend(legs)
+                if only is None:
+                    await fx_start(s.inst)
             st["done"] += 1
 
         # the dollar's own history (ICE via Yahoo): at the start, and in a back-fill whenever one of
@@ -1003,7 +1038,10 @@ class Engine:
                 d.rebuild(now, since=None if startup else min(got))
         self._cache.clear()
         st.update(state="done", finished=clock.iso(now))
-        await self._save_cache_off_loop()
+        # Not after a back-fill that refilled only instruments a start does not read (the FX legs: the
+        # journal each minute carries their steps): with Finnhub down, every file was rewritten each time
+        if startup or any(self.instruments[k].source in HISTORY_SOURCES for k in ok if k in self.instruments):
+            await self._save_cache_off_loop()
         if startup:
             log.info("history ready (%d instruments, %d errors)", len(insts), len(st["errors"]))
 
@@ -1070,7 +1108,7 @@ class Engine:
             return True
         ok, sem = True, asyncio.Semaphore(3)
         alp_conn = self.connectors.get("alpaca")
-        alpaca_up = alp_conn is not None and alp_conn.available()[0]
+        alpaca_up = alp_conn is not None and alp_conn.available()[0] and not getattr(alp_conn, "rest_refused", False)
 
         def since(inst) -> float:
             d = inst.daily.newest()
@@ -1110,7 +1148,7 @@ class Engine:
                 for inst, _, sym, _, own in items:
                     took(inst, f"Alpaca {sym} (IEX)", bars.get(sym, []), own)
             except Unauthorized as e:
-                alp_conn.keys_refused(f"daily closes: {e}")
+                alp_conn.rest_refused_now(f"daily closes: {e}")
                 if yahoo_on:
                     await asyncio.gather(*(one(inst, "yahoo", sym, fld, False) for inst, _, sym, fld, _ in items))
             except Exception as e:  # noqa: BLE001
@@ -1159,7 +1197,7 @@ class Engine:
                     insts = [i for i in insts if i._cache_gen is None]
                 except OSError as e:
                     log.warning("cache journal: %s (writing every file)", e)
-            n, failed = 0, False
+            n, failed = 0, set()
             if threads > 1 and len(insts) > 1:
                 with ThreadPoolExecutor(min(threads, len(insts)), thread_name_prefix="save") as ex:
                     done = [(i, ex.submit(history.save, self.cache_dir, i)) for i in insts]
@@ -1169,11 +1207,13 @@ class Engine:
                 try:
                     n += f.result() if f is not None else history.save(self.cache_dir, i)
                 except OSError as e:
-                    failed = True
+                    failed.add(i.key)
                     log.warning("cache %s: %s", i.key, e)
-            if whole and not failed:
-                # every instrument's file is newer than what the journals hold of it
-                history.clean_journals(self.cache_dir, {i.key for i in insts})
+            if whole:
+                # every instrument's file is newer than what the journals hold of it, but one whose file
+                # was not replaced: its entries are kept, merged (one file Windows kept refusing to
+                # replace had stopped every cleanup: this process's journal grew by every minute's line)
+                history.clean_journals(self.cache_dir, {i.key for i in insts}, failed)
         log.debug("cached %d instruments", n)
 
     def _journal(self, insts) -> int:
@@ -1201,7 +1241,7 @@ class Engine:
         insts = list(self.instruments.values()) if insts is None else insts
         with self._save_lock:
             for i in insts:
-                if i._cache_gen is None and i.g5.last_k is not None:
+                if i._cache_gen is None and (i.g5.last_k is not None or i.g1.last_k is not None):
                     try:
                         history.save(self.cache_dir, i)
                     except OSError as e:
@@ -1266,8 +1306,6 @@ class Engine:
             c = self.connectors.get(name)
             if c is None or getattr(c, "auth_failed", False):
                 continue
-            if source == "finnhub" and getattr(c, "refused_until", 0.0) > self.clock.now():
-                continue        # refused (another copy holds the key's one stream): no feed, carried
             avail = getattr(c, "available", None)
             if not callable(avail) or avail()[0]:
                 return True
@@ -1885,6 +1923,10 @@ class Engine:
     BACKFILL_SETTLE = 10.0                  # let the network come back first
     BACKFILL_FIRST, BACKFILL_MAX = 30.0, 900.0
     GIVE_UP_AFTER = 3                       # answers without the gap's data before it is given up
+    # While an FX leg's feed stays down (Finnhub refusing this copy, or its stream down with the network
+    # up), every minute is a gap: refilled from Yahoo's FX quotes at most this often. Every minute, it was
+    # a back-fill and a full rewrite of every cache file each time (60 an hour)
+    FX_REFILL_S = 300.0
 
     @staticmethod
     def _through_closed(inst: Instrument, end: float, now: float) -> float:
@@ -1939,8 +1981,14 @@ class Engine:
             i.recovered = False
         if back:
             self._feeds_back()
-        if self.holes() and (back or self._backfill_task is None or self._backfill_task.done()):
+        holes = self.holes()
+        if holes and self._fx_only(holes) and self.clock.now() - self._fx_refilled < self.FX_REFILL_S:
+            return          # only the FX legs' newest minutes, refilled from Yahoo minutes ago: at the cadence
+        if holes and (back or self._backfill_task is None or self._backfill_task.done()):
             self.want_backfill("the feeds are back" if back else "network outage")
+
+    def _fx_only(self, holes: dict) -> bool:
+        return all(k in self.instruments and self._dxy_of(self.instruments[k]) is not None for k in holes)
 
     def _feeds_back(self) -> None:
         for ev in list(self._feed_waiters):
@@ -2058,6 +2106,10 @@ class Engine:
                     # the last answer, about 10 minutes) has their start, not before
                     lag = self._ice_seen - ice
                     wait = min(self.BACKFILL_MAX, max(delay, min(fx) + lag + 60 - self.clock.now()))
+                elif left and self._fx_only(left) and not self._ice_tried:
+                    # only FX legs' newest minutes (Yahoo's quotes a minute late, or the feed still down):
+                    # at the cadence, not on the back-off's 30 s
+                    wait = min(self.BACKFILL_MAX, max(delay, self._fx_refilled + self.FX_REFILL_S - self.clock.now()))
                 st.update(state="retrying", retry_in_s=wait)
                 log.warning("history gap since %s not back-filled yet (%d instruments, e.g. %s): retrying in %.0f s",
                             clock.iso(since), len(left), (st.get("errors") or ["?"])[0][:120], wait)

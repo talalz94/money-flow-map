@@ -90,3 +90,15 @@ def test_regime_labels():
     assert flow.regime_label(0) == "MIXED"
     assert flow.regime_label(45) == "LEANING RISK-ON"
     assert flow.regime_label(100) == "RISK-ON"
+
+
+
+def test_regime_labels_are_symmetric_at_the_boundaries():
+    """-60 read LEANING RISK-OFF while +60 read RISK-ON, and -20 MIXED while +20 read LEANING RISK-ON (the
+    gauge drew -20 in the risk-off red). The same bounds on both sides: |s| >= 60 full, 20 <= |s| < 60
+    leaning, under 20 mixed."""
+    want = {-100: "RISK-OFF", -60: "RISK-OFF", -59: "LEANING RISK-OFF", -20: "LEANING RISK-OFF", -19: "MIXED",
+            0: "MIXED", 19: "MIXED", 20: "LEANING RISK-ON", 59: "LEANING RISK-ON", 60: "RISK-ON", 100: "RISK-ON"}
+    assert {s: flow.regime_label(s) for s in want} == want
+    for s in range(0, 101):
+        assert flow.regime_label(-s) == flow.regime_label(s).replace("RISK-ON", "RISK-OFF")
