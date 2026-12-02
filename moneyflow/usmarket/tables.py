@@ -9,7 +9,13 @@ the previous close). For a window [k0, k1) of today:
   share_usual  the median of the group's share of the market's dollars in that window
   flow z       phi today / the robust RMS of the same window's phi over the sessions (at least 8)
   sigma, z     the robust RMS of the index's return over the same window (at least 8 sessions); z = return / sigma
-Robust RMS: the map's (stats.robust_rms: one one-off day capped). Stocks get the same at hourly marks."""
+Robust RMS: the map's (stats.robust_rms: one one-off day capped). Stocks get the same at hourly marks.
+
+1W and 1M add whole regular sessions (span_read): flow z = the window's phi / (the robust RMS of the sessions'
+daily phi / sqrt k), an iid approximation (persistent flow makes it understate sigma) from 14 sessions; rvol = the
+window's dollars / the median of the earlier blocks of k sessions, each cut at the same clock time on its last
+session (at least 3; 1M: a year of daily bars, completed sessions); z = return / (robust RMS of daily index returns
+x sqrt k): a year of daily bars from 30 sessions, else the sessions' own from 14."""
 from __future__ import annotations
 
 import math
@@ -22,6 +28,7 @@ from .tree import Tree
 
 NAN = float("nan")
 MIN_RVOL_DAYS, MIN_Z_DAYS = 3, 8
+MIN_SPAN_DAYS, MIN_RVOL_BLOCKS, MIN_DAILY_YEAR = 14, 3, 30
 
 
 @dataclass
@@ -35,6 +42,7 @@ class DayAgg:
     stock_cum: dict = field(default_factory=dict)   # symbol -> array('d') of K+1 cumulative dollars (hourly use)
     stock_px: dict = field(default_factory=dict)    # symbol -> array('d') of K carried regular closes
     stock_prev: dict = field(default_factory=dict)  # symbol -> the previous session's regular close
+    stock_net: dict = field(default_factory=dict)   # symbol -> its regular session's net
 
 
 def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], weights, prev_close: dict) -> DayAgg:
@@ -57,10 +65,10 @@ def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], wei
         if i is None:
             continue
         anc = tree.anc[i]
-        cg = array("d", [0.0]) * (K + 1)
-        px = array("d", [NAN]) * K
+        cg = array("f", [0.0]) * (K + 1)          # (float32: ~22 sessions x 1,500 stocks are kept)
+        px = array("f", [NAN]) * K
         last = prev_close.get(s, NAN)
-        run = 0.0
+        run = nreg = 0.0
         for k in range(K):
             g = cols["gross"][k][j]
             n = cols["net"][k][j]
@@ -70,6 +78,8 @@ def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], wei
                     gross_b[k][a] += g
                     if n == n:
                         net_b[k][a] += n
+                if n == n and bvc.REG_OPEN_K <= k <= close_k:
+                    nreg += n
             cg[k + 1] = run
             c = cols["close"][k][j]
             if bvc.REG_OPEN_K <= k <= close_k and c == c and c > 0:
@@ -78,6 +88,7 @@ def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], wei
         agg.stock_cum[s] = cg
         agg.stock_px[s] = px
         agg.stock_prev[s] = prev_close.get(s, NAN)
+        agg.stock_net[s] = nreg
         p0 = prev_close.get(s)
         w = weights[i] if i < len(weights) else 0.0
         if p0 and p0 > 0 and w and w > 0:
@@ -178,6 +189,99 @@ class Tables:
         return {"rvol": (gross_today / med) if med else None,
                 "z": (ret_today / sig) if (sig and ret_today is not None) else None,
                 "sigma_pct": (sig * 100.0) if sig else None}
+
+    # ── 1W / 1M: whole regular sessions ─────────────────────────────────────────────────────────
+    @staticmethod
+    def day_reg(d: DayAgg, g: int, k1: int | None = None) -> tuple[float, float, float]:
+        """A session's regular totals for group g, to bucket k1 (default: its close, the auction included):
+        (dollars, net, the index's return)."""
+        end = d.close_k + 1 if k1 is None else min(k1, d.close_k + 1)
+        end = min(end, len(d.cum_g[g]) - 1)
+        gr = d.cum_g[g][end] - d.cum_g[g][bvc.REG_OPEN_K]
+        ne = d.cum_n[g][end] - d.cum_n[g][bvc.REG_OPEN_K]
+        return gr, ne, index_return(d.idx[g], bvc.REG_OPEN_K, end)
+
+    def _blocks(self, first, k: int, k1_last: int, value) -> list[float]:
+        """The earlier blocks of k sessions before `first`, newest first, each summed by value(day, k1): its
+        newest session cut at k1_last (the window's own last session may be in progress), the others whole."""
+        before = [d for d in self.days if first is None or d.date < first][::-1]
+        out = []
+        for b in range(len(before) // k):
+            blk = before[b * k:(b + 1) * k]
+            out.append(value(blk[0], k1_last) + sum(value(d, None) for d in blk[1:]))
+        return out
+
+    def span_read(self, g: int, first, k: int, k1_last: int, gross_w: float, net_w: float, ret_w: float | None,
+                  daily=None) -> dict:
+        """Group g's 1W / 1M baselines. `first`: the window's first session (earlier blocks are before it), `k`:
+        its sessions, `k1_last`: the bucket its last session runs to, `daily`: a year of daily bars (daily.py)."""
+        phis, rets = [], []
+        for d in self.days:
+            gr, ne, r = self.day_reg(d, g)
+            if gr > 0:
+                phis.append(ne / gr)
+            if r == r:
+                rets.append(r)
+        bg = self._blocks(first, k, k1_last, lambda d, k1: self.day_reg(d, g, k1)[0])
+        bm = self._blocks(first, k, k1_last, lambda d, k1: self.day_reg(d, 0, k1)[0])
+        out = {"rvol": None, "rvol_basis": None, "share_usual": None, "flow_z": None, "flow_sigma_method": None,
+               "sigma_pct": None, "z": None, "baseline_sessions": len(phis)}
+        if len(bg) >= MIN_RVOL_BLOCKS:
+            med = _median(bg)
+            if med:
+                out["rvol"] = gross_w / med
+                out["rvol_basis"] = f"the {len(bg)} blocks of {k} sessions before it"
+            shares = [a / b for a, b in zip(bg, bm) if b > 0]
+            if len(shares) >= MIN_RVOL_BLOCKS:
+                out["share_usual"] = _median(shares)
+        elif daily is not None:
+            rv = daily.rvol(g, k)
+            if rv is not None:
+                out["rvol"], out["rvol_basis"] = rv, f"daily bars: the last {k} completed sessions against the blocks before"
+        if len(phis) >= MIN_SPAN_DAYS and gross_w > 0:
+            s = stats.robust_rms(phis) / math.sqrt(k)
+            if s > 0:
+                out["flow_z"] = (net_w / gross_w) / s
+                out["flow_sigma_method"] = f"iid approx: daily phi over {len(phis)} sessions / sqrt {k}"
+        dr = daily.returns(g) if daily is not None else []
+        sig = None
+        if len(dr) >= MIN_DAILY_YEAR:
+            sig = stats.robust_rms(dr) * math.sqrt(k)
+        elif len(rets) >= MIN_SPAN_DAYS:
+            sig = stats.robust_rms(rets) * math.sqrt(k)
+        if sig:
+            out["sigma_pct"] = sig * 100.0
+            out["z"] = (ret_w / sig) if (ret_w is not None and ret_w == ret_w) else None
+        return out
+
+    def stock_span_read(self, sym: str, first, k: int, k1_last: int, gross_w: float, net_w: float,
+                        ret_w: float | None) -> dict:
+        """A stock's 1W / 1M rvol (its earlier blocks), flow z (its daily phi, iid) and z (its daily returns x
+        sqrt k), each from 14 sessions."""
+        def gross_of(d, k1):
+            cg = d.stock_cum.get(sym)
+            if cg is None:
+                return 0.0
+            end = d.close_k + 1 if k1 is None else min(k1, d.close_k + 1)
+            return cg[min(end, len(cg) - 1)] - cg[bvc.REG_OPEN_K]
+        bg = self._blocks(first, k, k1_last, gross_of)
+        rets, phis = [], []
+        for d in self.days:
+            px, p0 = d.stock_px.get(sym), d.stock_prev.get(sym)
+            if px is not None and p0 and p0 == p0 and p0 > 0:
+                c = px[d.close_k]
+                if c == c and c > 0:
+                    rets.append(c / p0 - 1.0)
+            gr = gross_of(d, None)
+            if gr > 0:
+                phis.append(d.stock_net.get(sym, 0.0) / gr)
+        med = _median(bg) if len(bg) >= MIN_RVOL_BLOCKS else None
+        sig = stats.robust_rms(rets) * math.sqrt(k) if len(rets) >= MIN_SPAN_DAYS else None
+        fs = stats.robust_rms(phis) / math.sqrt(k) if len(phis) >= MIN_SPAN_DAYS else 0.0
+        return {"rvol": (gross_w / med) if med else None,
+                "z": (ret_w / sig) if (sig and ret_w is not None) else None,
+                "sigma_pct": (sig * 100.0) if sig else None,
+                "flow_z": ((net_w / gross_w) / fs) if (fs > 0 and gross_w > 0) else None}
 
 
 def _median(xs: list[float]) -> float | None:

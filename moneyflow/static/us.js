@@ -21,7 +21,7 @@
     <div><h1>US STOCKS</h1><div class="subtitle">NET BUYING PRESSURE (EST.) · SECTORS → INDUSTRIES → STOCKS</div></div>
     <div class="controls">
       <div class="views" role="tablist" aria-label="View"><button data-view="map" role="tab">MONEY FLOW MAP</button><button data-view="us" role="tab" aria-selected="true">US STOCKS</button></div>
-      <div class="tfs" id="usTf" role="tablist" aria-label="Window"><button data-v="1h" role="tab">1H</button><button data-v="today" role="tab">TODAY</button></div>
+      <div class="tfs" id="usTf" role="tablist" aria-label="Window"><button data-v="1h" role="tab">1H</button><button data-v="today" role="tab">TODAY</button><button data-v="1w" role="tab" title="The regular sessions of the last 7 days">1W</button><button data-v="1m" role="tab" title="The regular sessions of the last 30 days">1M</button></div>
       <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button></div>
       <div class="tfs" id="usLane" role="tablist" aria-label="Data"><button data-v="live" role="tab" title="The newest 16-21 minutes estimated from IEX, shaded">LIVE est.</button><button data-v="confirmed" role="tab" title="SIP (every venue) only: 16-21 minutes late">CONFIRMED</button></div>
     </div>
@@ -45,6 +45,19 @@
     mark();
   }
   chip("usTf", "tf"); chip("usSess", "session"); chip("usLane", "lane");
+  // 1W and 1M add whole regular sessions: EXT and ALL are off for them (the request asks session=reg)
+  const SPAN = { "1w": true, "1m": true };
+  const sessOf = () => (SPAN[S.tf] ? "reg" : S.session);
+  document.querySelectorAll("#usSess button").forEach((b) => { b.dataset.title = b.title || ""; });
+  function syncSess() {
+    document.querySelectorAll("#usSess button").forEach((b) => {
+      const off = !!SPAN[S.tf] && b.dataset.v !== "reg";
+      b.disabled = off;
+      b.title = off ? "1W and 1M read whole regular sessions" : b.dataset.title;
+      b.setAttribute("aria-selected", String(b.dataset.v === sessOf()));
+    });
+  }
+  syncSess();
   root.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view === "us" ? "#/us" : "#/map"; }));
 
   // ── data: a Server-Sent Events stream of the snapshot (sent when it changes, at most every 5 s). An open stream
@@ -55,7 +68,7 @@
     if (!S.visible) return;
     const level = NEXT[LEVEL_OF(S.parent)] || "stock";
     S.want = { parent: S.parent, level };
-    es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level, parent: S.parent, session: S.session, lane: S.lane })}`);
+    es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane })}`);
     es.addEventListener("snapshot", (ev) => { try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
     es.onerror = () => { if (!S.data) checkStatus(); };
     checkStatus();
@@ -83,7 +96,7 @@
     }
     hideState(); clearTimeout(statusTimer); render();
   }
-  function refresh() { S.data = null; open(); }
+  function refresh() { S.data = null; syncSess(); open(); }
   function showState(html) { const s = $("usState"); s.innerHTML = html; s.hidden = false; }
   function hideState() { $("usState").hidden = true; }
 

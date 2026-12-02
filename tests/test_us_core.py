@@ -304,3 +304,77 @@ def test_the_budget_serves_the_lanes_before_history():
             await spin()
         assert all(t.done() for t in tasks) and sorted(order[2:]) == ["h1", "h2"] and b.waiting == [0] * 5
     asyncio.run(go())
+
+
+# ── 1W and 1M ────────────────────────────────────────────────────────────────────────────────────
+def test_the_week_and_month_windows_count_whole_sessions():
+    """1W / 1M: the regular sessions whose trade date falls in the last 7 / 30 days, today's once it has opened."""
+    from conftest import ny_ts
+    from moneyflow.usmarket import sessions as S
+    w = S.span_window(ny_ts(2026, 12, 9, 11, 0), "1w")                    # Wednesday 11:00: Thu-Wed, live
+    assert [d.day for d in w.dates] == [3, 4, 7, 8, 9] and not w.pinned and (w.k0, w.k1) == (66, 85)
+    assert w.label.startswith("LAST 7 DAYS · 5 sessions · Thu 3 Dec - Wed 9 Dec · regular · since 09:30")
+    w = S.span_window(ny_ts(2026, 12, 9, 8, 0), "1w")                     # before the open: to Tuesday's close
+    assert [d.day for d in w.dates] == [3, 4, 7, 8] and w.pinned and w.k1 == 145 and w.trade_date == D
+    w = S.span_window(ny_ts(2026, 12, 12, 12, 0), "1w")                   # Saturday: Monday to Friday, final
+    assert [d.day for d in w.dates] == [7, 8, 9, 10, 11] and w.pinned and w.label.endswith("final")
+    w = S.span_window(ny_ts(2026, 11, 27, 11, 0), "1w")                   # Thanksgiving week: 4, the half day live
+    assert [d.day for d in w.dates] == [23, 24, 25, 27] and not w.pinned
+    w = S.span_window(ny_ts(2026, 11, 27, 13, 30), "1w")                  # ...its close at 13:00 (and the auction)
+    assert w.k1 == 109 and w.pinned
+    m = S.span_window(ny_ts(2026, 12, 9, 11, 0), "1m")
+    assert len(m.dates) == 21 and m.dates[0] == dt.date(2026, 11, 10) and m.dates[-1] == dt.date(2026, 12, 9)
+
+
+def test_week_and_month_baselines_from_whole_sessions():
+    """flow z: the window's phi over the daily phi's RMS / sqrt k (iid); rvol: against the earlier blocks of k
+    sessions, the newest of each cut at the window's clock; z: daily index returns x sqrt k."""
+    from moneyflow.usmarket import tables
+    t = T.Tree(NAMES, ["10101010", "10101010"])
+    days, prev = [], {"AA": 100.0, "BB": 50.0}
+    for d in range(20):
+        sign = 1 if d % 2 else -1
+        mv = [sign * 0.01, sign * 0.01]
+        date = D - dt.timedelta(days=40 - 2 * d)
+        head = {"date": date.isoformat(), "buckets": 192, "symbols": ["AA", "BB"]}
+        cols = _day_cols(2, lambda i, k: (prev["AA" if i == 0 else "BB"] * (1 + mv[i])) if 66 <= k < 145 else float("nan"),
+                         lambda i, k: 1e6 if 66 <= k < 145 else 0.0,
+                         lambda i, k: (sign * 1e5) if 66 <= k < 145 else 0.0)
+        days.append(tables.aggregate(head, cols, t, {"AA": 0, "BB": 1}, [1.0, 1.0], dict(prev)))
+    tb = tables.Tables(t, days)
+    g = t.index["us:sub:10101010"]
+    assert days[0].stock_net["AA"] == pytest.approx(79 * -1e5)
+    gr, ne, r = tb.day_reg(days[3], g)
+    assert gr == pytest.approx(2 * 79 * 1e6) and ne == pytest.approx(2 * 79 * 1e5) and r == pytest.approx(0.01)
+    first = days[15].date                                                 # a window of the last 5 sessions
+    win_g = 5 * 2 * 79 * 1e6
+    out = tb.span_read(g, first, 5, 145, win_g * 1.5, win_g * 1.5 * 0.05, 0.02)
+    assert out["rvol"] == pytest.approx(1.5) and "3 blocks of 5" in out["rvol_basis"]
+    assert out["share_usual"] == pytest.approx(1.0)
+    assert out["flow_z"] == pytest.approx(0.05 / (0.1 / math.sqrt(5)))   # daily phi +-0.1
+    assert out["z"] == pytest.approx(0.02 / (0.01 * math.sqrt(5)))
+    cut = tb.span_read(g, first, 5, 76, win_g, 0.0, None)                # the window's last session at 10:20
+    assert cut["rvol"] == pytest.approx(win_g / (4 * 2 * 79 * 1e6 + 2 * 10 * 1e6))
+    st = tb.stock_span_read("AA", first, 5, 145, 5 * 79 * 1e6, 5 * 79 * 1e5, 0.0)
+    assert st["rvol"] == pytest.approx(1.0) and st["flow_z"] == pytest.approx(0.1 / (0.1 / math.sqrt(5)))
+    assert tables.Tables(t, days[:10]).span_read(g, None, 5, 145, 1.0, 0.0, 0.0)["flow_z"] is None   # (<14)
+
+
+def test_a_year_of_daily_bars_gives_a_months_rvol_and_returns(tmp_path):
+    from array import array
+    from moneyflow.usmarket import daily as DY, store
+    t = T.Tree(NAMES, ["10101010", "10101020"])
+    syms, K = ["AA", "BB"], 160
+    dates = [(D - dt.timedelta(days=K - d)).isoformat() for d in range(K)]
+    close = [array("f", [100.0 * (1.001 ** d), 50.0]) for d in range(K)]
+    dollars = [array("f", [2e6 if d >= K - 21 else 1e6, 1e6]) for d in range(K)]
+    store.write_table(DY.path(tmp_path), syms, {"close": close, "dollars": dollars}, dates=dates)
+    tbl = DY.load(tmp_path, t, {"AA": 0, "BB": 1}, [1.0, 1.0])
+    g = t.index["us:sub:10101010"]
+    assert len(tbl) == K and tbl.rvol(g, 21) == pytest.approx(2.0) and tbl.rvol(0, 21) == pytest.approx(1.5)
+    assert len(tbl.returns(g)) == K - 1 and tbl.returns(g)[-1] == pytest.approx(0.001, rel=1e-3)
+    assert tbl.rvol(g, 40) is None                                        # (fewer than 6 earlier blocks)
+    new_dates, new_cols = DY.matrix({"AA": [{"t": "2026-12-09T05:00:00Z", "c": 120.0, "v": 1e4, "vw": 120.0}]}, syms)
+    head, cols = store.read_day(DY.path(tmp_path))
+    kept, merged = DY.merge((head, cols), new_dates, new_cols, syms, dates[10])
+    assert kept[-1] == "2026-12-09" and kept[0] == dates[10] and math.isnan(merged["close"][-1][1])

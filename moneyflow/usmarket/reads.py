@@ -48,13 +48,28 @@ def group_read(book: TodayBook, g: int, k0: int, k1: int, prev_close, weights, s
     t = book.tree
     gross, net, est = lane_sums(book.window(k0, k1, g, keep), lane)
     w = {"gross": gross, "net": net, "est": est, "auction": book.window(k0, k1, g, keep)["auction"]}
-    members = t.members[g]
     rows = []
-    for i in members:
+    for i in t.members[g]:
         g_, n_, e_ = lane_sums(book.stock_window(i, k0, k1, keep), lane)
         sw = {"gross": g_, "net": n_, "est": e_}
         r = stock_return(book, i, k0, k1, prev_close[i])
         rows.append((i, sw, r))
+    return figures(t, g, rows, w, weights, symbols, market_gross)
+
+
+def span_group(t, g: int, stock_rows: list, weights, symbols, market_gross: float) -> dict:
+    """Group g's figures over a 1W / 1M window, from each stock's window totals: `stock_rows[i]` = ({"gross",
+    "net", "est"}, return) (the sessions' regular totals, today's included while it runs)."""
+    rows = [(i, stock_rows[i][0], stock_rows[i][1]) for i in t.members[g]]
+    w = {"gross": sum(sw["gross"] for _, sw, _ in rows), "net": sum(sw["net"] for _, sw, _ in rows),
+         "est": sum(sw["est"] for _, sw, _ in rows), "auction": 0.0}
+    return figures(t, g, rows, w, weights, symbols, market_gross)
+
+
+def figures(t, g: int, rows: list, w: dict, weights, symbols, market_gross: float) -> dict:
+    """Breadth, concentration and the returns of group g from its members' rows [(i, {gross, net, est}, return)]
+    and its totals `w` (gross, net, est, auction)."""
+    members = t.members[g]
     traded = [x for x in rows if x[1]["gross"] > 0]
     adv = sum(1 for _, _, r in rows if r is not None and r > DEAD_BAND)
     dec = sum(1 for _, _, r in rows if r is not None and r < -DEAD_BAND)

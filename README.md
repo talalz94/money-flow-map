@@ -447,7 +447,13 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
   19:30 your time"); before 09:30, REG shows the last regular session, read from its day file. TODAY's
   return is from the previous regular close (never from a pre-market print). 1H: the last hour (with the
-  session shut, its last hour).
+  session shut, its last hour). **1W and 1M** add whole regular sessions: those whose trade date falls in
+  the last 7 or 30 days (a normal week is 5, Thanksgiving's 4, a month about 21), today's once it has
+  opened (EXT and ALL are off for them). Dollars, net, φ and breadth add the sessions up; the return runs
+  from the close before the first session. Their flow z divides the window's φ by the sessions' daily φ
+  RMS ÷ √sessions: an iid approximation, which persistent flow makes understate σ (it says so). rvol
+  compares the earlier blocks of as many sessions, each cut at the same clock time on its last (1M: a year
+  of daily bars, completed sessions); z divides by the daily returns' RMS × √sessions (1M: a year's).
 - **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
   *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
@@ -466,9 +472,11 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   view sends one naming itself and its library, and `[us_market] contact` adds yours (never filled in
   automatically). A refused fetch is tried again after 10 minutes (an hour once one has worked), the
   stocks Unclassified meanwhile; a new classification re-groups today's figures without asking again.
-- **History and baselines**: the last 20 regular sessions of SIP 5-minute bars, newest first, fetched
-  **behind** today's data (the budget serves the live lane, then the confirmed one, then history), one
-  file a session in `data/cache/us/days/` (3.5 MB each), re-grouped with the current classification. rvol
+- **History and baselines**: the last 22 regular sessions of SIP 5-minute bars (they hold any 1M window),
+  newest first, fetched **behind** today's data (the budget serves the live lane, then the confirmed one,
+  then history), one file a session in `data/cache/us/days/` (3.5 MB each), re-grouped with the current
+  classification; after history, a year of SIP daily bars (`data/cache/us/daily.bin`, whole weekly, then
+  topped up with each session) for 1M's rvol and σ. rvol
   and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming up" and the
   status line counts the sessions in. A day the view did not follow to its end is never written as a
   session: history fetches its regular session instead.
@@ -481,11 +489,18 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   ranking them took 19 requests. **Alpaca's pages hold 10,000 one-minute bars**, so a 5-minute request
   returns about 2,100 bars a page: a regular session of 1,500 stocks is 54-55 requests (30 on an early
   close), about 80 s at 40 a minute, and its day file 3.5 MB. History fills behind today's data: rvol after
-  about 4 minutes, z after about 12, all 20 sessions in about 30 minutes on a first run (a session a day
+  about 4 minutes, z after about 12, all 22 sessions in about 30 minutes on a first run (a session a day
   after that). Before the open the view was ready in 100 s: today's pre-market (2 requests) and the last
   session (54). Tue 1 Dec: $680B traded by the 1,500 (net +$9.95B, φ +0.015, rvol 0.93; 859 up, 635
   down); the closing-auction bucket held 17-20% of a session's dollars (37% on 30 Nov, a month-end index
   rebalance) and the last hour 36-39%, which is why the auction counts as traded, not as pressure.
+- **1W and 1M, measured live** (Wed 2 Dec 2026, 10:40 New York; 22 sessions of history and a year of daily bars
+  from scratch: 768 requests in 19 minutes at 40 a minute, the confirmed lane running between them): 1W (4
+  sessions, Thanksgiving's Friday to today) $2.0 trillion traded by the 1,500, net +$27B (flow z +0.68), rvol
+  0.82 against the 5 blocks of 4 sessions before it, return +6.9% (z +1.1); 1M (21 sessions) $14.3 trillion,
+  net −$123B (flow z −0.99), rvol 1.12 from the daily bars, return −3.5% (z −0.49). History's daily index
+  returns matched the daily bars' within 0.1-0.6 points a session, through a month of moves from −6.7% to
+  +7.2% a day.
 
 ## 4. Sources, measured latency, terms
 
@@ -664,7 +679,7 @@ Run `python -m moneyflow check --seconds 120` to measure again. It writes a JSON
 - **DefiLlama:** free, no key. Uses 1 call per hour, plus history twice a day.
 - **FRED:** 120 calls/min per key. Uses 3 calls per 6 h.
 - **The US stocks view (when on):** Alpaca REST only, at most 40 requests a minute (its own budget, of the
-  key's 200); Wikipedia's MediaWiki API a few calls a week (revision ids first); Nasdaq Trader's symbol
+  key's 200; a year of daily bars weekly, about 40, then 2 a session); Wikipedia's MediaWiki API a few calls a week (revision ids first); Nasdaq Trader's symbol
   directory (two files) weekly. Derived figures only are served: no raw bars or trades.
 - **Cboe delayed quotes and Yahoo:** delayed data for personal use. Yahoo's API is unofficial, so it is used sparingly: VIX once a minute while VIX is calculated, DXY history at start, the FX pairs' 1-minute quotes over a gap in the dollar's legs (at most every 5 minutes while Finnhub is down) and, with a Finnhub key, once for the pairs it has not quoted 15 s after the start's download, 1M's daily closes once a day (4 symbols, or 10 without an Alpaca key or while Alpaca's REST refuses the keys) and, in those two cases, two history requests per ETF at start; with REST refused, the same two over a gap in the ETFs' minutes too (their stream down or stalled), at most every 5 minutes (and at a reconnect of the stream, which asks REST again once). `[connectors.yahoo] enabled = false` stops every one of them.
 - **federalreserve.gov:** public domain. Polled once a day, also across restarts and wakes (within a
@@ -843,7 +858,8 @@ so the token, the Host allow-list and CORS apply as above):
 |---|---|
 | `GET /api/v1/us` | the index and capabilities (not a use: it does not turn the view on) |
 | `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
-| `GET /api/v1/us/snapshot?tf=today\|1h&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` |
+| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`) |
+| `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
 | `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
 | `GET /api/v1/us/sse?topic=snapshot&…` | the snapshot as Server-Sent Events, when it changes, at most every 5 s |
@@ -2333,6 +2349,13 @@ the tab itself, which found seven things the tests had not:
   close, as the baselines are); a new classification re-groups today's figures (no catch-up again); the
   history tables aggregate a day once per classification (each rebuild did all of them again).
 - **Tests: 472 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2a (2 Dec 2026): 1W and 1M.** Whole regular sessions from history (now 22, to
+hold any 1M window) and today's from its book; a year of daily bars for 1M's rvol and σ (whole weekly, 2
+requests a session after that); `/api/v1/us/movers`; the 1W and 1M chips. Each session's per-stock arrays
+are kept in float32 (half the memory: about 3.5 MB a session at 1,500 stocks). The daily bars' table is
+built once per file and classification (each rebuild of the tables read it again).
+- **Tests: 478 pass** (and 1 skipped on a clean copy).
 
 ---
 

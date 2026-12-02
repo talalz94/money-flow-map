@@ -7,7 +7,7 @@ DEFAULTS: dict = {
     "universe_size": 1500,              # the top N stocks by dollars traded (300..3000), plus always_include
     "always_include": ["sp500"],
     "alpaca_max_per_min": 40,           # the module's own cap on Alpaca requests (5..100); the key allows 200
-    "history_sessions": 20,             # regular sessions of 5-minute history (8..60)
+    "history_sessions": 22,             # regular sessions of 5-minute history (8..60): 22 hold any 1M window
     "history_ext_hours": True,
     "classification": ["overrides", "gics_wikipedia", "peers", "finnhub_label"],
     "contact": "",                      # an optional contact for the Wikimedia/SEC User-Agents (local config only)

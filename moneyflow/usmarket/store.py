@@ -81,6 +81,31 @@ def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[st
     return path
 
 
+def write_table(path: Path, symbols: list[str], cols: dict[str, list], **meta) -> Path:
+    """Any table in the day files' format (a JSON header with its CRC, then float32 rows per field, read back by
+    read_day): `cols[field]` is a list of rows of len(symbols); `meta` goes into the header."""
+    fields = list(cols)
+    body = bytearray()
+    nk = None
+    for f in fields:
+        rows = cols[f]
+        nk = len(rows) if nk is None else nk
+        for r in rows:
+            a = r if (isinstance(r, array) and r.typecode == "f") else array("f", r)
+            body += a.tobytes()
+    head = json.dumps({"v": VERSION, **meta, "symbols": symbols, "fields": fields, "buckets": nk or 0,
+                       "crc": zlib.crc32(bytes(body))}, separators=(",", ":")).encode("utf-8")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(struct.pack("<I", len(head)))
+        fh.write(head)
+        fh.write(body)
+    _replace(tmp, path)
+    return path
+
+
 def read_day(path: Path) -> tuple[dict, dict[str, list[array]]]:
     """(header, {field: [array('f') per bucket]}). Raises Corrupt (the file is renamed .bad)."""
     path = Path(path)

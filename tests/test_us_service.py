@@ -422,3 +422,80 @@ def test_the_weekly_refresh_waits_for_history(tmp_path, keys, small):
         await svc.round()
         assert daily() > n
     asyncio.run(go())
+
+
+# ── 1W and 1M ────────────────────────────────────────────────────────────────────────────────────
+def test_week_and_month_add_whole_sessions(tmp_path, keys, small):
+    """1W / 1M: the past sessions' regular totals from history plus today's from the book; their baselines: flow z
+    from daily phi (iid), rvol from the earlier blocks (1M: a year of daily bars), z from daily returns."""
+    import datetime as dt
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), history_sessions=22)
+    svc.activate()
+    run_until_ready(svc)
+    wk = svc.snapshot("1w", "sector", "us:mkt", "reg", "confirmed")
+    jsonschema.validate(wk, US_SCHEMA)
+    assert wk["window"]["sessions"] == 5 and not wk["window"]["pinned"]
+    today = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")["market"]["gross_usd"]
+    past = 0.0
+    for d in (dt.date(2026, 12, 2), dt.date(2026, 12, 3), dt.date(2026, 12, 4), dt.date(2026, 12, 7)):
+        head, cols = store.read_day(store.day_path(svc.base, d))
+        past += sum(sum(x for x in cols["gross"][k] if x == x) for k in range(66, 145))
+    m = wk["market"]
+    assert m["gross_usd"] == pytest.approx(past + today, rel=1e-5)
+    assert m["flow_z"] is not None and m["rvol"] is not None and m["z"] is not None
+    assert abs(sum(g["gross_usd"] for g in wk["groups"]) - m["gross_usd"]) < 1e-6 * m["gross_usd"]
+    mo = svc.snapshot("1m", "sector", "us:mkt", "reg", "confirmed")
+    jsonschema.validate(mo, US_SCHEMA)
+    assert mo["window"]["sessions"] == 21 and mo["market"]["rvol"] is not None       # (a year of daily bars)
+    assert mo["groups"][0]["rvol_basis"].startswith("daily bars") and mo["market"]["z"] is not None
+    st = svc.snapshot("1w", "stock", "us:sec:10", "reg", "confirmed")["stocks"]
+    assert st and all(s["flow_z"] is not None and s["ret_pct"] is not None for s in st)
+    mv = svc.movers("1w", "net", "stock", 3)
+    assert len(mv["top"]) == 3 and mv["top"][0]["net_usd"] >= mv["top"][-1]["net_usd"] >= mv["bottom"][0]["net_usd"]
+
+
+def test_week_and_month_through_the_api(tmp_path, keys, small):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api
+
+    class Idle:
+        def stream_opened(self):
+            pass
+
+        def stream_closed(self):
+            pass
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), history_sessions=22)
+    svc.activate()
+    run_until_ready(svc)
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, Idle())
+        async with TestClient(TestServer(app)) as c:
+            r = await c.get("/api/v1/us/snapshot?tf=1w&session=ext")
+            assert r.status == 400 and "regular" in (await r.json())["error"]["message"]
+            r = await c.get("/api/v1/us/snapshot?tf=1m&level=industry")
+            assert r.status == 200 and (await r.json())["window"]["sessions"] == 21
+            r = await c.get("/api/v1/us/movers?tf=1w&by=flow_z&level=sector&n=2")
+            body = await r.json()
+            assert r.status == 200 and len(body["top"]) == 2 and body["by"] == "flow_z"
+            jsonschema.validate(body, {**US_SCHEMA["$defs"]["movers"], "$defs": US_SCHEMA["$defs"]})
+            assert (await c.get("/api/v1/us/movers?by=volume")).status == 400
+    asyncio.run(go())
+
+
+def test_the_daily_bars_are_fetched_whole_then_topped_up(tmp_path, keys, small):
+    """A year of daily bars once (and weekly), then each completed session alone: 2 requests, not ~40."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), history_sessions=22)
+    svc.activate()
+    run_until_ready(svc)
+    meta = json.loads((svc.base / "daily.json").read_text())
+    assert meta["last"] == "2026-12-07" and meta["sessions"] > 240 and svc.daily is not None
+    n0 = len([c for c in host.session.calls if "timeframe=1Day" in c])
+    host.t = ny_ts(2026, 12, 9, 11, 0)                                   # the next day: one new session
+    run_until_ready(svc)
+    new = [c for c in host.session.calls if "timeframe=1Day" in c][n0:]
+    assert new and all("start=2026-12-08T05:00:00Z" in c for c in new)
+    assert json.loads((svc.base / "daily.json").read_text())["last"] == "2026-12-08"

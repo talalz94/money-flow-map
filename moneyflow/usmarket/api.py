@@ -9,6 +9,7 @@ additive. Any request but the index and the schema is a use (it turns the module
   /api/v1/us/groups/{id}?tf=&session=&lane=
   /api/v1/us/groups/{id}/stocks?tf=&session=&lane=&sort=&limit=
   /api/v1/us/stocks/{symbol}?tf=&session=&lane=
+  /api/v1/us/movers?tf=&by=&level=&n=&session=&lane=   the extremes of a level on both sides
   /api/v1/us/schema                the JSON Schema
   /api/v1/us/sse?topic=snapshot&tf=&level=&parent=&session=&lane=   Server-Sent Events, on change, at most every 5 s
 
@@ -28,9 +29,10 @@ from .service import NotReady
 from .tree import MARKET
 
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "schema" / "us.schema.json"
-ALLOWED = {"tf": ("today", "1h"), "session": ("reg", "ext", "all"), "lane": ("live", "confirmed"),
+ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": ("reg", "ext", "all"), "lane": ("live", "confirmed"),
            "level": ("sector", "industry_group", "industry", "sub_industry", "stock"),
-           "sort": ("gross", "net", "flow_z", "rvol", "z")}
+           "sort": ("gross", "net", "flow_z", "rvol", "z"), "by": ("flow_z", "net", "rvol", "z")}
+SPANS = ("1w", "1m")                    # whole regular sessions: session=reg only
 SSE_MIN_S, KEEPALIVE_S = 5.0, 15.0
 
 
@@ -62,6 +64,13 @@ def _params(request) -> dict:
             out["limit"] = max(1, min(500, int(q["limit"])))
         except ValueError:
             raise BadParam("limit must be a number (1..500)") from None
+    if "n" in q:
+        try:
+            out["n"] = max(1, min(100, int(q["n"])))
+        except ValueError:
+            raise BadParam("n must be a number (1..100)") from None
+    if out.get("tf") in SPANS and out.get("session", "reg") != "reg":
+        raise BadParam("tf=1w and tf=1m read whole regular sessions: session must be reg")
     return out
 
 
@@ -95,6 +104,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                           "/api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=": "groups (or stocks) of a level",
                           "/api/v1/us/groups/{id}": "one group and its children", "/api/v1/us/groups/{id}/stocks": "its stocks",
                           "/api/v1/us/stocks/{symbol}": "one stock", "/api/v1/us/schema": "the JSON Schema",
+                          "/api/v1/us/movers?tf=&by=&level=&n=": "the extremes of a level on both sides",
                           "/api/v1/us/sse?topic=snapshot&...": "the snapshot as Server-Sent Events, on change"}}),
             content_type="application/json")
 
@@ -178,6 +188,20 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         except NotReady as e:
             return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
 
+    async def movers(request):
+        try:
+            p = _params(request)
+        except BadParam as e:
+            return _err("bad_param", str(e), 400)
+        service.activate(p.get("lane"))
+        if (r := unavailable()) is not None:
+            return r
+        try:
+            return answer(request, service.movers(p.get("tf", "today"), p.get("by", "flow_z"), p.get("level", "stock"),
+                                                  p.get("n", 10), p.get("session", "reg"), p.get("lane")))
+        except NotReady as e:
+            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
+
     async def schema(request):
         return web.Response(text=SCHEMA_FILE.read_text(encoding="utf-8"), content_type="application/json")
 
@@ -235,5 +259,6 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     r.add_get("/api/v1/us/groups/{id}", group)
     r.add_get("/api/v1/us/groups/{id}/stocks", group_stocks)
     r.add_get("/api/v1/us/stocks/{symbol}", stock)
+    r.add_get("/api/v1/us/movers", movers)
     r.add_get("/api/v1/us/schema", schema)
     r.add_get("/api/v1/us/sse", sse)

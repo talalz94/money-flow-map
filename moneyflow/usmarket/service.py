@@ -25,7 +25,8 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 from .. import clock, stats
-from . import CONTRACT_ID, book as B, bvc, config as uscfg, reads, sessions, store, tables, taxonomy as tx, tree as T
+from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, reads, sessions, store, tables, taxonomy as tx
+from . import tree as T
 from . import universe as U
 from .budget import Budget
 from .sources import alpaca as A, reference
@@ -45,7 +46,9 @@ NOTICES = [
     "Market data from Alpaca (personal use): IEX in real time, SIP (every venue) 16-21 minutes late.",
 ]
 LEVELS = ("sector", "industry_group", "industry", "sub_industry", "stock")
-TFS = ("1h", "today")
+TFS = ("1h", "today", "1w", "1m")
+MOVER_KEYS = {"flow_z": "flow_z", "net": "net_usd", "rvol": "rvol", "z": "z"}
+BASE_KEYS = ("rvol", "share_usual", "flow_z", "flow_sigma_method", "sigma_pct", "z")
 
 
 class NotReady(Exception):
@@ -162,6 +165,8 @@ class UsMarketService:
         self.tables: tables.Tables | None = None
         self._tables_stale = True
         self._agg_cache: dict = {}              # date -> (key, DayAgg, closes): a day aggregated once per tree
+        self.daily: DY.DailyTable | None = None   # a year of daily bars on the current tree (1M's yardsticks)
+        self._daily_key = None                    # (its file's mtime, the tree): built again only when one changes
         self.weights: list[float] = []
         self.prev_close: list[float] = []       # each stock's previous regular close: today's anchor...
         self.anchor_date: dt.date | None = None  # ...and the session it is the close of
@@ -284,6 +289,8 @@ class UsMarketService:
             # 5. the weekly refresh, outside the US day session, once history is in (the re-rank's requests are
             #    the budget's last: behind a running back-fill they would hold this round, and the lanes, up)
             backfilling = self._backfill_task is not None and not self._backfill_task.done()
+            if not backfilling and self.backfill["state"] == "done" and await self._job_daily(now):
+                return True
             if not backfilling and self._due_taxonomy(now) and self._refresh_ok(self.taxonomy, "fetched_ts", now):
                 await self._job_taxonomy(now)
                 return True
@@ -653,11 +660,18 @@ class UsMarketService:
                 prev_d, prev_key = d, (m, d)
             return aggs, out, prev, prev_d
         aggs, out, prev, prev_d = await asyncio.to_thread(build)
+        try:
+            dkey = (DY.path(self.base).stat().st_mtime_ns, tg)
+        except OSError:
+            dkey = (None, tg)
+        dly = (self.daily if dkey == self._daily_key else
+               await asyncio.to_thread(DY.load, self.base, tree, sym_index, weights))
         if tg != self._tree_gen or self.book is None or self.book.date != today:
             self._tables_stale = True               # (the tree or the day changed meanwhile: again next round)
             return
         self._agg_cache = out
         self.tables = tables.Tables(tree, aggs)
+        self.daily, self._daily_key = dly, dkey
         if prev_d is not None and (self.anchor_date is None or prev_d >= self.anchor_date):
             for s, c in prev.items():               # the latest session's closes: today's anchor
                 i = self.sym_index.get(s)
@@ -776,6 +790,65 @@ class UsMarketService:
         self.bump()
         return True
 
+    # ── a year of daily bars (1M) ────────────────────────────────────────────────────────────────
+    async def _job_daily(self, now: float) -> bool:
+        """The daily bars: whole weekly (or for a new universe: splits re-adjusted, new stocks' year), topped up
+        with each completed session (2 requests). After history; outside the budget's lanes' way (reference)."""
+        import hashlib
+        meta = store.read_json(self.base / "daily.json") or {}
+        td = sessions.current_trade_date(now)
+        want = sessions.trading_date_on_or_before(td - dt.timedelta(days=1)).isoformat()
+        sig = hashlib.sha1(",".join(self.symbols).encode()).hexdigest()[:16]
+        whole = (not meta.get("fetched_ts") or now - meta["fetched_ts"] > WEEK or meta.get("symbols") != sig
+                 or not DY.path(self.base).exists())
+        if not whole and (meta.get("last") or "") >= want:
+            return False
+        if now - meta.get("tried_ts", -1e18) < self.RETRY_FIRST_S:
+            return False
+        self.detail = "daily bars (1M)" + (": a year" if whole else ": the new sessions")
+        end = bvc.day_start(td) - 4 * 3600 - 1                 # 23:59:59 New York before the current trade date
+        if whole:
+            start = now - DY.YEAR_DAYS * 86400
+        else:
+            nxt = dt.date.fromisoformat(meta["last"]) + dt.timedelta(days=1)
+            start = bvc.day_start(nxt) - 4 * 3600
+        symbols = list(self.symbols)
+        meta["tried_ts"] = now
+        try:
+            bars, bad, failed = await DY.fetch(self.host.session, self.host.keys, [s for s in symbols if s not in self.quarantine],
+                                               start, end, gate=self._bars("reference"), note=self.budget.note_headers)
+        except (A.AuthRefused, A.RateLimited):
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._err("daily bars", e)
+            await asyncio.to_thread(store.write_json, self.base / "daily.json", meta)
+            return True
+        if failed:
+            self._err("daily bars", RuntimeError(f"{len(failed)} symbols failed"))
+            await asyncio.to_thread(store.write_json, self.base / "daily.json", meta)
+            return True
+        keep_from = (td - dt.timedelta(days=DY.YEAR_DAYS)).isoformat()
+
+        def build():
+            dates, cols = DY.matrix(bars, symbols)
+            old = None
+            if not whole:
+                try:
+                    old = store.read_day(DY.path(self.base))
+                except store.Corrupt:
+                    old = None
+            dates, cols = DY.merge(old, dates, cols, symbols, keep_from)
+            store.write_table(DY.path(self.base), symbols, cols, dates=dates)
+            return dates
+        dates = await asyncio.to_thread(build)
+        meta.update(last=dates[-1] if dates else None, symbols=sig, sessions=len(dates))
+        if whole:
+            meta["fetched_ts"] = now
+        await asyncio.to_thread(store.write_json, self.base / "daily.json", meta)
+        self._tables_stale = True
+        self.bump()
+        return True
+
     # ── the pinned last session ──────────────────────────────────────────────────────────────────
     def _past_date(self, now: float) -> dt.date | None:
         """The trade date the regular session's windows show when it is not the book's: before today's open, the
@@ -823,6 +896,8 @@ class UsMarketService:
         return self.tree is not None and self.book is not None
 
     def _window(self, tf: str, session: str, now: float) -> sessions.Window:
+        if tf in sessions.SPAN_DAYS:
+            return sessions.span_window(now, tf)
         return sessions.today_window(now, session) if tf == "today" else sessions.hour_window(now, session)
 
     def _ctx(self, w: sessions.Window):
@@ -872,7 +947,10 @@ class UsMarketService:
         if tbl is not None and len(tbl) and w.session == "reg":
             ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
             base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret)
-        r.update({k: base.get(k) for k in ("rvol", "share_usual", "flow_z", "flow_sigma_method", "sigma_pct", "z")})
+        return self._finish(r, g, w, base)
+
+    def _finish(self, r: dict, g: int, w, base: dict) -> dict:
+        r.update({k: base.get(k) for k in BASE_KEYS})
         r["baseline_sessions"] = base.get("baseline_sessions", 0) if base else 0
         r["delta_share"] = (r["share"] - r["share_usual"]) if (r.get("share") is not None and r.get("share_usual") is not None) else None
         fz = r.get("flow_z")
@@ -886,15 +964,99 @@ class UsMarketService:
         sw = bk.stock_window(i, w.k0, w.k1, self._keep(w))
         g, n, e = reads.lane_sums(sw, lane)
         ret = reads.stock_return(bk, i, w.k0, w.k1, prev[i])
+        base = (tbl.stock_read(self.symbols[i], w.k0, w.k1, g, ret)
+                if (tbl is not None and len(tbl) and w.session == "reg") else {})
+        return self._stock_dict(i, g, n, e, ret, base, sw["unknown"])
+
+    def _stock_dict(self, i: int, g: float, n: float, e: float, ret, base: dict, unknown: bool) -> dict:
         sym = self.symbols[i]
-        base = (tbl.stock_read(sym, w.k0, w.k1, g, ret) if (tbl is not None and len(tbl) and w.session == "reg")
-                else {})
         c = self.cls.get(sym) or {}
         return {"id": f"us:stk:{sym}", "symbol": sym, "name": (self.info.get(sym) or {}).get("name", sym),
                 "gross_usd": g, "net_usd": n, "phi": B.phi(n, g), "est_usd": e,
                 "ret_pct": None if ret is None else ret * 100.0, "rvol": base.get("rvol"), "z": base.get("z"),
-                "path": [self.tree.ids[a] for a in self.tree.anc[i][1:]], "class_source": c.get("class_source"),
-                "approx": bool(c.get("approx")), "unknown_buckets": sw["unknown"]}
+                "flow_z": base.get("flow_z"), "path": [self.tree.ids[a] for a in self.tree.anc[i][1:]],
+                "class_source": c.get("class_source"), "approx": bool(c.get("approx")), "unknown_buckets": unknown}
+
+    # ── 1W / 1M: whole regular sessions ──────────────────────────────────────────────────────────
+    def _span(self, w, lane: str):
+        """Each stock's totals over a 1W / 1M window: ([({gross, net, est}, return)] by stock, the history days,
+        today's book or None). The past sessions come from history (their regular sessions), today's from the book
+        while it is one of them; the return runs from the close before the first session to the last price."""
+        key = (self.gen, "span", w.tf, w.dates, w.k1, lane)
+        hit = self._frames.get(key)
+        if hit is not None:
+            return hit
+        days = {a.date: a for a in (self.tables.days if self.tables is not None else [])}
+        bk = self.book
+        use_book = bk is not None and w.dates[-1] == bk.date
+        hist = list(w.dates[:-1]) if use_book else list(w.dates)
+        have = sum(1 for d in hist if d in days)
+        if have < len(hist):
+            raise NotReady(f"history: {have} of the window's {len(hist)} past sessions in")
+        aggs = [days[d] for d in hist]
+        first = aggs[0] if aggs else None
+        today_prev = self._ctx(sessions.today_window(self.host.now(), "reg"))[1] if (use_book and first is None) else None
+        rows = []
+        for i, s in enumerate(self.symbols):
+            gross = net = est = 0.0
+            for a in aggs:
+                cg = a.stock_cum.get(s)
+                if cg is not None:
+                    gross += cg[min(a.close_k + 1, len(cg) - 1)] - cg[bvc.REG_OPEN_K]
+                    net += a.stock_net.get(s, 0.0)
+            p_end = NAN
+            if use_book:
+                g_, n_, e_ = reads.lane_sums(bk.stock_window(i, bvc.REG_OPEN_K, w.k1), lane)
+                gross, net, est = gross + g_, net + n_, est + e_
+                p_end = bk.price_at(i, w.k1 - 1)
+            if p_end != p_end:
+                for a in reversed(aggs):
+                    px = a.stock_px.get(s)
+                    if px is not None and px[a.close_k] == px[a.close_k]:
+                        p_end = px[a.close_k]
+                        break
+            p0 = first.stock_prev.get(s, NAN) if first is not None else (today_prev[i] if today_prev else NAN)
+            if p_end != p_end:
+                p_end = p0
+            ret = (p_end / p0 - 1.0) if (p0 == p0 and p0 > 0 and p_end == p_end) else None
+            rows.append(({"gross": gross, "net": net, "est": est}, ret))
+        sp = (rows, aggs, use_book)
+        self._frames[key] = sp
+        return sp
+
+    def _span_group(self, g: int, w, lane: str, mg: float, sp) -> dict:
+        r = reads.span_group(self.tree, g, sp[0], self.weights, self.symbols, mg)
+        base = {}
+        if self.tables is not None and len(self.tables):
+            ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
+            base = self.tables.span_read(g, w.dates[0], len(w.dates), w.k1, r["gross_usd"], r["net_usd"], ret,
+                                         daily=self.daily if w.tf == "1m" else None)
+        r = self._finish(r, g, w, base)
+        r["rvol_basis"] = base.get("rvol_basis")
+        r["sessions"] = len(w.dates)
+        return r
+
+    def _span_stock(self, i: int, w, lane: str, sp) -> dict:
+        sw, ret = sp[0][i]
+        base = (self.tables.stock_span_read(self.symbols[i], w.dates[0], len(w.dates), w.k1, sw["gross"], sw["net"],
+                                            ret) if (self.tables is not None and len(self.tables)) else {})
+        return self._stock_dict(i, sw["gross"], sw["net"], sw["est"], ret, base, False)
+
+    def _reader(self, w, lane: str):
+        """A window's reads: (group(g), stock(i), the market's dollars, the tables of its baselines, Unclassified's
+        dollars). TODAY and 1H read a trade date's book; 1W and 1M add whole sessions."""
+        un = self.tree.index.get(T.UNCLASSIFIED)
+        if w.dates:
+            sp = self._span(w, lane)
+            mg = sum(sw["gross"] for sw, _ in sp[0])
+            ug = sum(sp[0][i][0]["gross"] for i in self.tree.members[un]) if un is not None else 0.0
+            return (lambda g: self._span_group(g, w, lane, mg, sp)), (lambda i: self._span_stock(i, w, lane, sp)), \
+                mg, self.tables, ug
+        ctx = self._ctx(w)
+        mg = self._market_gross(w, lane, ctx)
+        ug = reads.lane_sums(ctx[0].window(w.k0, w.k1, un, self._keep(w)), lane)[0] if un is not None else 0.0
+        return (lambda g: self._group(g, w, lane, mg, ctx)), (lambda i: self._stock_row(i, w, lane, ctx)), mg, \
+            ctx[2], ug
 
     def _market_gross(self, w, lane: str, ctx) -> float:
         return reads.lane_sums(ctx[0].window(w.k0, w.k1, 0, self._keep(w)), lane)[0]
@@ -902,7 +1064,8 @@ class UsMarketService:
     def _window_out(self, w, now: float) -> dict:
         nxt = clock.next_us_regular_open(now) if w.pinned else None
         return {"basis": "us_trade_date", "trade_date": w.trade_date.isoformat(), "start": _iso(w.start),
-                "end": _iso(w.end), "pinned": w.pinned, "label": w.label, "next_regular_open": _iso(nxt)}
+                "end": _iso(w.end), "pinned": w.pinned, "label": w.label, "next_regular_open": _iso(nxt),
+                "sessions": len(w.dates) or 1}
 
     def _warmup(self, tbl) -> dict:
         b = self.backfill
@@ -918,21 +1081,20 @@ class UsMarketService:
             return self._frames[key]
         now = self.host.now()
         w = self._window(tf, session, now)
-        ctx = self._ctx(w)
         if parent not in self.tree.index:
             raise KeyError(parent)
-        mg = self._market_gross(w, lane, ctx)
-        mkt = self._group(0, w, lane, mg, ctx)
+        grp, stk, mg, tbl, ug = self._reader(w, lane)
+        mkt = grp(0)
         p = self.tree.index[parent]
-        pg = mkt if p == 0 else self._group(p, w, lane, mg, ctx)           # the group drilled into (its own read)
+        pg = mkt if p == 0 else grp(p)                                      # the group drilled into (its own read)
         path, a = [], p                                                     # ...and its ancestors (the breadcrumb)
         while a is not None:
             path.append({"id": self.tree.ids[a], "name": self.tree.name[a]})
             a = self.tree.parent[a]
         if level == "stock":
-            rows = [self._stock_row(i, w, lane, ctx) for i in self._rows_for("stock", parent)]
+            rows = [stk(i) for i in self._rows_for("stock", parent)]
         else:
-            rows = [self._group(g, w, lane, mg, ctx) for g in self._rows_for(level, parent)]
+            rows = [grp(g) for g in self._rows_for(level, parent)]
         key_fn = {"net": lambda r: -abs(r.get("net_usd") or 0), "flow_z": lambda r: -abs(r.get("flow_z") or 0),
                   "rvol": lambda r: -(r.get("rvol") or 0), "z": lambda r: -abs(r.get("z") or 0)}.get(sort or "",
                                                                                                     lambda r: -(r.get("gross_usd") or 0))
@@ -941,9 +1103,10 @@ class UsMarketService:
             rows = rows[:limit]
         out = {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "level": level,
                "parent": parent, "session": session, "lane": lane, "window": self._window_out(w, now),
-               "freshness": self.freshness(), "warmup": self._warmup(ctx[2]),
+               "freshness": self.freshness(), "warmup": self._warmup(tbl),
                "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of"),
-                            "unclassified_share": self._unclassified_share(w, lane, mg, ctx)},
+                            "unclassified_share": (0.0 if T.UNCLASSIFIED not in self.tree.index
+                                                   else (ug / mg) if mg else None)},
                "market": {k: mkt.get(k) for k in ("gross_usd", "net_usd", "phi", "flow_z", "rvol", "ret_pct", "z",
                                                    "breadth", "est_share", "members", "traded", "baseline_sessions")},
                "parent_group": {k: pg.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",
@@ -959,13 +1122,6 @@ class UsMarketService:
             self._frames.popitem(last=False)
         return out
 
-    def _unclassified_share(self, w, lane, mg, ctx) -> float | None:
-        g = self.tree.index.get(T.UNCLASSIFIED)
-        if g is None or not mg:
-            return 0.0 if g is None else None
-        gross, _, _ = reads.lane_sums(ctx[0].window(w.k0, w.k1, g, self._keep(w)), lane)
-        return gross / mg
-
     def group(self, gid: str, tf: str = "today", session: str = "reg", lane: str | None = None) -> dict:
         lane = lane or self.s["api_default_lane"]
         now = self.host.now()
@@ -973,10 +1129,9 @@ class UsMarketService:
         g = self.tree.index.get(gid)
         if g is None:
             raise KeyError(gid)
-        ctx = self._ctx(w)
-        mg = self._market_gross(w, lane, ctx)
-        r = self._group(g, w, lane, mg, ctx)
-        r["children"] = [self._group(c, w, lane, mg, ctx) for c in self.tree.children[g]]
+        grp = self._reader(w, lane)[0]
+        r = grp(g)
+        r["children"] = [grp(c) for c in self.tree.children[g]]
         return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
                 "lane": lane, "window": self._window_out(w, now), "group": r, "notices": NOTICES}
 
@@ -988,8 +1143,19 @@ class UsMarketService:
         now = self.host.now()
         w = self._window(tf, session, now)
         return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
-                "lane": lane, "window": self._window_out(w, now), "stock": self._stock_row(i, w, lane, self._ctx(w)),
+                "lane": lane, "window": self._window_out(w, now), "stock": self._reader(w, lane)[1](i),
                 "notices": NOTICES}
+
+    def movers(self, tf: str = "today", by: str = "flow_z", level: str = "stock", n: int = 10, session: str = "reg",
+               lane: str | None = None) -> dict:
+        """The extremes of a level on both sides, by flow z, net dollars, rvol or z (of those that traded)."""
+        snap = self.snapshot(tf, level, T.MARKET, session, lane)
+        key = MOVER_KEYS[by]
+        have = sorted((r for r in (snap.get("stocks") or snap.get("groups") or [])
+                       if r.get(key) is not None and r.get("gross_usd")), key=lambda r: r[key])
+        return {"schema": CONTRACT_ID, "gen": snap["gen"], "generated_at": snap["generated_at"], "tf": tf,
+                "level": level, "by": by, "session": session, "lane": snap["lane"], "window": snap["window"],
+                "top": have[::-1][:n], "bottom": have[:n], "notices": NOTICES}
 
     def taxonomy_view(self, depth: int = 4) -> dict:
         t = self.tree

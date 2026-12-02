@@ -9,7 +9,7 @@
     "schema": {"const": "moneyflow.us/1"},
     "gen": {"type": "integer", "description": "the data's generation: it changes when the figures do"},
     "generated_at": {"type": "string"},
-    "tf": {"enum": ["today", "1h"]},
+    "tf": {"enum": ["today", "1h", "1w", "1m"], "description": "1w and 1m add whole regular sessions (the last 7 / 30 days, rolling)"},
     "level": {"enum": ["sector", "industry_group", "industry", "sub_industry", "stock"]},
     "parent": {"type": "string", "description": "us:mkt, or a group id (us:sec:<code>, us:igp:, us:ind:, us:sub:; pseudo-groups end in x; us:sec:00 is Unclassified)"},
     "session": {"enum": ["reg", "ext", "all"]},
@@ -18,7 +18,8 @@
       "basis": {"const": "us_trade_date"}, "trade_date": {"type": "string"}, "start": {"type": ["string", "null"]},
       "end": {"type": ["string", "null"]}, "pinned": {"type": "boolean", "description": "the session is shut: its last trade date's figures, final"},
       "label": {"type": "string"},
-      "next_regular_open": {"type": ["string", "null"], "description": "when pinned: the next regular session's open"}}},
+      "next_regular_open": {"type": ["string", "null"], "description": "when pinned: the next regular session's open"},
+      "sessions": {"type": "integer", "description": "the regular sessions the window adds up (1 for today and 1h)"}}},
     "warmup": {"type": "object", "description": "history's progress: the baselines (rvol from rvol_at sessions, z and flow z from z_at)",
       "properties": {"baseline_sessions": {"type": "integer"}, "history": {"type": "object"},
         "rvol_at": {"type": "integer"}, "z_at": {"type": "integer"}}},
@@ -60,12 +61,18 @@
       "breadth": {"$ref": "#/$defs/breadth"},
       "top": {"type": "array", "items": {"type": "object"}},
       "dominance": {"type": "object"}, "thin": {"type": "boolean"}, "approx_members": {"type": "integer"},
-      "status": {"type": "string"}}},
+      "status": {"type": "string"},
+      "sessions": {"type": "integer"}, "rvol_basis": {"type": ["string", "null"]}}},
     "stock": {"type": "object", "required": ["id", "symbol", "gross_usd", "net_usd"], "properties": {
       "id": {"type": "string"}, "symbol": {"type": "string"}, "name": {"type": "string"},
       "gross_usd": {"type": "number"}, "net_usd": {"type": "number"}, "phi": {"$ref": "#/$defs/num"}, "est_usd": {"type": "number"},
       "ret_pct": {"$ref": "#/$defs/num"}, "rvol": {"$ref": "#/$defs/num"}, "z": {"$ref": "#/$defs/num"},
       "path": {"type": "array", "items": {"type": "string"}}, "class_source": {"type": ["string", "null"]},
-      "approx": {"type": "boolean"}, "unknown_buckets": {"type": "boolean"}}}
+      "approx": {"type": "boolean"}, "unknown_buckets": {"type": "boolean"}, "flow_z": {"$ref": "#/$defs/num"}}},
+    "movers": {"type": "object", "description": "GET /api/v1/us/movers: a level's extremes by flow z, net, rvol or z",
+      "required": ["schema", "tf", "level", "by", "top", "bottom"], "properties": {
+      "schema": {"const": "moneyflow.us/1"}, "tf": {"type": "string"}, "level": {"type": "string"},
+      "by": {"enum": ["flow_z", "net", "rvol", "z"]}, "window": {"type": "object"},
+      "top": {"type": "array", "items": {"type": "object"}}, "bottom": {"type": "array", "items": {"type": "object"}}}}
   }
 }
