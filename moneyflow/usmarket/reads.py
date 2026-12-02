@@ -36,9 +36,10 @@ def stock_return(book: TodayBook, i: int, k0: int, k1: int, prev_close: float) -
 def lane_sums(w: dict, lane: str) -> tuple[float, float, float]:
     """(dollars, net, estimated dollars) of a window's sums: the live lane includes the estimate, the confirmed
     lane leaves it out (only SIP)."""
+    est = w["est"] if abs(w["est"]) > 1e-9 * max(1.0, abs(w["gross"])) else 0.0   # (the running sums' residue)
     if lane == "confirmed":
-        return w["gross"] - w["est"], w["net"] - w["net_est"], 0.0
-    return w["gross"], w["net"], w["est"]
+        return w["gross"] - est, w["net"] - (w["net_est"] if est else 0.0), 0.0
+    return w["gross"], w["net"], est
 
 
 def group_read(book: TodayBook, g: int, k0: int, k1: int, prev_close, weights, symbols, market_gross: float,
@@ -104,7 +105,7 @@ def figures(t, g: int, rows: list, w: dict, weights, symbols, market_gross: floa
         "parent": None if t.parent[g] is None else t.ids[t.parent[g]],
         "members": len(members), "traded": len(traded),
         "gross_usd": gross, "net_usd": w["net"], "phi": phi(w["net"], gross),
-        "est_usd": w["est"], "est_share": (w["est"] / gross) if gross > 0 else 0.0, "auction_usd": w["auction"],
+        "est_usd": w["est"], "est_share": (max(0.0, w["est"]) / gross) if gross > 0 else 0.0, "auction_usd": w["auction"],
         "share": (gross / market_gross) if market_gross > 0 else None,
         "ret_pct": (num / den * 100.0) if den > 0 else None,
         "ret_ew_pct": (sum(eq) / len(eq) * 100.0) if eq else None,

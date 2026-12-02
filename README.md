@@ -485,10 +485,24 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
   *Live estimate* (while you watch): IEX 1-minute bars every minute, 08:00-17:00, scaled up by each
   stock's own IEX share learned from the confirmed bars (shrunk to the market's, itself to 2.5%),
-  labelled **LIVE est.**, shaded, replaced bucket by bucket by the confirmed data. A failed request leaves
-  its buckets unknown, never zero. Its error is measured as the screen shows it: each whole bucket the live
-  lane saw, the market's (and each sector's) estimate against its SIP dollars once they arrive (the status
-  line and `freshness.nowcast_median_err_pct`).
+  labelled **LIVE est.**, shaded, replaced bucket by bucket by the confirmed data. Its first round (the tab
+  opened, or back after a break) asks from where the confirmed data end, so the 16-21 minutes in between are
+  estimated too; each round asks from its last minute on, and a round that failed is asked again. A failed
+  request leaves its buckets unknown, never zero. Its error is measured as the screen shows it: each bucket
+  the live lane held whole, the market's (and each sector's) estimate against its SIP dollars once they
+  arrive (the status line and `freshness.nowcast_median_err_pct`). The opening and closing crosses are left
+  out of what it learns (IEX takes no part in them), and the closing auction's bucket is not estimated:
+  **auction pending** until SIP has it (about 16:21; `window.auction_pending`).
+- **Each lane is read against the buckets its data cover.** A window runs to where its lane's data reach
+  (`window.end`): the confirmed lane's to the SIP edge, the live lane's to its last minute (the bucket in
+  progress counted in part), and every baseline (rvol, flow z, sigma) over the same buckets. 1H is the last
+  12 buckets of those data; under the regular session it starts at 09:30 at the earliest, and it is final
+  once the closing auction's bucket is confirmed.
+- **Splits**: Alpaca's corporate actions, once a trade date (a request). A day file keeps the prices its bars
+  had when they were fetched, and is read on today's scale: a split whose ex-date came after the fetch divides
+  the stock's prices by its ratio (`fetched_ts` in the file). A split stock's year of daily bars is fetched
+  again (a request), and a Finnhub share count from before it is scaled by it (the cap weights). Runtime only
+  (`data/cache/us/splits.json`).
 - **The universe**: the top 1,500 stocks by dollars traded (the median of their last 20 completed
   sessions, from Nasdaq Trader's daily symbol directory: common stocks and ADRs) plus the S&P 500, checked
   weekly outside the US day session (a stock leaves only after two checks below 1.25 × 1,500).
@@ -937,7 +951,9 @@ figures only. From Python, `MoneyFlowClient(...).us` (standard library; `stream(
 
 Ids are opaque: `us:mkt`, `us:sec:<code>` (`us:sec:00` Unclassified), `us:igp:`, `us:ind:`, `us:sub:`,
 "other" pseudo-groups ending in `x`, `us:stk:<SYM>`. The API answers **confirmed** data unless asked
-`lane=live`. Answers carry an ETag (`If-None-Match` gives 304); 400 lists the allowed values, 404 an
+`lane=live`, each read to where its lane's data reach (`window.end`; `window.auction_pending` while the
+closing auction's bucket waits for SIP on the live lane). Answers carry an ETag (`If-None-Match` gives 304);
+400 lists the allowed values, 404 an
 unknown id, 503 `us_market_unavailable` while it warms up (or loads the last session) or when it failed.
 Every payload carries its notices (estimate wording, the GICS® and Wikipedia attribution, Alpaca's
 personal-use terms).
@@ -2539,6 +2555,28 @@ lists and the gate's scores still to come. A call that times out or meets a 5xx 
   CRWV in Internet Services & Infrastructure; RKLB in Aerospace & Defense; the ADRs (TSM, ASML, ARM, BABA,
   MELI) by their industry.
 - **Tests: 511 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: round 23's review, its high findings (3 Dec 2026).** On the synthetic market every session
+trades alike, so rvol reads 1.0 when the reads are right:
+- **A split corrupted returns.** The day files keep the prices of the day they were fetched; S003 splitting 4:1
+  read -75.3% on its ex-date (z -21), its sector -20%, 1W -77% for a week, and the ex-date's session went into
+  history at -75%. Splits come from Alpaca's corporate actions now and the files are read on today's scale (the
+  same returns as a run that fetched everything after the split). Live: the endpoint answers this plan's keys
+  without a symbols filter (170 splits from 1 Nov to 3 Dec 2026, one page).
+- **The confirmed lane compared part of a window with all of it.** Its figures stop at the SIP edge, its
+  baselines ran to the window's end: 1H read 0.67x all day, TODAY 0.0 at 09:50 and 0.29 at 10:00, EXT 0.8x
+  before 08:00 on either lane. Each lane's window now ends where its data do, its baselines with it: 1.0 at
+  10:00, 11:28 and 14:00 (nothing to read at 09:50: no rvol rather than 0).
+- **The live lane left the newest minutes empty.** It asked the last two minutes only, so each first use left
+  the 16-21 minutes since the SIP edge at $0 (1H 0.61, TODAY 0.75 at 11:00). It asks from the edge now: every
+  bucket since then estimated, 1H and TODAY 0.94-0.96 at first use (the IEX shares not learned yet) and 1.00
+  half an hour on. A failed round is asked again from the same minute.
+- With them: 1H under the regular session took in the pre-market from 09:30 to 10:25 and was "final" from 16:05
+  (its last buckets still unconfirmed); the closing auction was estimated from IEX's post-market prints; the
+  opening and closing crosses and part-held buckets pulled the learned IEX shares down; the bucket in progress
+  is measured with its sigma scaled to its minutes (sqrt of the share elapsed); a cached frame now follows a
+  window that changed without new data.
+- **Tests: 520 pass** (and 1 skipped on a clean copy).
 
 ---
 

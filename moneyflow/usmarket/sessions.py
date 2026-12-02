@@ -31,6 +31,8 @@ class Window:
     end: float
     label: str
     dates: tuple = ()           # 1W/1M: the sessions it adds up, oldest first (the last is trade_date)
+    frac: float = 1.0           # the share of its last bucket the data cover (the bucket in progress: a part)
+    auction_pending: bool = False   # cut before the closing auction's bucket: SIP has not got it yet (live lane)
 
     def buckets(self) -> list[int]:
         return list(range(self.k0, self.k1))
@@ -94,21 +96,27 @@ def today_window(now: float, session: str = "reg") -> Window:
 
 
 def hour_window(now: float, session: str = "reg") -> Window:
-    """The last hour (12 buckets) to now; under reg with the session shut: its last hour, pinned (before today's
-    open: the last session's, as TODAY shows it)."""
+    """The last hour (12 buckets) to now; under reg from 09:30 at the earliest (its first hour starts at the open:
+    it took in the pre-market's buckets), and with the session shut its last hour, pinned once the closing
+    auction's bucket is confirmed, four buckets after the close as TODAY (before today's open: the last session's,
+    as TODAY shows it)."""
     td = current_trade_date(now)
     k_now = bvc.bucket_of(now, td) if clock.at(now, clock.NY).date() == td else None
     if session == "reg" and k_now is not None and k_now < bvc.REG_OPEN_K:
         td, k_now = trading_date_on_or_before(td - dt.timedelta(days=1)), None
     close = bvc.regular_close_k(td)
-    if session == "reg" and (k_now is None or not (bvc.REG_OPEN_K <= k_now <= close)):
+    if session == "reg" and (k_now is None or k_now > close + AUCTION_CONFIRMED_K):
         k1 = close + 1
         k0 = k1 - 12
         start, end = bvc.bucket_start(td, k0), bvc.bucket_start(td, k1)
         day = clock.at(start, clock.NY).strftime("%a %d %b").replace(" 0", " ")
         return Window("1h", session, td, k0, k1, True, start, end, f"LAST SESSION'S LAST HOUR · {day} · final")
-    k1 = (k_now + 1) if k_now is not None else bvc.late_end_k(td)
-    k0 = max(0, k1 - 12)
+    if session == "reg":                                         # (to the close, the auction's bucket included)
+        k1 = min(k_now + 1, close + 1)
+        k0 = max(bvc.REG_OPEN_K, k1 - 12)
+    else:
+        k1 = (k_now + 1) if k_now is not None else bvc.late_end_k(td)
+        k0 = max(0, k1 - 12)
     start, end = bvc.bucket_start(td, k0), min(now, bvc.bucket_start(td, k1))
     return Window("1h", session, td, k0, k1, k_now is None, start, end, "the last hour")
 

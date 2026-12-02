@@ -47,17 +47,24 @@ def matrix(bars: dict[str, list[dict]], symbols: list[str]) -> tuple[list[str], 
 
 
 def merge(old: tuple[dict, dict] | None, dates: list[str], cols: dict, symbols: list[str],
-          keep_from: str) -> tuple[list[str], dict]:
+          keep_from: str, only: set | None = None) -> tuple[list[str], dict]:
     """The stored table with newer sessions over it, re-laid on `symbols` (a stock new to the universe is NaN on
-    the older sessions until the next whole fetch), sessions before `keep_from` dropped."""
+    the older sessions until the next whole fetch), sessions before `keep_from` dropped. `only`: the new answer
+    replaces these symbols' rows alone (their year fetched again after a split), the others' kept."""
     rows: dict[str, dict[str, tuple[float, float]]] = {}
     if old is not None:
         head, oc = old
         ix = {s: j for j, s in enumerate(head["symbols"])}
         for r, d in enumerate(head.get("dates") or []):
             rows[d] = {s: (oc["close"][r][ix[s]], oc["dollars"][r][ix[s]]) for s in symbols if s in ix}
+    if only is not None:
+        for d in rows:
+            for s in only:
+                rows[d].pop(s, None)
     for r, d in enumerate(dates):
-        rows[d] = {s: (cols["close"][r][j], cols["dollars"][r][j]) for j, s in enumerate(symbols)}
+        new = {s: (cols["close"][r][j], cols["dollars"][r][j]) for j, s in enumerate(symbols)
+               if only is None or s in only}
+        rows[d] = {**rows.get(d, {}), **new} if only is not None else new
     keep = sorted(d for d in rows if d >= keep_from)
     out = {"close": [array("f", [rows[d].get(s, (NAN, NAN))[0] for s in symbols]) for d in keep],
            "dollars": [array("f", [rows[d].get(s, (NAN, NAN))[1] for s in symbols]) for d in keep]}

@@ -60,9 +60,10 @@ def day_path(base: Path, trade_date: dt.date) -> Path:
 
 
 def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[str, list[array]],
-              ext: bool = False) -> Path:
+              ext: bool = False, fetched_ts: float | None = None) -> Path:
     """`cols[field][k]`: an array('f') of len(symbols) per bucket k (bucket-major). `ext`: it holds the pre- and
-    post-market too (a whole day, or a regular session with its extended hours merged in)."""
+    post-market too (a whole day, or a regular session with its extended hours merged in). `fetched_ts`: when its
+    bars were fetched (a split after that is applied when it is read: splits.py)."""
     body = bytearray()
     nk = None
     for f in FIELDS:
@@ -71,9 +72,11 @@ def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[st
         for r in rows:
             a = r if (isinstance(r, array) and r.typecode == "f") else array("f", r)
             body += a.tobytes()
-    head = json.dumps({"v": VERSION, "date": trade_date.isoformat(), "symbols": symbols, "fields": list(FIELDS),
-                       "buckets": nk, "ext": bool(ext), "crc": zlib.crc32(bytes(body))},
-                      separators=(",", ":")).encode("utf-8")
+    meta = {"v": VERSION, "date": trade_date.isoformat(), "symbols": symbols, "fields": list(FIELDS),
+            "buckets": nk, "ext": bool(ext), "crc": zlib.crc32(bytes(body))}
+    if fetched_ts is not None:
+        meta["fetched_ts"] = round(float(fetched_ts), 3)
+    head = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     path = day_path(base, trade_date)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     with open(tmp, "wb") as fh:

@@ -1082,3 +1082,152 @@ def test_finnhub_timing_out_once_does_not_stop_the_labels(tmp_path, keys, small,
     calls = [u for u in host.session.calls if "finnhub.io" in u]
     assert len(calls) - len(set(calls)) == 2                    # (the two asked again, once each)
     assert not any("Finnhub" in e["error"] for e in svc.status()["errors"])
+
+
+
+# ── round 23: the lanes' windows and the live lane's tail ─────────────────────────────────────────────
+def _mkt(svc, tf, lane, session="reg"):
+    s = svc.snapshot(tf, "sector", "us:mkt", session, lane)
+    return s["market"], s["window"]
+
+
+def test_the_live_lanes_first_round_estimates_from_the_sip_edge(tmp_path, keys, small):
+    """Found in review: the live lane asked the last 2 minutes only, so each activation left the 16-21 minutes
+    between the SIP edge and now at $0 (first use at 11:00: LIVE 1H rvol 0.61 and TODAY 0.75 on an as-usual day;
+    the synthetic market trades alike every session, so 1.0). Its first round asks from the edge."""
+    from moneyflow.usmarket import book as B, bvc
+    t0 = ny_ts(2026, 12, 8, 11, 0) + 30
+    host, svc = make_service(tmp_path, keys, t0)
+    svc.activate("live")
+    run_until_ready(svc)
+    bk, kn = svc.book, bvc.bucket_of(t0, svc.book.date)
+    assert svc.confirmed_k < kn
+    assert all(bk.state[k][i] == B.EST for k in range(svc.confirmed_k, kn) for i in range(len(svc.symbols)))
+    for tf in ("today", "1h"):
+        m, w = _mkt(svc, tf, "live")
+        assert m["rvol"] > 0.9 and m["est_share"] > 0, tf               # (the shares learned so far: within 10%)
+    for mi in range(1, 31):                                             # half an hour on: the shares learned
+        host.t = t0 + 60 * mi
+        svc.activate("live")
+        run_until_ready(svc)
+    for tf in ("today", "1h"):
+        assert _mkt(svc, tf, "live")[0]["rvol"] == pytest.approx(1.0, abs=0.02), tf
+
+
+def test_a_live_round_that_fails_is_asked_again_from_the_same_minute(tmp_path, keys, small, monkeypatch):
+    """A failed chunk (or a round run late) lost its minutes for good: the next round asked the last 2 minutes."""
+    t0 = ny_ts(2026, 12, 8, 11, 0) + 30
+    host, svc = make_service(tmp_path, keys, t0)
+    svc.activate("live")
+    run_until_ready(svc)
+    nxt, through = svc.live_next_min, svc.live_through
+    real = svcmod.A.bars
+
+    async def failing(*a, **k):
+        if k.get("feed") == "iex":
+            got, bad, _ = await real(*a, **k)
+            return got, bad, list(a[2])                                 # (every symbol failed)
+        return await real(*a, **k)
+    monkeypatch.setattr(svcmod.A, "bars", failing)
+    host.t = t0 + 180
+    asyncio.run(svc._job_live(host.t))
+    assert svc.live_next_min == nxt and svc.live_through == through
+    monkeypatch.setattr(svcmod.A, "bars", real)
+    host.t = t0 + 240
+    svc.next_live = 0.0
+    asyncio.run(svc._job_live(host.t))
+    asked = [c for c in host.session.calls if "feed=iex" in c][-1]
+    assert f"start={svcmod._z((nxt - 1) * 60)}" in asked
+    assert svc.live_next_min == int(host.t // 60) and svc.live_through == int(host.t // 60) * 60
+
+
+def test_each_lane_reads_against_the_buckets_its_data_cover(tmp_path, keys, small):
+    """Found in review: the confirmed lane's figures stop at the SIP edge while its baselines ran to the window's
+    end (1H about 0.67x usual all day, TODAY 0.0 at 09:50 and 0.29 at 10:00), and EXT read 0.8x before IEX opens on
+    either lane. A window is cut where its lane's data reach, its baselines with it: 1.0 on the synthetic market."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 6, 0))
+    svc.activate()
+    run_until_ready(svc)
+    for lane in ("live", "confirmed"):
+        m, w = _mkt(svc, "today", lane, "ext")
+        assert m["rvol"] == pytest.approx(1.0, abs=1e-6) and w["end"] < "2026-12-08T10:45", lane
+    host.t = ny_ts(2026, 12, 8, 9, 50) + 30
+    run_until_ready(svc)
+    m, w = _mkt(svc, "today", "confirmed")
+    assert m["gross_usd"] == 0 and m["rvol"] is None                    # (nothing confirmed of the session yet)
+    for hm in ((10, 0), (11, 28), (14, 0)):
+        host.t = ny_ts(2026, 12, 8, *hm) + 30
+        run_until_ready(svc)
+        for tf in ("today", "1h"):
+            m, w = _mkt(svc, tf, "confirmed")
+            assert m["rvol"] == pytest.approx(1.0, abs=1e-6) and not w["pinned"], (hm, tf)
+            assert w["end"] == svcmod._iso(svcmod.bvc.bucket_start(svc.book.date, svc.confirmed_k))
+
+
+def test_the_regular_hour_starts_at_the_open_and_is_final_once_the_auction_is_in(tmp_path, keys, small):
+    """Found in review: 1H under REG took in the pre-market's buckets from 09:30 to 10:25, and it was pinned 'final'
+    from 16:05 though its last buckets, the closing auction's included, were not confirmed (23% more by 16:30)."""
+    from moneyflow.usmarket import book as B, sessions
+    w = sessions.hour_window(ny_ts(2026, 12, 8, 9, 45), "reg")
+    assert w.k0 == svcmod.bvc.REG_OPEN_K and not w.pinned
+    w = sessions.hour_window(ny_ts(2026, 12, 8, 16, 10), "reg")
+    assert not w.pinned and w.k1 == svcmod.bvc.regular_close_k(w.trade_date) + 1
+    assert sessions.hour_window(ny_ts(2026, 12, 8, 16, 30), "reg").pinned
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 16, 10))
+    svc.activate("live")
+    run_until_ready(svc)
+    ak = svc.book.auction_k
+    assert all(svc.book.state[ak][i] != B.EST for i in range(len(svc.symbols)))   # (IEX takes no part in the cross)
+    for lane in ("live", "confirmed"):
+        s = svc.snapshot("1h", "sector", "us:mkt", "reg", lane)
+        assert not s["window"]["pinned"] and all(g["status"] != "final" for g in s["groups"]), lane
+    m, w = _mkt(svc, "today", "live")
+    assert w["auction_pending"] and m["rvol"] == pytest.approx(1.0, abs=0.02)
+    host.t = ny_ts(2026, 12, 8, 16, 30)
+    svc.activate("live")
+    run_until_ready(svc)
+    s = svc.snapshot("1h", "sector", "us:mkt", "reg", "live")
+    assert s["window"]["pinned"] and not s["window"]["auction_pending"] and s["market"]["est_share"] == 0.0
+
+
+
+def test_a_split_after_the_files_were_written_reads_as_a_run_after_it(tmp_path, keys, small):
+    """Found in review: S003 splits 4:1, ex-date Tue 8 Dec; the app ran on Monday, so history and Monday's close-out
+    kept the old prices. On Tuesday S003 read -75% (z -21) and its sector -20%, 1W -77% for a week, the ex-date's
+    session went into history at -75%, and the cap weights were a quarter. The day files are read on today's scale
+    now (Alpaca's corporate actions): the same figures as a run that fetched everything after the split."""
+    import datetime as dt
+    ex = dt.date(2026, 12, 8)
+    host, svc = make_service(tmp_path / "a", keys, ny_ts(2026, 12, 7, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    host.t = ny_ts(2026, 12, 7, 20, 40)                                  # Monday's close-out: the old scale
+    run_until_ready(svc)
+    assert dt.date(2026, 12, 7) in svc.closed_out
+    host.session.splits = [("S003", ex, 4.0)]
+    host.t = ny_ts(2026, 12, 8, 11, 0)
+    run_until_ready(svc)
+    assert svc.splits.by_sym["S003"] == [(ex, 4.0)]
+    fh, fresh = make_service(tmp_path / "b", keys, ny_ts(2026, 12, 8, 11, 0))
+    fh.session.splits = [("S003", ex, 4.0)]
+    fresh.activate()
+    run_until_ready(fresh)
+    i = svc.sym_index["S003"]
+    # the cap weights: both on today's scale (they differ by the ranking's close: Friday's or Monday's)
+    assert svc.weights[i] == pytest.approx(fresh.weights[fresh.sym_index["S003"]], rel=0.05)
+    sec = svc.tree.ids[svc.tree.anc[i][1]]
+    for tf in ("today", "1h", "1w"):
+        a, b = svc.stock("S003", tf, "reg", "confirmed")["stock"], fresh.stock("S003", tf, "reg", "confirmed")["stock"]
+        assert abs(a["ret_pct"]) < 10 and a["ret_pct"] == pytest.approx(b["ret_pct"], abs=1e-3), tf
+        ga = svc.group(sec, tf, "reg", "confirmed")["group"]                # (its index weighs by caps from the
+        gb = fresh.group(sec, tf, "reg", "confirmed")["group"]              # ranking's day: Monday's or Tuesday's)
+        assert abs(ga["ret_pct"] - gb["ret_pct"]) < 0.2 and abs(ga["z"] or 0) < 5, tf
+    hist = svc.history(sec, "1d")["points"]                              # (no -75% step in the history index)
+    assert all(abs(b[1] / a[1] - 1) < 0.1 for a, b in zip(hist, hist[1:]) if a[1] and b[1])
+    # a share count refreshed after the split (4x) against the ranking's close from before it: the same cap
+    w0 = svc.weights[i]
+    svc.finnhub["profiles"]["S003"] = {**svc.finnhub["profiles"]["S003"],
+                                       "shares": svc.finnhub["profiles"]["S003"]["shares"] * 4}
+    svc.finnhub.setdefault("profiles_ts", {})["S003"] = ny_ts(2026, 12, 8, 10, 0)
+    svc._weigh()
+    assert svc.weights[i] == pytest.approx(w0, rel=1e-9)

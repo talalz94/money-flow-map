@@ -85,6 +85,8 @@ class EtfLayer:
                     self.tail.setdefault((i, k), {})[m] = [b["o"], b["c"], b["v"] * b["vw"]]
                     touched.add((i, k))
         for i, k in touched:
+            if k == self.book.auction_k:
+                continue                    # (the closing cross: IEX takes no part; pending until SIP has it)
             mins = sorted(self.tail[(i, k)].items())
             o, c = mins[0][1][0], mins[-1][1][1]
             self.book.apply(i, k, o, c, sum(v[2] for _, v in mins) / IEX_SHARE, "live",
@@ -195,7 +197,7 @@ class EtfLayer:
             base = {}
             if tbl is not None and len(tbl) and w.session == "reg":
                 ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
-                base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret)
+                base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac)
             out.append({"id": f"us:etf:{s}", "symbol": s, "name": ETFS[s], "gross_usd": r["gross_usd"],
                         "net_usd": r["net_usd"], "phi": r["phi"], "est_share": r["est_share"], "ret_pct": r["ret_pct"],
                         "rvol": base.get("rvol"), "flow_z": base.get("flow_z"), "z": base.get("z"),

@@ -97,10 +97,14 @@ class _Resp:
 
 
 class FakeSession:
-    """Answers the module's GETs. `now()`: the synthetic clock (the SIP embargo and IEX's newest minute)."""
+    """Answers the module's GETs. `now()`: the synthetic clock (the SIP embargo and IEX's newest minute). `splits`:
+    [(symbol, ex date, ratio)]: from its ex-date's 04:00 New York a stock trades on the new scale (its price over the
+    ratio), its bars before then come split-adjusted once it has passed (as Alpaca's), Finnhub's share count is the
+    new one, and the corporate actions list it."""
     def __init__(self, now):
         self.now = now
         self.calls: list[str] = []
+        self.splits: list[tuple] = []
 
     def get(self, url, params=None, headers=None, timeout=None):
         if params:
@@ -128,7 +132,32 @@ class FakeSession:
             return self._finnhub(urllib.parse.urlsplit(url).path, q, headers or {})
         if "sec.gov" in url:
             return self._sec(url, headers or {})
+        if "/v1/corporate-actions" in url:
+            return self._corporate(q)
         return _Resp(404, "{}")
+
+    def _scale(self, sym: str, t: float, adjusted: bool) -> float:
+        """What `sym`'s price at t is divided by: each split from its ex-date's 04:00 on, or before it in a
+        split-adjusted answer asked after it."""
+        from moneyflow.usmarket import bvc
+        f = 1.0
+        for s, ex, r in self.splits:
+            if s == sym:
+                e0 = bvc.day_start(ex)
+                if t >= e0 or (adjusted and self.now() >= e0):
+                    f *= r
+        return f
+
+    def _corporate(self, q):
+        lo, hi = q.get("start", "0000-00-00"), q.get("end", "9999-99-99")
+        fw, rv = [], []
+        for s, ex, r in self.splits:
+            if lo <= ex.isoformat() <= hi:
+                row = {"symbol": s, "ex_date": ex.isoformat(), "old_rate": 1 if r >= 1 else round(1 / r),
+                       "new_rate": r if r >= 1 else 1}
+                (fw if r >= 1 else rv).append(row)
+        return _Resp(200, {"corporate_actions": {**({"forward_splits": fw} if fw else {}),
+                                                 **({"reverse_splits": rv} if rv else {})}, "next_page_token": None})
 
     SEC_SIC = {36: 2834, 37: 3674, 38: 6798, 39: 4911}
 
@@ -163,7 +192,7 @@ class FakeSession:
                 return _Resp(200, {"ticker": "9039.TW", "name": "Synthetic Foundry", "currency": "TWD",
                                    "shareOutstanding": 25000.0, "finnhubIndustry": f"Industry {SECTORS[i % 11]}"})
             name = "Synthetic Twin Corp" if i in (37, 38) else f"Synthetic {sym} Inc."
-            shares = 500.0 if i in (37, 38) else 100.0 + i
+            shares = (500.0 if i in (37, 38) else 100.0 + i) * self._scale(sym, self.now(), False)
             return _Resp(200, {"ticker": sym, "name": name, "currency": "USD", "shareOutstanding": shares,
                                "finnhubIndustry": f"Industry {SECTORS[i % 11]}"})
         return _Resp(404, "{}")
@@ -177,6 +206,8 @@ class FakeSession:
         if feed == "sip" and end > self.now() - 15 * 60:
             return _Resp(403, '{"message":"subscription does not permit querying recent SIP data"}')
         step = {"1Day": 86400, "5Min": 300, "1Min": 60}[tf]
+        adj = q.get("adjustment") == "split"
+        px = lambda s_, t_: price(s_, t_) / self._scale(s_, t_, adj)     # noqa: E731
         out = {}
         for s in syms:
             if s not in SYMBOLS and s not in ETF_SYMBOLS:
@@ -188,14 +219,14 @@ class FakeSession:
                 if tf == "1Day":
                     d = clock.at(t, clock.NY).date()
                     if clock.is_us_trading_day(d):
-                        bars.append({"t": clock.iso(t), "o": price(s, t), "h": price(s, t) * 1.01, "l": price(s, t) * 0.99,
-                                     "c": price(s, t + 3600), "v": 1e6, "vw": price(s, t), "n": 1000})
+                        bars.append({"t": clock.iso(t), "o": px(s, t), "h": px(s, t) * 1.01, "l": px(s, t) * 0.99,
+                                     "c": px(s, t + 3600), "v": 1e6, "vw": px(s, t), "n": 1000})
                     t += 86400
                     continue
                 sess = clock.us_equity_session(t)
                 ok = sess == "regular" or (sess in ("pre", "post") and (feed == "sip" or 8 <= clock.at(t, clock.NY).hour < 17))
                 if ok:
-                    p0, p1 = price(s, t), price(s, t + step)
+                    p0, p1 = px(s, t), px(s, t + step)
                     dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (iex_share(s) if feed == "iex" else 1.0)
                     bars.append({"t": clock.iso(t), "o": p0, "h": max(p0, p1) * 1.001, "l": min(p0, p1) * 0.999,
                                  "c": p1, "v": dv / ((p0 + p1) / 2), "vw": (p0 + p1) / 2, "n": 10})
