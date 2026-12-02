@@ -33,6 +33,10 @@
   const fmtPct = (v, d = 2) => v == null ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d) + "%";
   // the US session (the night included, from 23/5's launch), and the trade date the night belongs to
   const US_SESSION = { pre: "pre-market", regular: "regular", post: "post-market", overnight: "overnight", pause: "paused (20:00–21:00)", closed: "closed" };
+  // an ETF's extended or night reading: display only, against its regular close, indicative and thin
+  const extRow = (e) => `<div class="row"><span>${esc(e.symbol)} ${esc(US_SESSION[e.session] || e.session)}</span><span>${fmtPx(e.price)} ` +
+    `<span class="${cls(e.change_pct_vs_regular_close)}">${fmtPct(e.change_pct_vs_regular_close)}</span> <span class="muted">vs its regular close · ` +
+    `${esc(e.label)} · ${fmtAge(e.age_s)}${e.coverage ? " · " + esc(e.coverage) : ""}</span></span></div>`;
   const usSession = (m) => { const u = m.us_session; if (!u) return m.us_equities;
     const s = US_SESSION[u.session] || u.session;
     return (u.session === "overnight" || u.session === "pause") && u.trade_date ? `${s} (trade date ${u.trade_date})` : s; };
@@ -452,9 +456,11 @@
       if (dv.funding_apr_pct != null) h += `<div class="row"><span>Perp funding</span><span>${dv.funding_apr_pct.toFixed(1)}% a year</span></div>`;
       if (dv.oi_change_pct != null) h += `<div class="row"><span>Open interest (window)</span><span class="${cls(dv.oi_change_pct)}">${fmtPct(dv.oi_change_pct)}</span></div>`;
     }
+    if (n.extended) h += extRow(n.extended);                       // (the bonds node: TLT's)
     for (const r of n.reference || []) {
       h += `<div class="row"><span>${esc(r.symbol)} (${esc(r.source_name)})</span><span>${fmtPx(r.price)} ${statusBadge(r.status)}` +
         `${r.basis_pct != null ? ` <span class="muted">basis ${fmtPct(r.basis_pct, 2)}</span>` : ""}</span></div>`;
+      if (r.extended) h += extRow(r.extended);
     }
     if (ex.supply_usd) {
       h += `<div class="row"><span>Stablecoin supply</span><span>$${(ex.supply_usd / 1e9).toFixed(1)}B</span></div>`;

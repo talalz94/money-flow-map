@@ -172,3 +172,90 @@ def test_the_pause_and_a_friday_night_read_as_before(cfg, keys):
         assert snap["market"]["us_session"]["session"] == sess and snap["market"]["us_equities"] == "closed"
         cav = " ".join(b["text"] for b in one_tf(snap, "today")["narrative"] if b["id"] == "caveat")
         assert phrase in cav
+
+
+# ── the extended reading: display only ─────────────────────────────────────────────────────────────
+def _etf(hours="us_regular"):
+    from moneyflow.series import Instrument
+    inst = Instrument("alpaca:TLT", "alpaca", "TLT", hours, volume=True)
+    close_ts = ny_ts(2026, 12, 7, 15, 59)
+    inst.on_price(90.0, close_ts, close_ts + 0.1)                  # the regular close
+    return inst, close_ts
+
+
+def test_extended_prints_are_kept_aside_newest_by_event_time():
+    inst, close_ts = _etf()
+    a, b = ny_ts(2026, 12, 7, 16, 30), ny_ts(2026, 12, 7, 22, 15)
+    inst.on_price(90.5, a, a + 1)                                  # post-market
+    inst.on_price(91.0, b, b + 1, kind="mid")                     # a night quote's mid (on a feed that has one)
+    inst.on_price(89.0, b - 600, b + 2)                            # reported late (older than the newest)
+    assert inst.price == 90.0 and inst.ts == close_ts             # the series stays on the session
+    e = inst.ext
+    assert (e["price"], e["ts"], e["kind"], e["session"]) == (91.0, b, "mid", "overnight")
+    assert e["prints"] == 2 and e["late"] == 1
+
+
+def test_the_extended_reading_resets_at_the_open():
+    inst, _ = _etf()
+    pre = ny_ts(2026, 12, 8, 8, 0)
+    inst.on_price(90.2, pre, pre + 1)
+    assert inst.ext["session"] == "pre" and inst.ext["prints"] == 1
+    op = ny_ts(2026, 12, 8, 9, 30) + 5
+    inst.on_price(90.4, op, op + 1)
+    assert inst.ext is None and inst.price == 90.4
+
+
+def test_night_trades_leave_the_volume_unchanged():
+    """With the SIP feed night trades would reach the volume, whose baselines have none: "volume vs
+    usual" skewed for weeks. Pre- and post-market volume counts as before (history has it too)."""
+    inst, _ = _etf()
+    night, post = ny_ts(2026, 12, 7, 22, 0), ny_ts(2026, 12, 7, 16, 30)
+    inst.on_trade_volume(night, 1e6)
+    inst.on_trade_volume(ny_ts(2026, 12, 7, 20, 30), 1e6)          # (the pause: late ATS prints)
+    assert not inst._vol_acc
+    inst.on_trade_volume(post, 5e5)
+    assert sum(v[0] for v in inst._vol_acc.values()) == 5e5
+
+
+def test_seeded_night_bars_leave_the_volume_unchanged():
+    from moneyflow.series import G5_STEP
+    inst, _ = _etf()
+    k_night, k_post = int(ny_ts(2026, 12, 7, 22, 0) // G5_STEP), int(ny_ts(2026, 12, 7, 16, 30) // G5_STEP)
+    closes = [(k * G5_STEP, 90.0) for k in (k_post, k_night)]
+    inst.seed("g5", closes, (k_night + 2) * G5_STEP, [(k_post * G5_STEP, 5e5, 0.0), (k_night * G5_STEP, 1e6, 0.0)])
+    q_night = inst.v5.get(k_night)[0]
+    assert inst.v5.get(k_post)[0] == 5e5 and q_night != q_night        # (NaN: none recorded)
+
+
+
+def test_a_night_snapshot_shows_an_etfs_extended_reading_against_its_regular_close(cfg, keys):
+    """Display only: the reference row keeps its regular reading (closed, its regular close); the night's
+    print is a separate, labelled reading, with its feed's coverage said."""
+    from moneyflow.server import one_tf
+    now = ny_ts(2026, 12, 7, 22, 0)
+    eng = filled_engine_at(cfg, keys, now)
+    qqq = eng.instruments["alpaca:QQQ"]
+    qqq.price, qqq.ts = 500.0, ny_ts(2026, 12, 7, 15, 59)        # its regular close
+    qqq.ext = None                                                # (the fixture's synthetic night bars)
+    qqq.on_price(502.5, now - 120, now - 119)                     # a night print (a feed that has the night)
+    t = one_tf(eng.snapshot(), "today")
+    nodes = {n["id"]: n for n in t["nodes"]}
+    ref = next(r for r in nodes["ndx"]["reference"] if r["symbol"] == "QQQ")
+    assert ref["status"] == "closed" and ref["price"] == 500.0
+    e = ref["extended"]
+    assert e["session"] == "overnight" and e["kind"] == "trade" and e["indicative"] is True and e["prints"] == 1
+    assert e["change_pct_vs_regular_close"] == pytest.approx(0.5) and e["age_s"] == pytest.approx(120, abs=1)
+    assert e["label"] == "indicative, thin" and "nothing at night" in e["coverage"]
+    assert nodes["bonds"]["extended"] is None                     # (TLT printed nothing since its close)
+
+
+def test_no_extended_reading_in_the_regular_session(cfg, keys):
+    from moneyflow.server import one_tf
+    now = ny_ts(2026, 12, 8, 11, 0)
+    eng = filled_engine_at(cfg, keys, now)
+    qqq = eng.instruments["alpaca:QQQ"]
+    qqq.ext = {"price": 501.0, "ts": now - 3600 * 3, "kind": "trade", "session": "pre", "prints": 3, "late": 0,
+               "source": "alpaca", "recv_ts": now}
+    t = one_tf(eng.snapshot(), "today")
+    nodes = {n["id"]: n for n in t["nodes"]}
+    assert all(r.get("extended") is None for r in nodes["ndx"]["reference"])

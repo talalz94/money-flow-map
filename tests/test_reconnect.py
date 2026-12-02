@@ -1436,7 +1436,7 @@ def test_an_etfs_extended_hours_bars_leave_today_on_the_session_close(saved, thi
     asyncio.run(eng.seed_history())
     inst = eng.instruments["alpaca:TLT"]
     assert inst.price == close and inst.holes == {"g1": None, "g5": None}
-    assert inst.extra.get("ext_price") == (None if thin else close * 1.005)
+    assert (inst.ext or {}).get("price") == (None if thin else close * 1.005)
     t1 = ny_ts(2026, 11, 23, 10, 0)
     _tick(eng, clk, now, t1, feed=lambda t: inst.on_price(close, t, t) if clock.market_open("us_regular", t) else None)
     for tf in ("today", "1h", "1w"):
@@ -1713,7 +1713,7 @@ def test_without_a_key_an_etf_keeps_its_today_start_all_weekend(when, cfg, keys,
     asyncio.run(eng.seed_history())
     spy = eng.instruments["alpaca:SPY"]
     assert stats.window_return(spy, stats.window_for("today", now), now)[1] == 0.0
-    assert spy.g1.get(int(now // G1_STEP) - 1) == 612.0 and spy.extra["ext_price"] == 612.5
+    assert spy.g1.get(int(now // G1_STEP) - 1) == 612.0 and spy.ext["price"] == 612.5
 
 
 def test_live_prices_while_downloads_fail_wake_the_backfill_once_not_each_time(cfg, keys, monkeypatch, tmp_path):

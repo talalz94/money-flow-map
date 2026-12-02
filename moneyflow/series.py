@@ -236,6 +236,10 @@ class Instrument:
         self.ts: float | None = None        # exchange timestamp of the latest price
         self.recv_ts: float | None = None   # local (NTP-corrected) receive time
         self.extra: dict = {}               # bid/ask, mark/index, funding, open interest ...
+        # An ETF's (us_regular) extended reading: its newest print outside the regular session (pre-,
+        # post-market, the night on a feed that has it), kept aside, display only (_on_ext). None: none since
+        # the session's last print.
+        self.ext: dict | None = None
         self.lat_ms: deque = deque(maxlen=400)
         self.msgs = 0
         self._live_seen = False             # a LIVE message arrived this session (cache/history do not count)
@@ -257,15 +261,18 @@ class Instrument:
         self._quiet: tuple = (None, QUIET_MAX_S)              # (day, quiet_limit_s), worked out once a day
 
     # ── live updates ────────────────────────────────────────────────────────────────────────
-    def on_price(self, price: float, ev_ts: float | None, recv_ts: float, measure: bool = True) -> None:
+    def on_price(self, price: float, ev_ts: float | None, recv_ts: float, measure: bool = True,
+                 kind: str = "trade") -> None:
         """A live price. `measure=False` for polled values (a REST "latest trade" can be minutes old
-        on a thin ETF: that is data age, not network latency, so it must not enter the latency stats)."""
+        on a thin ETF: that is data age, not network latency, so it must not enter the latency stats).
+        `kind`: "trade", or "mid" for a quote's."""
         if not isnum(price) or price <= 0:
             return
         ev = ev_ts if ev_ts is not None else recv_ts
         if self.hours == "us_regular" and not clock.market_open("us_regular", ev):
-            # pre/post-market prints on IEX are thin: keep them aside, the series stays on the session
-            self.extra["ext_price"], self.extra["ext_ts"] = price, ev
+            # pre-, post-market and night prints are thin: kept aside (display only), the series stays on
+            # the session
+            self._on_ext(price, ev, recv_ts, kind)
             self.recv_ts = recv_ts
             self.msgs += 1
             self.feed_alive(recv_ts)
@@ -278,6 +285,7 @@ class Instrument:
         self.ts = ev
         self.recv_ts = recv_ts
         self.msgs += 1
+        self.ext = None                     # a session print: the extended reading starts again after it
         if not self._live_seen and any(h is not None for h in self.holes.values()):
             # the first live price after a start whose download failed: the network is back, so the
             # back-fill's back-off (up to 15 min) is cut short, as after any outage
@@ -294,6 +302,24 @@ class Instrument:
         if self._k1 is None:
             self._k1, self._k5 = int(ev // G1_STEP), int(ev // G5_STEP)
         self._open_any = True
+
+    def _on_ext(self, price: float, ev: float, recv_ts: float, kind: str, prints: int = 1) -> None:
+        """An ETF's print outside its regular session: the extended reading, newest by event time. One
+        older than the newest was reported late (the night's ATS prints at 21:00, Form U): counted, not
+        shown. One older than the session's last print is not shown at all."""
+        e = self.ext
+        if e is not None and self.ts is not None and e["ts"] < self.ts:
+            e = self.ext = None             # (from before the session's last print: a new stretch)
+        if e is not None and ev < e["ts"]:
+            e["late"] += 1
+            return
+        if self.ts is not None and ev <= self.ts:
+            return
+        if e is None:
+            e = self.ext = {"prints": 0, "late": 0}
+        e.update(price=price, ts=ev, recv_ts=recv_ts, kind=kind, session=clock.us_equity_session(ev),
+                 source=self.source)
+        e["prints"] += prints
 
     @property
     def live_seen(self) -> bool:
@@ -362,8 +388,9 @@ class Instrument:
         self._vol_min[int(minute_start // G1_STEP)] = (quote_vol, taker_buy_quote)
 
     def on_trade_volume(self, ts: float, notional: float, taker_buy: float = NaN) -> None:
-        """Incremental volume from a trade (trade style: add)."""
-        if self.v5 is None:
+        """Incremental volume from a trade (trade style: add). An ETF's night trades (on a feed that has
+        them: the SIP from 23/5's launch) stay out: "volume vs usual" has no night in its baselines."""
+        if self.v5 is None or (self.hours == "us_regular" and not clock.market_open("us_extended", ts)):
             return
         k = int(ts // G1_STEP)
         acc = self._vol_acc.setdefault(k, [0.0, 0.0 if taker_buy == taker_buy else NaN])
@@ -629,12 +656,13 @@ class Instrument:
                     break
                 if g.get(k) != g.get(k):
                     g.put(k, last, False)
-        if k_ext is not None and (k_ext + 1) * step > (self.extra.get("ext_ts") or 0):
-            self.extra["ext_price"], self.extra["ext_ts"] = by_k[k_ext], (k_ext + 1) * step
+        if k_ext is not None:               # the newest extended bar: the extended reading, if newer
+            self._on_ext(by_k[k_ext], (k_ext + 1) * step - 1, until, "bar", prints=0)
         if grid == "g5" and volumes and self.v5 is not None:
             for t, q, tb in volumes:
                 k = int(t // step)
-                if k < k_until:
+                # (an ETF's night bars: out, as its live night trades are)
+                if k < k_until and not (session and not clock.market_open("us_extended", t)):
                     self.v5.put(k, q, tb)
         h = self.holes.get(grid)
         # covered: the download began at or before the gap (`since`: whatever IEX has no bar for did

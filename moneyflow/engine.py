@@ -1456,6 +1456,7 @@ class Engine:
             out["spark"] = out["spark"][:-1] + [round((inst.price / p0 - 1) * 100, 3)]
         out["derivatives"] = self._derivs(s, w, now)
         out["reference"] = [self._ref(rc, ri, s, w, now) for rc, ri in s.refs]
+        out["extended"] = self._extended(inst.primary if isinstance(inst, Stitched) else inst, now)
         if isinstance(inst, StablecoinShare):
             out["extra"] = self._stable_extra(inst, now)
         if isinstance(inst, DXY):
@@ -1505,7 +1506,28 @@ class Engine:
         return {"source": ri.source, "source_name": SOURCE_NAMES.get(ri.source, ri.source), "symbol": ri.symbol,
                 "price": ri.price if isnum(ri.price) else None, "change_pct": round(pct, 3) if isnum(pct) else None,
                 "basis_pct": basis, "age_s": None if ri.age(now) is None else round(ri.age(now), 1), "status": st,
-                "latency_ms": None if (lm := ri.latency_ms()) is None else round(lm, 1)}
+                "latency_ms": None if (lm := ri.latency_ms()) is None else round(lm, 1),
+                "extended": self._extended(ri, now)}
+
+    def _extended(self, inst, now: float) -> dict | None:
+        """An ETF's extended or night reading while its regular session is shut: its newest print outside
+        that session (Instrument.ext) against the regular close the windows measure from. Display only: it
+        never enters σ, z, a window, an arrow or the risk meter, and never makes the night live. Its feed's
+        coverage is said: IEX trades 08:00-17:00 New York, nothing at night."""
+        e = getattr(inst, "ext", None)
+        if e is None or inst.hours != "us_regular" or clock.market_open("us_regular", now):
+            return None
+        anchor, anchor_ts = inst.price, inst.ts
+        if not isnum(anchor) or anchor <= 0 or (anchor_ts is not None and e["ts"] <= anchor_ts):
+            return None
+        url = str(self.cfg.get("connectors", {}).get("alpaca", {}).get("ws_url", "/v2/iex"))
+        coverage = (("IEX only: 08:00-09:30 and 16:00-17:00 New York, nothing at night" if "/iex" in url
+                     else "SIP: every venue's prints, the night session's included") if inst.source == "alpaca" else None)
+        return {"symbol": inst.symbol, "session": e["session"], "kind": e["kind"], "price": e["price"],
+                "change_pct_vs_regular_close": round((e["price"] / anchor - 1) * 100, 3),
+                "anchor_ts": clock.iso(anchor_ts), "age_s": round(max(0.0, now - e["ts"]), 1),
+                "prints": e["prints"], "late_prints": e["late"], "source": e["source"], "coverage": coverage,
+                "indicative": True, "label": "indicative, thin"}
 
     def _stable_extra(self, inst: StablecoinShare, now: float) -> dict:
         sup = self.stable_supply or {}

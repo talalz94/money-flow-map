@@ -229,7 +229,7 @@ class AlpacaStream(StreamConnector):
                 bp, ap = float(m.get("bp") or 0), float(m.get("ap") or 0)
                 inst.extra["bid"], inst.extra["ask"] = bp, ap
                 if self._mid_ok(inst):
-                    inst.on_price((bp + ap) / 2.0, clock.parse_iso(m["t"]), recv)
+                    inst.on_price((bp + ap) / 2.0, clock.parse_iso(m["t"]), recv, kind="mid")
             elif T == "error":
                 code, msg = m.get("code"), m.get("msg")
                 self.error(f"Alpaca error {code}: {msg}")

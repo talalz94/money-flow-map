@@ -76,9 +76,9 @@ def test_minute_volumes_sum_into_five_minute_steps():
 def test_us_regular_instrument_ignores_extended_hours_prints():
     inst = Instrument("alpaca:TLT", "alpaca", "TLT", "us_regular")
     inst.on_price(80.0, ny_ts(2026, 11, 24, 8, 0), ny_ts(2026, 11, 24, 8, 0))   # pre-market
-    assert math.isnan(inst.price) and inst.extra["ext_price"] == 80.0
+    assert math.isnan(inst.price) and inst.ext["price"] == 80.0 and inst.ext["session"] == "pre"
     inst.on_price(81.0, ny_ts(2026, 11, 24, 9, 31), ny_ts(2026, 11, 24, 9, 31))
-    assert inst.price == 81.0
+    assert inst.price == 81.0 and inst.ext is None                  # (the extended reading starts again)
 
 
 def test_carried_price_is_not_trading_until_live_data_arrives():
@@ -301,13 +301,14 @@ def test_an_etfs_pre_and_post_market_bars_are_kept_aside_and_its_session_close_c
     shut = range(int(close // G5_STEP), int(sat // G5_STEP))
     assert all(inst.g5.get(k) == 701.0 and not inst.g5.is_live(k) for k in shut)
     assert inst.price == 701.0 and inst.ts == close
-    assert inst.extra["ext_price"] == 693.89 and inst.extra["ext_ts"] == ny_ts(2026, 11, 20, 20, 0)
+    e = inst.ext                                            # the extended reading: the last post-market bar
+    assert (e["price"], e["ts"], e["kind"], e["session"]) == (693.89, ny_ts(2026, 11, 20, 20, 0) - 1, "bar", "post")
     # Monday 9:00: downloaded from the cache's end (Saturday), only the morning's pre-market prints came
     pre = [(ny_ts(2026, 11, 23, 4, 0) + 300 * i, 707.0) for i in range(60)]
     inst.seed("g5", pre, mon, since=sat - 600)
     assert all(inst.g5.get(k) == 701.0 for k in range(int(close // G5_STEP), int(mon // G5_STEP)))
     assert stats.price_at(inst, ny_ts(2026, 11, 22, 17, 0), mon) == 701.0    # TODAY's start: Friday's close
-    assert inst.price == 701.0 and inst.extra["ext_price"] == 707.0
+    assert inst.price == 701.0 and inst.ext["price"] == 707.0 and inst.ext["session"] == "pre"
     inst.seed("g1", [(ny_ts(2026, 11, 23, 8, 0) + 60 * i, 707.5) for i in range(60)], mon)
     assert inst.g1.get(int(ny_ts(2026, 11, 23, 8, 30) // G1_STEP)) == 701.0   # an empty 1-minute grid: from the 5-minute one
     # Yahoo's last point of a day is a 16:00 closing print: by Saturday afternoon older than the 1-day

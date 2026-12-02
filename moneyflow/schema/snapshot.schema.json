@@ -38,6 +38,13 @@
   },
   "$defs": {
     "num": {"type": ["number", "null"]},
+    "extended": {"oneOf": [{"type": "null"}, {"type": "object", "description": "an ETF's extended or night reading while its regular session is shut: its newest print outside that session against the regular close. Display only: never in σ, z, a window, an arrow or the risk meter",
+      "required": ["session", "kind", "price", "change_pct_vs_regular_close", "indicative"], "properties": {
+        "symbol": {"type": "string"}, "session": {"enum": ["pre", "regular", "post", "overnight", "pause", "closed"]}, "kind": {"enum": ["trade", "mid", "bar"]},
+        "price": {"type": "number"}, "change_pct_vs_regular_close": {"type": "number"}, "anchor_ts": {"type": ["string", "null"]},
+        "age_s": {"type": "number"}, "prints": {"type": "integer"}, "late_prints": {"type": "integer"}, "source": {"type": "string"},
+        "coverage": {"type": ["string", "null"], "description": "what the feed covers (IEX: 08:00-17:00 New York, nothing at night)"},
+        "indicative": {"const": true}, "label": {"type": "string"}}}]},
     "screen_numbers": {"type": "object", "description": "the notable-stock screen's own estimates (hourly index bars), which chose the stock",
       "properties": {"z": {"$ref": "#/$defs/num"}, "change_pct": {"$ref": "#/$defs/num"}, "sigma_pct": {"$ref": "#/$defs/num"},
                      "rvol": {"$ref": "#/$defs/num"}, "score": {"$ref": "#/$defs/num"},
@@ -70,7 +77,9 @@
           "basis": {"enum": ["daily bars"], "description": "1m only: from the daily bars (the 5-minute volume holds 35 days)"},
           "taker_buy_ratio": {"type": "number"}, "net_taker": {"type": "number"}}}]},
         "derivatives": {"oneOf": [{"type": "null"}, {"type": "object"}]},
+        "extended": {"$ref": "#/$defs/extended"},
         "reference": {"type": "array", "items": {"type": "object", "properties": {
+          "extended": {"$ref": "#/$defs/extended"},
           "source": {"type": "string"}, "symbol": {"type": "string"}, "price": {"$ref": "#/$defs/num"},
           "change_pct": {"$ref": "#/$defs/num"}, "basis_pct": {"$ref": "#/$defs/num"}, "age_s": {"$ref": "#/$defs/num"},
           "status": {"type": "string"}}}},
