@@ -1,40 +1,51 @@
-"""The US view's API under /api/v1/us: GET only, so the map's guard gives it the token, the Host allow-list, CORS
-and the idle touch. Derived figures only (no raw bars or trades), `moneyflow.us/1`; changes within v1 are
-additive. Any request but the index and the schema is a use (it turns the module on for the run).
+"""The US view's API under /api/v1/us: GET only (and a WebSocket), so the map's guard gives it the token, the Host
+allow-list, CORS and the idle touch. Derived figures only (no raw bars or trades), `moneyflow.us/1`; changes within
+v1 are additive. Any request but the index and the schema is a use (it turns the module on for the run).
 
   /api/v1/us                       index and capabilities
-  /api/v1/us/status                lanes, freshness, budget, warm-up, quarantined symbols, errors
+  /api/v1/us/status                lanes, freshness, budget, warm-up, labels, quarantined symbols, errors
   /api/v1/us/taxonomy?depth=       the tree
-  /api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=
-  /api/v1/us/groups/{id}?tf=&session=&lane=
-  /api/v1/us/groups/{id}/stocks?tf=&session=&lane=&sort=&limit=
+  /api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=&edges=&fields=&format=
+  /api/v1/us/groups/{id}?tf=&session=&lane=&fields=
+  /api/v1/us/groups/{id}/stocks?tf=&session=&lane=&sort=&limit=&fields=&format=
   /api/v1/us/stocks/{symbol}?tf=&session=&lane=
-  /api/v1/us/movers?tf=&by=&level=&n=&session=&lane=   the extremes of a level on both sides
+  /api/v1/us/movers?tf=&by=&level=&n=&session=&lane=&fields=&format=   the extremes of a level on both sides
+  /api/v1/us/history/{id}?res=1d|5m                                     a derived series of a group
+  /api/v1/us/export/{date}?format=json|csv|jsonl                         a session's group summary
   /api/v1/us/schema                the JSON Schema
-  /api/v1/us/sse?topic=snapshot&tf=&level=&parent=&session=&lane=   Server-Sent Events, on change, at most every 5 s
+  /api/v1/us/sse?topic=snapshot|group|movers|status&...   Server-Sent Events (event = the topic), on change, >= 5 s apart
+  /api/v1/us/ws                    WebSocket: {"op": "subscribe", "id", "topic", ...the same parameters; topic=group:
+                                   "group": its id} and {"op": "unsubscribe", "id"}; "hello" first, then
+                                   {"type": topic, "sub", "gen", "data"} when its data change (5 s apart at most)
 
+fields: core (the main figures of each row), full (default) or a list of keys. format=csv: the rows as CSV.
 Errors: {"error": {"code", "message", "retry_after_s"}}; 400 lists the allowed values; 404 an unknown id; 503
 `us_market_unavailable` with the module's state. Answers carry an ETag (If-None-Match: 304)."""
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
+import io
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
 
 from .. import jsonutil
 from . import CONTRACT_ID
-from .service import NotReady
+from .service import CORE_FIELDS, EXPORT_COLUMNS, NotReady
 from .tree import MARKET
 
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "schema" / "us.schema.json"
 ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": ("reg", "ext", "all"), "lane": ("live", "confirmed"),
            "level": ("sector", "industry_group", "industry", "sub_industry", "stock"),
            "sort": ("gross", "net", "flow_z", "rvol", "z"), "by": ("flow_z", "net", "rvol", "z"),
-           "edges": ("relative", "absolute", "flow", "none")}
+           "edges": ("relative", "absolute", "flow", "none"), "format": ("json", "csv", "jsonl"),
+           "res": ("1d", "5m"), "topic": ("snapshot", "group", "movers", "status")}
 SPANS = ("1w", "1m")                    # whole regular sessions: session=reg only
 SSE_MIN_S, KEEPALIVE_S = 5.0, 15.0
+WS_MAX_SOCKETS, WS_MAX_SUBS, WS_MAX_IN, WS_SEND_S = 32, 8, 64 * 1024, 5.0
+ROWS = ("groups", "stocks", "top", "bottom", "children")
 
 
 class BadParam(Exception):
@@ -50,8 +61,8 @@ def _err(code: str, message: str, status: int, retry_after: float | None = None)
                         content_type="application/json", status=status)
 
 
-def _params(request) -> dict:
-    q = request.query
+def params_from(q) -> dict:
+    """The checked parameters of a query (a mapping): BadParam lists the allowed values."""
     out = {}
     for name, allowed in ALLOWED.items():
         v = q.get(name)
@@ -60,23 +71,78 @@ def _params(request) -> dict:
         if v not in allowed:
             raise BadParam(f"{name} must be one of {', '.join(allowed)}")
         out[name] = v
-    if "limit" in q:
-        try:
-            out["limit"] = max(1, min(500, int(q["limit"])))
-        except ValueError:
-            raise BadParam("limit must be a number (1..500)") from None
-    if "n" in q:
-        try:
-            out["n"] = max(1, min(100, int(q["n"])))
-        except ValueError:
-            raise BadParam("n must be a number (1..100)") from None
+    for name, lo, hi in (("limit", 1, 500), ("n", 1, 100), ("depth", 1, 4)):
+        if name in q:
+            try:
+                out[name] = max(lo, min(hi, int(q[name])))
+            except (TypeError, ValueError):
+                raise BadParam(f"{name} must be a number ({lo}..{hi})") from None
+    if "fields" in q:
+        f = str(q["fields"]).strip()
+        out["fields"] = f if f in ("core", "full") else [x.strip() for x in f.split(",") if x.strip()][:40]
     if out.get("tf") in SPANS and out.get("session", "reg") != "reg":
         raise BadParam("tf=1w and tf=1m read whole regular sessions: session must be reg")
     return out
 
 
+def trim(obj: dict, fields) -> dict:
+    """The payload with its rows cut to `fields` (core, full or a list; ids always kept)."""
+    if not fields or fields == "full":
+        return obj
+    keep = set(CORE_FIELDS) if fields == "core" else set(fields) | {"id", "symbol"}
+
+    def cut(r):
+        return {k: v for k, v in r.items() if k in keep} if isinstance(r, dict) else r
+    out = dict(obj)
+    for k in ROWS:
+        if isinstance(out.get(k), list):
+            out[k] = [cut(r) for r in out[k]]
+    for k in ("group", "stock", "market", "parent_group"):
+        if isinstance(out.get(k), dict):
+            inner = cut(out[k])
+            if k == "group" and isinstance(out[k].get("children"), list):
+                inner["children"] = [cut(r) for r in out[k]["children"]]
+            out[k] = inner
+    return out
+
+
+def to_csv(rows: list[dict], columns=None) -> str:
+    """Rows as CSV: their scalar fields (or `columns`), in the order they first appear."""
+    if columns is None:
+        columns = []
+        for r in rows:
+            for k, v in r.items():
+                if k not in columns and not isinstance(v, (dict, list)):
+                    columns.append(k)
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(columns), extrasaction="ignore", lineterminator="\n")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: r.get(k) for k in columns})
+    return buf.getvalue()
+
+
+def build(service, topic: str, p: dict, q) -> dict:
+    """A topic's payload (REST, SSE and the WebSocket share it)."""
+    tf, session, lane = p.get("tf", "today"), p.get("session", "reg"), p.get("lane")
+    if topic == "snapshot":
+        return service.snapshot(tf, p.get("level", "sector"), q.get("parent", MARKET), session, lane, p.get("sort"),
+                                p.get("limit"), p.get("edges"))
+    if topic == "group":
+        gid = q.get("id")
+        if not gid:
+            raise BadParam("topic=group needs an id")
+        return service.group(gid, tf, session, lane)
+    if topic == "movers":
+        return service.movers(tf, p.get("by", "flow_z"), p.get("level", "stock"), p.get("n", 10), session, lane)
+    if topic == "status":
+        return service.status()
+    raise BadParam(f"topic must be one of {', '.join(ALLOWED['topic'])}")
+
+
 def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     stopping = asyncio.Event()
+    sockets = {"n": 0}
 
     async def _stop(_app):
         stopping.set()
@@ -89,24 +155,51 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             return _err("us_market_unavailable", f"warming up: {service.detail}", 503, retry_after=10)
         return None
 
-    def answer(request, obj) -> web.Response:
+    def answer(request, obj, p: dict | None = None, rows_key: str | None = None) -> web.Response:
+        p = p or {}
         tag = '"' + hashlib.sha1(f"{service.gen}|{request.path_qs}".encode()).hexdigest()[:16] + '"'
         if request.headers.get("If-None-Match") == tag:
             return web.Response(status=304, headers={"ETag": tag})
+        obj = trim(obj, p.get("fields"))
+        if p.get("format") == "csv" and rows_key:
+            return web.Response(text=to_csv(obj.get(rows_key) or []), content_type="text/csv", headers={"ETag": tag})
         return web.Response(text=_body(obj), content_type="application/json", headers={"ETag": tag})
+
+    async def serve(request, make, rows_key=None, use=True):
+        try:
+            p = params_from(request.query)
+        except BadParam as e:
+            return _err("bad_param", str(e), 400)
+        if use:
+            service.activate(p.get("lane"))
+        if (r := unavailable()) is not None:
+            return r
+        try:
+            obj = make(p)
+        except BadParam as e:
+            return _err("bad_param", str(e), 400)
+        except KeyError as e:
+            return _err("not_found", f"unknown id {e.args[0]!r}", 404)
+        except NotReady as e:
+            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
+        return answer(request, obj, p, rows_key)
 
     async def index(request):
         return web.Response(text=_body({
             "schema": CONTRACT_ID, "state": service.state, "active": service.active,
             "capabilities": {"tf": list(ALLOWED["tf"]), "sessions": list(ALLOWED["session"]), "lanes": list(ALLOWED["lane"]),
                              "levels": list(ALLOWED["level"]), "default_lane": service.s["api_default_lane"],
-                             "night": "off"},
+                             "topics": list(ALLOWED["topic"]), "edges": list(ALLOWED["edges"]), "night": "off"},
             "endpoints": {"/api/v1/us/status": "lanes, freshness, budget, warm-up", "/api/v1/us/taxonomy?depth=": "the tree",
-                          "/api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=": "groups (or stocks) of a level",
+                          "/api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=&edges=&fields=&format=":
+                              "groups (or stocks) of a level, rotation arrows",
                           "/api/v1/us/groups/{id}": "one group and its children", "/api/v1/us/groups/{id}/stocks": "its stocks",
                           "/api/v1/us/stocks/{symbol}": "one stock", "/api/v1/us/schema": "the JSON Schema",
                           "/api/v1/us/movers?tf=&by=&level=&n=": "the extremes of a level on both sides",
-                          "/api/v1/us/sse?topic=snapshot&...": "the snapshot as Server-Sent Events, on change"}}),
+                          "/api/v1/us/history/{id}?res=1d|5m": "a derived series of a group",
+                          "/api/v1/us/export/{date}?format=csv|jsonl": "a session's group summary",
+                          "/api/v1/us/sse?topic=...": "Server-Sent Events, on change",
+                          "/api/v1/us/ws": "WebSocket: subscribe to topics"}}),
             content_type="application/json")
 
     async def status(request):
@@ -114,105 +207,67 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         return web.Response(text=_body(service.status()), content_type="application/json")
 
     async def taxonomy(request):
+        return await serve(request, lambda p: service.taxonomy_view(p.get("depth", 4)))
+
+    async def snapshot(request):
+        return await serve(request, lambda p: build(service, "snapshot", p, request.query),
+                           rows_key="stocks" if request.query.get("level") == "stock" else "groups")
+
+    async def group(request):
+        return await serve(request, lambda p: build(service, "group", p, {"id": request.match_info["id"]}))
+
+    async def group_stocks(request):
+        return await serve(request, lambda p: service.snapshot(p.get("tf", "today"), "stock", request.match_info["id"],
+                                                               p.get("session", "reg"), p.get("lane"), p.get("sort"),
+                                                               p.get("limit", 100)), rows_key="stocks")
+
+    async def stock(request):
+        return await serve(request, lambda p: service.stock(request.match_info["symbol"], p.get("tf", "today"),
+                                                            p.get("session", "reg"), p.get("lane")))
+
+    async def movers(request):
+        resp = await serve(request, lambda p: build(service, "movers", p, request.query))
+        if request.query.get("format") == "csv" and resp.status == 200 and resp.content_type == "application/json":
+            obj = jsonutil.loads(resp.text)
+            rows = [{"side": "top", **r} for r in obj.get("top") or []] + [{"side": "bottom", **r} for r in obj.get("bottom") or []]
+            return web.Response(text=to_csv(rows), content_type="text/csv", headers={"ETag": resp.headers.get("ETag", "")})
+        return resp
+
+    async def history(request):
+        return await serve(request, lambda p: service.history(request.match_info["id"], p.get("res", "1d"), p.get("lane")))
+
+    async def export(request):
+        date = request.match_info["date"]
+        try:
+            p = params_from(request.query)
+        except BadParam as e:
+            return _err("bad_param", str(e), 400)
         service.activate()
         if (r := unavailable()) is not None:
             return r
         try:
-            depth = int(request.query.get("depth", "4"))
-        except ValueError:
-            return _err("bad_param", "depth must be 1..4", 400)
-        return answer(request, service.taxonomy_view(depth))
-
-    async def snapshot(request):
-        try:
-            p = _params(request)
-        except BadParam as e:
-            return _err("bad_param", str(e), 400)
-        service.activate(p.get("lane"))
-        if (r := unavailable()) is not None:
-            return r
-        try:
-            return answer(request, service.snapshot(p.get("tf", "today"), p.get("level", "sector"),
-                                                    request.query.get("parent", MARKET), p.get("session", "reg"),
-                                                    p.get("lane"), p.get("sort"), p.get("limit"), p.get("edges")))
-        except KeyError as e:
-            return _err("not_found", f"unknown id {e.args[0]!r}", 404)
-        except NotReady as e:
-            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
-
-    async def group(request):
-        try:
-            p = _params(request)
-        except BadParam as e:
-            return _err("bad_param", str(e), 400)
-        service.activate(p.get("lane"))
-        if (r := unavailable()) is not None:
-            return r
-        try:
-            return answer(request, service.group(request.match_info["id"], p.get("tf", "today"),
-                                                 p.get("session", "reg"), p.get("lane")))
-        except KeyError as e:
-            return _err("not_found", f"unknown id {e.args[0]!r}", 404)
-        except NotReady as e:
-            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
-
-    async def group_stocks(request):
-        try:
-            p = _params(request)
-        except BadParam as e:
-            return _err("bad_param", str(e), 400)
-        service.activate(p.get("lane"))
-        if (r := unavailable()) is not None:
-            return r
-        try:
-            return answer(request, service.snapshot(p.get("tf", "today"), "stock", request.match_info["id"],
-                                                    p.get("session", "reg"), p.get("lane"), p.get("sort"),
-                                                    p.get("limit", 100)))
-        except KeyError as e:
-            return _err("not_found", f"unknown id {e.args[0]!r}", 404)
-        except NotReady as e:
-            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
-
-    async def stock(request):
-        try:
-            p = _params(request)
-        except BadParam as e:
-            return _err("bad_param", str(e), 400)
-        service.activate(p.get("lane"))
-        if (r := unavailable()) is not None:
-            return r
-        try:
-            return answer(request, service.stock(request.match_info["symbol"], p.get("tf", "today"),
-                                                 p.get("session", "reg"), p.get("lane")))
-        except KeyError as e:
-            return _err("not_found", f"unknown symbol {e.args[0]!r}", 404)
-        except NotReady as e:
-            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
-
-    async def movers(request):
-        try:
-            p = _params(request)
-        except BadParam as e:
-            return _err("bad_param", str(e), 400)
-        service.activate(p.get("lane"))
-        if (r := unavailable()) is not None:
-            return r
-        try:
-            return answer(request, service.movers(p.get("tf", "today"), p.get("by", "flow_z"), p.get("level", "stock"),
-                                                  p.get("n", 10), p.get("session", "reg"), p.get("lane")))
-        except NotReady as e:
-            return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
+            rows = service.export(date)
+        except KeyError:
+            return _err("not_found", f"no session {date!r} in history (it holds the last sessions)", 404)
+        fmt = p.get("format", "json")
+        if fmt == "csv":
+            return web.Response(text=to_csv(rows, EXPORT_COLUMNS), content_type="text/csv")
+        if fmt == "jsonl":
+            return web.Response(text="".join(_body(r) + "\n" for r in rows), content_type="application/x-ndjson")
+        return web.Response(text=_body({"schema": CONTRACT_ID, "export": "moneyflow.us.export/1", "date": date,
+                                        "rows": rows, "notices": service.notices()}), content_type="application/json")
 
     async def schema(request):
         return web.Response(text=SCHEMA_FILE.read_text(encoding="utf-8"), content_type="application/json")
 
     async def sse(request):
         try:
-            p = _params(request)
+            p = params_from(request.query)
+            topic = p.get("topic", "snapshot")
+            if topic == "group" and not request.query.get("id"):
+                raise BadParam("topic=group needs an id")
         except BadParam as e:
             return _err("bad_param", str(e), 400)
-        if request.query.get("topic", "snapshot") != "snapshot":
-            return _err("bad_param", "topic must be snapshot", 400)
         service.activate(p.get("lane"))
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store",
                                            "X-Accel-Buffering": "no"})
@@ -230,13 +285,11 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                 data = None
                 if service.ready() and service.gen != sent_gen and t - last_send >= SSE_MIN_S:
                     try:
-                        data = service.snapshot(p.get("tf", "today"), p.get("level", "sector"),
-                                                request.query.get("parent", MARKET), p.get("session", "reg"),
-                                                p.get("lane"), edges=p.get("edges"))
+                        data = trim(build(service, topic, p, request.query), p.get("fields"))
                     except NotReady:
                         data = None                  # (the last session is loading: sent once it is in)
                 if data is not None:
-                    await resp.write(f"event: snapshot\ndata: {_body(data)}\n\n".encode())
+                    await resp.write(f"event: {topic}\ndata: {_body(data)}\n\n".encode())
                     sent_gen, last_send, last_beat = service.gen, t, t
                 elif t - last_beat >= KEEPALIVE_S:
                     await resp.write(b": keep-alive\n\n")
@@ -245,11 +298,99 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                     await asyncio.wait_for(stopping.wait(), timeout=1.0)
                 except asyncio.TimeoutError:
                     pass
-        except (ConnectionResetError, RuntimeError, KeyError):
+        except (ConnectionResetError, RuntimeError, KeyError, BadParam):
             pass
         finally:
             idle.stream_closed()
         return resp
+
+    async def ws(request):
+        if sockets["n"] >= WS_MAX_SOCKETS:
+            return _err("too_many_streams", f"at most {WS_MAX_SOCKETS} US WebSockets at once", 503, retry_after=30)
+        sock = web.WebSocketResponse(heartbeat=30.0, max_msg_size=WS_MAX_IN)
+        await sock.prepare(request)
+        sockets["n"] += 1
+        idle.stream_opened()
+        service.activate()
+        subs: dict[str, dict] = {}
+        loop = asyncio.get_running_loop()
+
+        async def send(obj) -> None:
+            await asyncio.wait_for(sock.send_str(_body(obj)), timeout=WS_SEND_S)
+
+        async def pump():
+            while not sock.closed and not stopping.is_set():
+                if any(s["p"].get("lane") == "live" for s in subs.values()):
+                    service.activate("live")
+                for sid, s in list(subs.items()):
+                    if not service.ready() or service.gen == s["gen"] or loop.time() - s["last"] < SSE_MIN_S:
+                        continue
+                    try:
+                        data = trim(build(service, s["topic"], s["p"], s["q"]), s["p"].get("fields"))
+                    except NotReady:
+                        continue
+                    except (KeyError, BadParam) as e:
+                        subs.pop(sid, None)
+                        await send({"type": "error", "sub": sid, "error": {"code": "not_found" if isinstance(e, KeyError)
+                                                                           else "bad_param", "message": str(e)}})
+                        continue
+                    await send({"type": s["topic"], "sub": sid, "gen": service.gen, "data": data})
+                    s["gen"], s["last"] = service.gen, loop.time()
+                try:
+                    await asyncio.wait_for(stopping.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+
+        task = None
+        try:
+            await send({"type": "hello", "schema": CONTRACT_ID, "topics": list(ALLOWED["topic"]),
+                        "max_subscriptions": WS_MAX_SUBS, "min_interval_s": SSE_MIN_S,
+                        "capabilities": {k: list(v) for k, v in ALLOWED.items() if k in ("tf", "session", "lane", "level")}})
+            task = loop.create_task(pump())
+            async for msg in sock:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    m = jsonutil.loads(msg.data)
+                    if not isinstance(m, dict):
+                        raise ValueError("an object")
+                except ValueError:
+                    await send({"type": "error", "error": {"code": "bad_message", "message": "send a JSON object"}})
+                    continue
+                op, sid = m.get("op"), str(m.get("id") or "")
+                if op == "unsubscribe":
+                    subs.pop(sid, None)
+                    await send({"type": "unsubscribed", "sub": sid})
+                elif op == "subscribe":
+                    if not sid:
+                        await send({"type": "error", "error": {"code": "bad_param", "message": "a subscription needs an id"}})
+                    elif sid not in subs and len(subs) >= WS_MAX_SUBS:
+                        await send({"type": "error", "sub": sid, "error": {"code": "too_many_subscriptions",
+                                                                          "message": f"at most {WS_MAX_SUBS} a socket"}})
+                    else:
+                        try:
+                            q = {k: str(v) for k, v in m.items() if k not in ("op",) and v is not None}
+                            p = params_from(q)
+                            topic = p.get("topic", "snapshot")
+                            if topic == "group":
+                                if not q.get("group"):
+                                    raise BadParam("topic=group needs group (the group's id)")
+                                q = {**q, "id": q["group"]}
+                            subs[sid] = {"topic": topic, "p": p, "q": q, "gen": None, "last": 0.0}
+                            service.activate(p.get("lane"))
+                            await send({"type": "subscribed", "sub": sid, "topic": topic})
+                        except BadParam as e:
+                            await send({"type": "error", "sub": sid, "error": {"code": "bad_param", "message": str(e)}})
+                else:
+                    await send({"type": "error", "error": {"code": "bad_message", "message": "op must be subscribe or unsubscribe"}})
+        except (ConnectionResetError, asyncio.TimeoutError, RuntimeError):
+            pass
+        finally:
+            if task is not None:
+                task.cancel()
+            sockets["n"] -= 1
+            idle.stream_closed()
+        return sock
 
     r = app.router
     r.add_get("/api/v1/us", index)
@@ -261,5 +402,8 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     r.add_get("/api/v1/us/groups/{id}/stocks", group_stocks)
     r.add_get("/api/v1/us/stocks/{symbol}", stock)
     r.add_get("/api/v1/us/movers", movers)
+    r.add_get("/api/v1/us/history/{id}", history)
+    r.add_get("/api/v1/us/export/{date}", export)
     r.add_get("/api/v1/us/schema", schema)
     r.add_get("/api/v1/us/sse", sse)
+    r.add_get("/api/v1/us/ws", ws)

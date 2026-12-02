@@ -558,3 +558,166 @@ def test_finnhub_refusing_the_key_leaves_the_view_as_it_was(tmp_path, keys, smal
     assert len([u for u in host.session.calls if "finnhub.io" in u]) == 1          # once, then a day's wait
     assert any("Finnhub" in e["error"] for e in svc.status()["errors"])
     host.session._finnhub = real
+
+
+# ── the API for other apps: fields, CSV, history, export, the WebSocket, the client ───────────────
+class _Idle:
+    n = 0
+
+    def stream_opened(self):
+        _Idle.n += 1
+
+    def stream_closed(self):
+        _Idle.n -= 1
+
+
+def _ready_service(tmp_path, keys, **cfg):
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), **cfg)
+    svc.activate()
+    run_until_ready(svc)
+    return host, svc
+
+
+def test_fields_csv_history_and_export(tmp_path, keys, small):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api, service as S
+    host, svc = _ready_service(tmp_path, keys)
+    day = svc.tables.days[-1].date.isoformat()
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, _Idle())
+        async with TestClient(TestServer(app)) as c:
+            core = await (await c.get("/api/v1/us/snapshot?fields=core")).json()
+            assert all(set(g) <= set(S.CORE_FIELDS) for g in core["groups"]) and "rel_z" in core["groups"][0]
+            few = await (await c.get("/api/v1/us/snapshot?fields=net_usd,flow_z")).json()
+            assert all(set(g) <= {"id", "net_usd", "flow_z"} for g in few["groups"])
+            r = await c.get("/api/v1/us/snapshot?format=csv&fields=core")
+            text = await r.text()
+            assert r.content_type == "text/csv" and text.splitlines()[0].startswith("id,name,level")
+            assert len(text.strip().splitlines()) == 1 + len(core["groups"])
+            r = await c.get("/api/v1/us/movers?format=csv&by=net&level=sector&n=2")
+            assert (await r.text()).splitlines()[0].startswith("side,") and r.content_type == "text/csv"
+            h = await (await c.get("/api/v1/us/history/us:sec:10?res=1d")).json()
+            assert h["columns"] == ["t", "index", "gross_usd", "net_usd", "confirmed"] and len(h["points"]) >= 9
+            assert h["points"][-1][0] == "2026-12-08" and h["points"][1][1] is not None
+            h5 = await (await c.get("/api/v1/us/history/us:sec:10?res=5m")).json()
+            assert h5["points"][0][0].startswith("2026-12-08T14:30") and len(h5["points"]) == 85 - 66
+            assert (await c.get("/api/v1/us/history/us:sec:99")).status == 404
+            r = await c.get(f"/api/v1/us/export/{day}?format=csv")
+            lines = (await r.text()).splitlines()
+            assert lines[0] == ",".join(S.EXPORT_COLUMNS) and len(lines) == 1 + len(svc.tree)
+            js = await (await c.get(f"/api/v1/us/export/{day}")).json()
+            assert js["export"] == "moneyflow.us.export/1" and js["rows"][0]["id"] == "us:mkt"
+            assert len((await (await c.get(f"/api/v1/us/export/{day}?format=jsonl")).text()).splitlines()) == len(svc.tree)
+            assert (await c.get("/api/v1/us/export/1999-01-01")).status == 404
+            assert (await c.get("/api/v1/us/snapshot?format=xml")).status == 400
+            r = await c.get("/api/v1/us/sse?topic=movers&by=net&level=sector")
+            assert (await r.content.readuntil(b"\n\n")).decode().startswith("event: movers")
+            r.close()
+    asyncio.run(go())
+    man = json.loads((svc.base / "exports" / "manifest.json").read_text())
+    assert man["schema"] == "moneyflow.us.export/1" and day in man["sessions"]
+
+
+def test_the_us_websocket(tmp_path, keys, small, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api
+    host, svc = _ready_service(tmp_path, keys)
+    monkeypatch.setattr(api, "WS_MAX_SUBS", 3)
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, _Idle())
+        async with TestClient(TestServer(app)) as c:
+            ws = await c.ws_connect("/api/v1/us/ws")
+            hello = await ws.receive_json()
+            assert hello["type"] == "hello" and "snapshot" in hello["topics"] and _Idle.n == 1
+            await ws.send_json({"op": "subscribe", "id": "a", "topic": "snapshot", "level": "sector", "fields": "core"})
+            got = {}
+            while "a" not in got:
+                m = await ws.receive_json()
+                if m["type"] == "snapshot":
+                    got[m["sub"]] = m
+            assert got["a"]["data"]["groups"] and set(got["a"]["data"]["groups"][0]) <= set(__import__(
+                "moneyflow.usmarket.service", fromlist=["x"]).CORE_FIELDS)
+            await ws.send_json({"op": "subscribe", "id": "g", "topic": "group", "group": "us:sec:10"})
+            await ws.send_json({"op": "subscribe", "id": "b", "topic": "nonsense"})
+            await ws.send_json({"op": "subscribe", "id": "c", "topic": "status"})
+            await ws.send_json({"op": "subscribe", "id": "d", "topic": "status"})          # the 4th: over 3
+            await ws.send_str("not json")
+            await ws.send_json({"op": "unsubscribe", "id": "a"})
+            seen = []
+            for _ in range(40):
+                m = await asyncio.wait_for(ws.receive_json(), 10)
+                seen.append((m["type"], m.get("sub"), (m.get("error") or {}).get("code")))
+                if ("unsubscribed", "a", None) in seen and any(t == "group" for t, *_ in seen):
+                    break
+            assert ("group", "g", None) in seen and ("error", "b", "bad_param") in seen
+            assert ("error", "d", "too_many_subscriptions") in seen and ("error", None, "bad_message") in seen
+            await ws.close()
+            await asyncio.sleep(0.05)
+            assert _Idle.n == 0
+    _Idle.n = 0
+    asyncio.run(go())
+
+
+def _serve_thread(svc):
+    import threading
+    from aiohttp import web
+    from moneyflow.usmarket import api
+    loop = asyncio.new_event_loop()
+    box, started = {}, threading.Event()
+
+    def run():
+        asyncio.set_event_loop(loop)
+        app = web.Application()
+        api.add_routes(app, svc, _Idle())
+        runner = web.AppRunner(app)
+        loop.run_until_complete(runner.setup())
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        loop.run_until_complete(site.start())
+        box["port"] = site._server.sockets[0].getsockname()[1]
+        box["runner"] = runner
+        started.set()
+        loop.run_forever()
+    threading.Thread(target=run, daemon=True).start()
+    assert started.wait(10)
+
+    def stop():
+        asyncio.run_coroutine_threadsafe(box["runner"].cleanup(), loop).result(10)
+        loop.call_soon_threadsafe(loop.stop)
+    return box["port"], stop
+
+
+def test_the_python_client_and_the_example_over_rest_ws_and_files(tmp_path, keys, small):
+    """The example client works over REST, the WebSocket and the export file (Phase 2's bar)."""
+    import importlib.util
+    from moneyflow.client import MoneyFlowClient
+    host, svc = _ready_service(tmp_path, keys)
+    port, stop = _serve_thread(svc)
+    try:
+        c = MoneyFlowClient(f"http://127.0.0.1:{port}", timeout=20)
+        assert c.us.index()["schema"] == "moneyflow.us/1" and c.us.status()["state"] == "ready"
+        snap = c.us.snapshot(level="sector", fields="core")
+        assert snap["groups"] and c.us.group("us:sec:10")["group"]["id"] == "us:sec:10"
+        assert c.us.stocks("us:sec:10", limit=2)["stocks"] and c.us.stock("S000")["stock"]["symbol"] == "S000"
+        assert c.us.movers(tf="1w", by="net", level="sector", n=2)["top"]
+        assert c.us.history("us:sec:10")["points"] and c.us.taxonomy(depth=1)["groups"]
+        day = svc.tables.days[-1].date.isoformat()
+        assert c.us.export(day, fmt="csv").startswith("date,id,name")
+        changed, a = c.us.poll("snapshot", tf="today", level="sector")
+        unchanged, b = c.us.poll("snapshot", tf="today", level="sector")
+        assert changed and not unchanged and a == b
+        spec = importlib.util.spec_from_file_location("us_example", Path(__file__).resolve().parents[1] / "examples" / "us_client.py")
+        ex = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ex)
+        lines = ex.one_read(c)
+        assert lines[0].startswith("Tue 8 Dec") and any("week's top" in x for x in lines)
+        streamed = asyncio.run(asyncio.wait_for(ex.stream(c, limit=1), 30))
+        assert len(streamed) == 1 and "net" in streamed[0]
+        assert ex.files(tmp_path)[0].startswith("2026-12-07 ")
+    finally:
+        stop()

@@ -51,6 +51,10 @@ LEVELS = ("sector", "industry_group", "industry", "sub_industry", "stock")
 TFS = ("1h", "today", "1w", "1m")
 MOVER_KEYS = {"flow_z": "flow_z", "net": "net_usd", "rvol": "rvol", "z": "z"}
 BASE_KEYS = ("rvol", "share_usual", "flow_z", "flow_sigma_method", "sigma_pct", "z")
+CORE_FIELDS = ("id", "name", "symbol", "level", "parent", "gross_usd", "net_usd", "phi", "flow_z", "rvol", "ret_pct",
+               "z", "rel_z", "share", "est_share", "status", "direction", "sessions", "approx")
+EXPORT_SCHEMA = "moneyflow.us.export/1"
+EXPORT_COLUMNS = ("date", "id", "name", "level", "parent", "members", "gross_usd", "net_usd", "phi", "ret_pct")
 
 
 class NotReady(Exception):
@@ -688,6 +692,10 @@ class UsMarketService:
         self._agg_cache = out
         self.tables = tables.Tables(tree, aggs)
         self.daily, self._daily_key = dly, dkey
+        try:
+            await asyncio.to_thread(self._export_new, list(aggs), tree)
+        except OSError as e:
+            self._err("export", e)
         if prev_d is not None and (self.anchor_date is None or prev_d >= self.anchor_date):
             for s, c in prev.items():               # the latest session's closes: today's anchor
                 i = self.sym_index.get(s)
@@ -978,6 +986,90 @@ class UsMarketService:
             self.labels["state"] = "done"
         self.tree = None                                    # (re-grouped with the labels and the cap weights)
         self._kick()
+
+    # ── history, exports ─────────────────────────────────────────────────────────────────────────
+    def _day_rows(self, a, tree) -> list[dict]:
+        """A session's group summary (its regular session): the export's rows."""
+        out = []
+        for g in range(len(tree)):
+            gr, ne, r = tables.Tables.day_reg(a, g)
+            out.append({"date": a.date.isoformat(), "id": tree.ids[g], "name": tree.name[g], "level": tree.level[g],
+                        "parent": None if tree.parent[g] is None else tree.ids[tree.parent[g]],
+                        "members": len(tree.members[g]), "gross_usd": round(gr, 2), "net_usd": round(ne, 2),
+                        "phi": round(ne / gr, 6) if gr > 0 else None,
+                        "ret_pct": round(r * 100.0, 4) if r == r else None})
+        return out
+
+    def _export_new(self, aggs: list, tree) -> None:
+        """data/cache/us/exports/groups_daily.csv: each session's group summary appended once (its manifest:
+        moneyflow.us.export/1, the sessions in it). Group-level derived figures only."""
+        import csv
+        d = self.base / "exports"
+        d.mkdir(parents=True, exist_ok=True)
+        man = store.read_json(d / "manifest.json") or {"schema": EXPORT_SCHEMA, "file": "groups_daily.csv",
+                                                       "columns": list(EXPORT_COLUMNS), "sessions": []}
+        have = set(man.get("sessions") or [])
+        new = [a for a in aggs if a.date.isoformat() not in have and a.stock_prev and
+               any(v == v for v in a.stock_prev.values())]
+        if not new:
+            return
+        f = d / "groups_daily.csv"
+        head = not f.exists()
+        with open(f, "a", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(EXPORT_COLUMNS))
+            if head:
+                w.writeheader()
+            for a in sorted(new, key=lambda a: a.date):
+                for row in self._day_rows(a, tree):
+                    w.writerow(row)
+                have.add(a.date.isoformat())
+        man["sessions"] = sorted(have)
+        store.write_json(d / "manifest.json", man)
+
+    def export(self, date: str) -> list[dict]:
+        """A session's group summary (one the history holds): the export's rows."""
+        for a in (self.tables.days if self.tables is not None else []):
+            if a.date.isoformat() == date:
+                return self._day_rows(a, self.tree)
+        raise KeyError(date)
+
+    def history(self, gid: str, res: str = "1d", lane: str | None = None) -> dict:
+        """A derived series of a group: res=1d its sessions (history's and today's, the index chained from 100),
+        res=5m today's buckets (the index against the previous close = 100). [t, index, gross, net, confirmed]."""
+        lane = lane or self.s["api_default_lane"]
+        g = self.tree.index.get(gid)
+        if g is None:
+            raise KeyError(gid)
+        now = self.host.now()
+        pts = []
+        if res == "1d":
+            level = 100.0
+            for a in (self.tables.days if self.tables is not None else []):
+                gr, ne, r = tables.Tables.day_reg(a, g)
+                if r == r:
+                    level *= 1.0 + r
+                pts.append([a.date.isoformat(), round(level, 4) if r == r else None, round(gr, 2), round(ne, 2), True])
+            w = sessions.today_window(now, "reg")
+            if self.book is not None and w.trade_date == self.book.date and not (self.tables and any(
+                    a.date == w.trade_date for a in self.tables.days)):
+                r = self._reader(w, lane).group(g)
+                x = r["ret_pct"]
+                pts.append([w.trade_date.isoformat(), round(level * (1.0 + x / 100.0), 4) if x is not None else None,
+                            round(r["gross_usd"], 2), round(r["net_usd"], 2), r["est_usd"] == 0])
+        else:
+            w = sessions.today_window(now, "reg")
+            bk, prev, _ = self._ctx(w)
+            steps = rotation.book_steps(bk, self.tree, self.weights, prev, [g], g, bvc.REG_OPEN_K, w.k1, 1)[g]
+            level = 100.0
+            for k in range(bvc.REG_OPEN_K, w.k1):
+                s = bk.window(k, k + 1, g)
+                gross, net, est = reads.lane_sums(s, lane)
+                if (k - bvc.REG_OPEN_K) in steps:
+                    level *= 1.0 + steps[k - bvc.REG_OPEN_K]
+                pts.append([_iso(bvc.bucket_start(bk.date, k)), round(level, 4), round(gross, 2), round(net, 2),
+                            est == 0.0])
+        return {"schema": CONTRACT_ID, "gen": self.gen, "id": gid, "name": self.tree.name[g], "res": res, "lane": lane,
+                "columns": ["t", "index", "gross_usd", "net_usd", "confirmed"], "points": pts, "notices": self.notices()}
 
     # ── the pinned last session ──────────────────────────────────────────────────────────────────
     def _past_date(self, now: float) -> dt.date | None:

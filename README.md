@@ -871,8 +871,8 @@ targets = [{ url = "http://127.0.0.1:9000/hook", events = ["regime_change", "ext
 min_interval_s = 60
 ```
 
-**The US stocks view's API** (when it is on; `moneyflow.us/1`, schema at `/api/v1/us/schema`; GET only,
-so the token, the Host allow-list and CORS apply as above):
+**The US stocks view's API** (when it is on; `moneyflow.us/1`, schema at `/api/v1/us/schema`, frozen: v1
+changes are additive only; GET and a WebSocket, so the token, the Host allow-list and CORS apply as above):
 
 | Endpoint | What |
 |---|---|
@@ -882,7 +882,18 @@ so the token, the Host allow-list and CORS apply as above):
 | `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
 | `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
-| `GET /api/v1/us/sse?topic=snapshot&…` | the snapshot as Server-Sent Events, when it changes, at most every 5 s |
+| `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]` |
+| `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds) |
+| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s |
+| `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s; at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
+
+`fields=core` (the main figures of each row) or `fields=net_usd,flow_z,...` trims the rows; `format=csv` gives
+the rows (snapshot, a group's stocks, movers) as CSV. Each session the history holds is also appended once to
+`data/cache/us/exports/groups_daily.csv` (its manifest `moneyflow.us.export/1` beside it): group-level derived
+figures only. From Python, `MoneyFlowClient(...).us` (standard library; `stream()` needs aiohttp):
+`snapshot`, `group`, `stocks`, `stock`, `movers`, `history`, `export`, `poll` (ETag: `(changed, data)`) and
+`stream` (the WebSocket, reconnecting by itself); `examples/us_client.py` reads it over REST, `--stream` and
+`--files`.
 
 Ids are opaque: `us:mkt`, `us:sec:<code>` (`us:sec:00` Unclassified), `us:igp:`, `us:ind:`, `us:sub:`,
 "other" pseudo-groups ending in `x`, `us:stk:<SYM>`. The API answers **confirmed** data unless asked
@@ -2395,6 +2406,12 @@ on), a refused key leaving the view as it was (asked again a day later).
   placed (23 by peers, 10 by Finnhub's industry); the other 7 are foreign companies whose Finnhub peers are
   all home-market listings, Unclassified until the crosswalk from all the profiles covers their industries.
 - **Tests: 486 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2d (2 Dec 2026): connectable.** The WebSocket with topics (snapshot, group, movers,
+status) and its limits, `fields`, CSV, `/history/{id}`, `/export/{date}`, the daily export file, SSE topics,
+`MoneyFlowClient.us` and `examples/us_client.py`; the schema frozen at `moneyflow.us/1`. The example client is
+tested over REST, the WebSocket and the export file, against a real server.
+- **Tests: 489 pass** (and 1 skipped on a clean copy).
 
 ---
 
