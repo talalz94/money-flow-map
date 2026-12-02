@@ -616,3 +616,42 @@ def test_breadth_without_any_return_is_unknown_not_zero():
     assert r["breadth"]["up_volume_pct"] is None
     r2 = reads.group_read(bk, g, 66, 67, [100.0] * 3, [1.0] * 3, ["A", "B", "C"], 3e6)
     assert r2["breadth"]["adv"] == 3 and r2["breadth"]["up_volume_pct"] == pytest.approx(100.0)
+
+
+
+def test_a_transient_failure_is_asked_again_anything_else_at_once():
+    """LB.retrying: a timeout or a 5xx asked again (each time through the budget), then the answer; a refusal at
+    once; three transient failures in a row: the last raised (the job's hour of waiting, then)."""
+    import asyncio
+    from moneyflow.usmarket import labels as LB
+    waited, asked = [], []
+
+    async def sleep(s):
+        waited.append(s)
+
+    async def acquire():
+        asked.append(1)
+
+    def calls(*outcomes):
+        it = iter(outcomes)
+
+        async def call():
+            o = next(it)
+            if isinstance(o, BaseException):
+                raise o
+            return o
+        return call
+
+    async def go():
+        assert await LB.retrying(calls(asyncio.TimeoutError(), LB.Transient("HTTP 503"), {"ok": 1}), acquire, sleep) == {"ok": 1}
+        assert waited == list(LB.TRANSIENT_WAIT_S) and len(asked) == 3
+        waited.clear()
+        with pytest.raises(LB.Refused):
+            await LB.retrying(calls(LB.Refused("HTTP 401")), acquire, sleep)
+        with pytest.raises(OSError):
+            await LB.retrying(calls(OSError("HTTP 404")), acquire, sleep)
+        assert waited == []
+        with pytest.raises(asyncio.TimeoutError):
+            await LB.retrying(calls(asyncio.TimeoutError(), asyncio.TimeoutError(), asyncio.TimeoutError()), acquire, sleep)
+        assert len(waited) == 2
+    asyncio.run(go())

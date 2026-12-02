@@ -1053,3 +1053,32 @@ def test_the_streams_say_why_they_wait(tmp_path, keys, small):
             assert m["sub"] == "a" and m["data"]["market"]["gross_usd"] > 0
             await ws.close()
     asyncio.run(go())
+
+
+
+def test_finnhub_timing_out_once_does_not_stop_the_labels(tmp_path, keys, small, monkeypatch):
+    """Found in the full first run live: one call timing out (the 1,755th of 2,101) stopped the job for an hour, its
+    gate unscored. A timeout and a 503 are asked again; the job runs to its end and scores the gate."""
+    from moneyflow.usmarket import labels as LB
+    monkeypatch.setattr(LB, "LOO_MIN_N", 3)
+    monkeypatch.setattr(LB, "XWALK_MIN", 3)
+    monkeypatch.setattr(LB, "TRANSIENT_WAIT_S", (0.0, 0.0))
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    real, n = host.session._finnhub, {"peers": 0, "profile": 0}
+
+    def flaky(path, q, h):
+        kind = "peers" if path.endswith("/stock/peers") else "profile"
+        n[kind] += 1
+        if kind == "peers" and n[kind] == 1:
+            raise asyncio.TimeoutError()
+        if kind == "profile" and n[kind] == 3:
+            return us_fake._Resp(503, "busy")
+        return real(path, q, h)
+    host.session._finnhub = flaky
+    svc.activate()
+    run_until_ready(svc)
+    lab = svc.status()["labels"]
+    assert lab["state"] == "done" and lab["gate"]["6"] == 1.0 and lab["approx_stocks"] == 4
+    calls = [u for u in host.session.calls if "finnhub.io" in u]
+    assert len(calls) - len(set(calls)) == 2                    # (the two asked again, once each)
+    assert not any("Finnhub" in e["error"] for e in svc.status()["errors"])

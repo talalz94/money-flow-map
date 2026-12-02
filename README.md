@@ -507,7 +507,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   dollars shown. An ADR's Finnhub profile is its home listing's (TSM's is 2330.TW: Taiwanese peers, TWD), so
   it is placed by its industry only. Its own budget (30 calls a minute of Finnhub's 60, the key in a header,
   never in a URL), after history: about 2,100 calls on a first run (about 70 minutes, beside the rest), then
-  a month's cache (new stocks weekly). Data provided by Finnhub; runtime only (`data/cache/us/finnhub.json`).
+  a month's cache (new stocks weekly); a call that times out or meets a 5xx is asked again twice (10 s, then
+  30 s later) before the task waits its hour. Data provided by Finnhub; runtime only (`data/cache/us/finnhub.json`).
 - **SEC industry codes** (off; an option): with `[us_market] sec_user_agent` set (your contact, sent to
   sec.gov as its fair-access policy asks) and `"sec_sic"` added to `classification`, the stocks no other rung
   places get a sector from their filings' SIC code (a committed SIC to sector table; marked approx.; 5
@@ -2524,6 +2525,20 @@ the moment the window changes and shows the reason until its own arrive; the map
   09:30 bucket's net as before the merge. The self-test's US checks (`--us`) passed against it, 16 of 16: each
   window's live snapshot matches its JSON Schema, the sectors add up to the market.
 - **Tests: 509 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: Finnhub's first run in full (2 Dec 2026).** Run live in full for the first time (the 2,101
+calls a first run asks), one call timed out after 1,754 and the task stopped to wait its hour, with 347 peer
+lists and the gate's scores still to come. A call that times out or meets a 5xx is now asked again twice first
+(through the budget each time); the SEC option's calls too.
+- **Measured live** (2 Dec 2026, the whole first run): 2,101 calls at 30 a minute (1,754 in 58.7 minutes, then
+  the 347 left in 11.4 with the fix), memory flat at 54 MB. Every profile answered but one (1,499 of 1,500;
+  1,335 a stock's own US listing in USD), and 596 of the 601 peer lists. The gate, on its full sample: 96%
+  right at the sub-industry, 97% at the industry, 98.5% at the industry group, 100% at the sector. 447 of the
+  451 outsiders placed, 20.4% of the universe's dollars (0.1% left unplaced): 192 by their peers (180 to the
+  sub-industry), 255 by Finnhub's industry (39 in the crosswalk). ANT and ZS in Systems Software; SNOW, NET and
+  CRWV in Internet Services & Infrastructure; RKLB in Aerospace & Defense; the ADRs (TSM, ASML, ARM, BABA,
+  MELI) by their industry.
+- **Tests: 511 pass** (and 1 skipped on a clean copy).
 
 ---
 

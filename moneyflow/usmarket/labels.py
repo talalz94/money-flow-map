@@ -15,6 +15,7 @@ the client at the end.
   that is a real cap (cap_coverage): "cap" from 90%."""
 from __future__ import annotations
 
+import asyncio
 from collections import Counter, defaultdict
 
 API = "https://finnhub.io/api/v1"
@@ -167,6 +168,38 @@ class Limited(Exception):
     pass
 
 
+class Transient(OSError):
+    """A 5xx answer: the provider's side, worth asking again."""
+
+
+TRANSIENT_WAIT_S = (10.0, 30.0)     # a call that timed out, met the network or a 5xx: asked again after these
+
+
+def transient(e: BaseException) -> bool:
+    """A failure worth asking again: a timeout, the network, a 5xx."""
+    import aiohttp
+    if isinstance(e, aiohttp.ClientResponseError):
+        return e.status >= 500
+    return isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, Transient))
+
+
+async def retrying(call, acquire=None, sleep=None):
+    """`await call()`; a transient failure is asked again after each of TRANSIENT_WAIT_S, through `acquire` (the
+    budget) each time; anything else (a refusal, the rate limit, a 4xx) is raised at once. Found in a full first
+    run live: one timeout in 2,101 calls had stopped the job for an hour."""
+    sleep = sleep or asyncio.sleep
+    waits = tuple(TRANSIENT_WAIT_S)
+    for attempt in range(len(waits) + 1):
+        if acquire is not None:
+            await acquire()
+        try:
+            return await call()
+        except Exception as e:  # noqa: BLE001 - sorted below: only a transient one is asked again
+            if not transient(e) or attempt == len(waits):
+                raise
+        await sleep(waits[attempt])
+
+
 async def get(session, keys, path: str, params: dict, timeout: float = 20.0):
     """One GET: the key in the X-Finnhub-Token header (never in a URL, a message or a log line)."""
     import aiohttp
@@ -180,6 +213,8 @@ async def get(session, keys, path: str, params: dict, timeout: float = 20.0):
             raise Refused(f"HTTP {r.status}: Finnhub refused the key")
         if r.status == 429:
             raise Limited("HTTP 429: Finnhub's rate limit")
+        if r.status >= 500:
+            raise Transient(f"HTTP {r.status}: {text[:120]}")
         raise OSError(f"HTTP {r.status}: {text[:120]}")
 
 

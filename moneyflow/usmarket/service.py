@@ -1109,12 +1109,13 @@ class UsMarketService:
         data.setdefault("ts", {})
         try:
             if not data.get("ciks") or self.host.now() - (data.get("ciks_ts") or 0) > MONTH:
-                data["ciks"] = sec.ciks_of(await sec.get_json(self.host.session, sec.TICKERS, ua))
+                data["ciks"] = sec.ciks_of(await LB.retrying(lambda: sec.get_json(self.host.session, sec.TICKERS, ua)))
                 data["ciks_ts"] = self.host.now()
             for n, s in enumerate(need):
                 cik = data["ciks"].get(s)
                 if cik is not None:
-                    j = await sec.get_json(self.host.session, sec.SUBMISSIONS.format(cik=cik), ua)
+                    url = sec.SUBMISSIONS.format(cik=cik)
+                    j = await LB.retrying(lambda: sec.get_json(self.host.session, url, ua))
                     data["sic"][s] = (j or {}).get("sic") or None
                 data["ts"][s] = self.host.now()
                 if (n + 1) % 50 == 0:
@@ -1148,6 +1149,11 @@ class UsMarketService:
         self._labels_task = asyncio.get_running_loop().create_task(self._labels_job(need_p, need_q),
                                                                    name="us_market labels")
 
+    async def _fh_get(self, path: str, params: dict):
+        """One Finnhub call through its budget; a timeout or a 5xx asked again (LB.retrying)."""
+        return await LB.retrying(lambda: LB.get(self.host.session, self.host.keys, path, params),
+                                 lambda: self.fh_budget.acquire("reference"))
+
     async def _labels_job(self, need_p: list[str], need_q: list[str]) -> None:
         """Finnhub's profiles and peers for what is missing (saved every 50 calls: a restart goes on from there),
         then the gate's scores; the tree is then built again with the labels and the cap weights."""
@@ -1157,17 +1163,14 @@ class UsMarketService:
         n = 0
         try:
             for s in need_p:
-                await self.fh_budget.acquire("reference")
-                fh["profiles"][s] = LB.profile_of(await LB.get(self.host.session, self.host.keys, "/stock/profile2",
-                                                               {"symbol": s}))
+                fh["profiles"][s] = LB.profile_of(await self._fh_get("/stock/profile2", {"symbol": s}))
                 fh["profiles_ts"][s] = self.host.now()
                 n += 1
                 self.labels["done"] = n
                 if n % 50 == 0:
                     await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
             for s in need_q:
-                await self.fh_budget.acquire("reference")
-                j = await LB.get(self.host.session, self.host.keys, "/stock/peers", {"symbol": s, "grouping": "subIndustry"})
+                j = await self._fh_get("/stock/peers", {"symbol": s, "grouping": "subIndustry"})
                 fh["peers"][s] = [x for x in (j or []) if isinstance(x, str)][:30]
                 fh["peers_ts"][s] = self.host.now()
                 n += 1
