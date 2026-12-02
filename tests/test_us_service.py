@@ -601,7 +601,9 @@ def test_fields_csv_history_and_export(tmp_path, keys, small):
             core = await (await c.get("/api/v1/us/snapshot?fields=core")).json()
             assert all(set(g) <= set(S.CORE_FIELDS) for g in core["groups"]) and "rel_z" in core["groups"][0]
             few = await (await c.get("/api/v1/us/snapshot?fields=net_usd,flow_z")).json()
-            assert all(set(g) <= {"id", "net_usd", "flow_z"} for g in few["groups"])
+            # (what the schema requires of a row stays: name, level, its dollars)
+            assert all({"net_usd", "flow_z"} <= set(g) <= {"id", "name", "level", "gross_usd", "net_usd", "flow_z"}
+                       for g in few["groups"])
             r = await c.get("/api/v1/us/snapshot?format=csv&fields=core")
             text = await r.text()
             assert r.content_type == "text/csv" and text.splitlines()[0].startswith("id,name,level")
@@ -1523,3 +1525,45 @@ def test_the_standalone_servers_token_rules_and_the_contracts_errors(tmp_path, k
             r = await c.get("/api/v1/us?token=t0k3n", headers={"Host": "evil.example"})
             assert r.status == 403 and (await r.json())["error"]["code"] == "forbidden"
     asyncio.run(go())
+
+
+
+def test_the_contract_lows(tmp_path, keys, small, monkeypatch):
+    """Found in review: rows trimmed to `fields` failed the schema they were served with; a cut list said nothing;
+    /search had no notices; /status served local paths (the account's name in them) to any origin; the night's
+    state read a key the probe never writes; a webhook-only run never sent the US events (nothing activated it)."""
+    import json as _json
+    from moneyflow.usmarket import api
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    assert not svc.active
+    svc.attach_webhooks(_Hooks(["us_session_summary"]))                  # (a target naming a US event: started)
+    assert svc.active
+    run_until_ready(svc)
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed", limit=2)
+    assert snap["truncated"] and snap["rows_total"] > 2 and len(snap["groups"]) == 2
+    jsonschema.validate(api.trim(snap, ["flow_z"]), US_SCHEMA)
+    assert svc.search("S00")["notices"]
+    svc._err("export", OSError(13, "Permission denied", str(svc.base / "exports" / "groups_daily.csv")))
+    e = svc.status()["errors"][-1]["error"]
+    assert "groups_daily.csv" in e and str(tmp_path) not in e and str(tmp_path).replace(chr(92), "/") not in e
+    (svc.base / "capabilities.json").write_text(_json.dumps({"checks": {"night": {"checked": True, "ok": True}}}))
+    assert svc.night_state()["state"] == "verified"
+
+
+def test_a_stock_missing_from_the_days_directory_is_unknown_and_the_ranking_runs_again(tmp_path, keys, small, monkeypatch):
+    """Found in review: a ticker change mid-week read as 'did not trade' ($0, its price unchanged) until the weekly
+    re-rank. The directory is checked once a trade date: a stock gone from it is not asked (unknown, not $0) and the
+    ranking runs again that night."""
+    from moneyflow.usmarket.sources import reference
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    real = reference.directory
+
+    async def without(session):
+        a, b = await real(session)
+        return "".join(x for x in a.splitlines(True) if not x.startswith("S005|")), b
+    monkeypatch.setattr(reference, "directory", without)
+    host.t += 86400                                                     # (the next trade date: checked again)
+    asyncio.run(svc._job_listing(host.t))
+    assert "S005" in svc.quarantine and svc.universe.get("stale") and svc._due_universe(host.t)

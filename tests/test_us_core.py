@@ -698,3 +698,26 @@ def test_a_session_aggregated_compact_reads_as_before():
     assert a.stock_net["AA"] == pytest.approx(79 * 2e4) and a.stock_prev.get("BB") == 5.0 and "CC" not in a.stock_prev
     assert a.stock_cum.get("CC") is None and sorted(a.stock_prev.values()) == [5.0, 10.0]
     assert a.idx[g][66] == pytest.approx((10.66 / 10.0 + 1.0) / 2, rel=1e-6)   # (BB unchanged: its close carried)
+
+
+
+# ── round 23: the low findings ────────────────────────────────────────────────────────────────────────
+def test_a_csv_cell_never_starts_a_formula():
+    """Found in review: group names from Wikipedia's tables went into CSV unchanged ('=HYPERLINK(...)' would run in a
+    spreadsheet)."""
+    from moneyflow.usmarket import api
+    out = api.to_csv([{"name": "=HYPERLINK(\"http://x\",\"y\")", "gross_usd": 1.5}, {"name": "-1+2", "gross_usd": -2.0}])
+    assert "'=HYPERLINK" in out and "'-1+2" in out and ",-2.0" in out          # (numbers stay numbers)
+
+
+def test_bad_us_market_values_are_config_errors_not_crashes():
+    """Found in review: `us_market = true` crashed config loading (a TypeError, the map did not start), enabled =
+    "false" turned the view on, history_sessions 20 broke 1M."""
+    from moneyflow import usmarket
+    from moneyflow.usmarket import config as uscfg
+    assert "table" in uscfg.check({"us_market": True})
+    assert "enabled" in uscfg.check({"us_market": {"enabled": "false"}}) and not usmarket.enabled({"us_market": {"enabled": "false"}})
+    assert "classification" in uscfg.check({"us_market": {"classification": [["peers"]]}})
+    assert "contact" in uscfg.check({"us_market": {"contact": 123}})
+    assert "22..60" in uscfg.check({"us_market": {"history_sessions": 20}})
+    assert uscfg.check({"us_market": {"enabled": True}}) is None and usmarket.enabled({"us_market": {"enabled": True}})

@@ -667,7 +667,8 @@
         const m = sn.market || {}, e = (sn.edges || [])[0], nm = Object.fromEntries((sn.groups || []).map((g) => [g.id, g.name]));
         body.innerHTML = `${esc(sn.window.label)}<br>$${(m.gross_usd / 1e9).toFixed(1)}B traded, net <span class="${cls(m.net_usd)}">${fmtUsd(m.net_usd)}</span>` +
           (e ? `<br>Strongest rotation: ${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}${e.flow_confirmed ? "" : " (price only)"}` : "") +
-          `<br><a href="#/us">Open the US stocks view →</a>`;
+          `<br><a href="#/us">Open the US stocks view →</a>` +
+          ((sn.notices || []).length ? `<div class="muted" style="font-size:11px;margin-top:4px">${esc(sn.notices.join(" · "))}</div>` : "");
       }
     } catch { /* the view's API is off */ }
     usCardTimer = setTimeout(usCard, 60000);

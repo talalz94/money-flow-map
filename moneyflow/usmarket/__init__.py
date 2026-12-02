@@ -12,7 +12,8 @@ CONTRACT_ID = "moneyflow.us/1"
 
 def enabled(cfg: dict) -> bool:
     """The kill switch: `[us_market] enabled` (off by default)."""
-    return bool((cfg.get("us_market") or {}).get("enabled", False))
+    u = cfg.get("us_market")
+    return isinstance(u, dict) and u.get("enabled") is True     # (only a real true: a string "false" is not on)
 
 
 def create(engine):

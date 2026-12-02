@@ -7,6 +7,8 @@
   "required": ["schema", "gen", "generated_at", "tf", "level", "parent", "session", "lane", "window", "freshness", "market", "notices"],
   "properties": {
     "schema": {"const": "moneyflow.us/1"},
+    "rows_total": {"type": "integer", "description": "the rows before `limit` cut them"},
+    "truncated": {"type": "boolean", "description": "true when `limit` cut the rows (groups/{id}/stocks: 100 unless asked)"},
     "gen": {"type": "integer", "description": "the data's generation: it changes when the figures do"},
     "generated_at": {"type": "string"},
     "tf": {"enum": ["today", "1h", "1w", "1m"], "description": "1w and 1m add whole regular sessions (the last 7 / 30 days, rolling)"},
@@ -99,6 +101,13 @@
       "required": ["schema", "tf", "level", "by", "top", "bottom"], "properties": {
       "schema": {"const": "moneyflow.us/1"}, "tf": {"type": "string"}, "level": {"type": "string"},
       "by": {"enum": ["flow_z", "net", "rvol", "z"]}, "window": {"type": "object"},
-      "top": {"type": "array", "items": {"type": "object"}}, "bottom": {"type": "array", "items": {"type": "object"}}}}
+      "top": {"type": "array", "items": {"type": "object"}}, "bottom": {"type": "array", "items": {"type": "object"}}}},
+    "group_response": {"type": "object", "required": ["schema", "gen", "tf", "lane", "window", "group", "notices"], "properties": {"group": {"$ref": "#/$defs/group"}, "notices": {"type": "array", "items": {"type": "string"}}}},
+    "stock_response": {"type": "object", "required": ["schema", "gen", "tf", "lane", "window", "stock", "notices"], "properties": {"stock": {"$ref": "#/$defs/stock"}, "notices": {"type": "array", "items": {"type": "string"}}}},
+    "history_response": {"type": "object", "required": ["schema", "id", "res", "columns", "points", "notices"], "properties": {"res": {"enum": ["1d", "5m"]}, "columns": {"type": "array", "items": {"type": "string"}, "description": "1d: t, index, gross_usd, net_usd, confirmed; 5m adds band_lo, band_hi (p10, p90 of the past sessions at the same clock)"}, "points": {"type": "array", "items": {"type": "array"}}}},
+    "search_response": {"type": "object", "required": ["schema", "q", "results", "notices"], "properties": {"results": {"type": "array", "items": {"type": "object", "required": ["kind", "id"], "properties": {"kind": {"enum": ["stock", "group"]}}}}}},
+    "status_response": {"type": "object", "required": ["schema", "state", "detail", "active", "taxonomy", "backfill", "budget", "errors"], "properties": {"state": {"enum": ["idle", "warming", "ready", "failed"]}, "taxonomy": {"type": "object", "properties": {"contact": {"type": "boolean"}}}}},
+    "error_response": {"type": "object", "required": ["error"], "properties": {"error": {"type": "object", "required": ["code", "message"], "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "retry_after_s": {"type": ["number", "null"]}}}}},
+    "stream_message": {"description": "SSE: an event named after its topic (data: the topic's payload), `unavailable` (data: {code, message}) or `not_found`; WebSocket: {type: hello|subscribed|unsubscribed|unavailable|error|<topic>, sub, gen, data | error}", "type": "object", "required": ["type"], "properties": {"type": {"type": "string"}, "sub": {"type": "string"}, "error": {"type": "object", "required": ["code", "message"]}}}
   }
 }

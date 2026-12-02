@@ -466,7 +466,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   while it runs (reading it would start it), else a link.
 - **The night session** (from 7 Dec): its NIGHT chip stays off, and the API says `unverified`, until the
   probe has shown that this plan's data carries the night's prints (after the first nights: Alpaca's pages
-  disagree); the night is never marked live from a feed that does not cover it.
+  disagree; the probe's `checks.night`, then `verified`); the night is never marked live from a feed that does
+  not cover it. The night's own lane and chip are a later step, once a probe after the launch has verified it.
 - **Sector ETF activity (trading, not fund flow)**, below the market's sectors (TODAY and 1H): XLK, XLF, XLV,
   XLE, XLP, XLI, XLY, XLU, XLC, XLB, XLRE, SMH, KRE, XBI, IGV, XOP, XRT and GDX read as the stocks are (dollars,
   net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
@@ -942,7 +943,9 @@ The US stocks view adds three events, sent only to targets that list them (confi
 `moneyflow.webhook/1` with `data_schema: moneyflow.us/1`): `us_rotation_change` (the strongest flow-confirmed
 sector arrow of weight 1 or more changes; at most every 15 minutes), `us_extreme_flow` (a sector or industry at
 |flow z| 3 or more with rvol 2 or more; once a group a day) and `us_session_summary` (16:25 New York: the
-market, the three strongest in and out, the arrows).
+market, the three strongest in and out, the arrows). A target that names one starts the view's confirmed lane
+with the map, so the events come in a run nobody opens the tab or the API in. A rotation change inside the 15
+minutes is sent once they are up if it lasts; each event carries its notices.
 
 **The US stocks view's API** (when it is on; `moneyflow.us/1`, schema at `/api/v1/us/schema`, frozen: v1
 changes are additive only; GET and a WebSocket, so the token, the Host allow-list and CORS apply as above):
@@ -953,9 +956,9 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 | `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
 | `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
 | `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
-| `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks · one stock |
+| `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks (100 unless `limit=`, at most 500; `rows_total` and `truncated` say when the list is cut) · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
-| `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]` |
+| `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]`, and for 5m `band_lo, band_hi` too (the past sessions' p10 and p90 at the same clock; `columns` names them) |
 | `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds) |
 | `GET /api/v1/us/search?q=&limit=` | stocks (by symbol and name) and groups (by name), each with its path |
 | `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason; an unknown id: 404 before the stream (a group gone mid-stream: a `not_found` event, then the end) |
@@ -2639,6 +2642,25 @@ harness at full size (1,500 stocks of a 5,000-symbol directory, 22 sessions, 298
   tooltip and text are readable; the tooltip stays inside the map; a deep link to a group that is gone says so; the
   sparkline follows the lane and the theme; tile labels keep their contrast on the strongest tiles.
 - **Tests: 533 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: round 23's review, its low findings (3 Dec 2026).**
+- CSV (`format=csv`, the export file): a cell starting with `= + - @` (or a tab or a return) gets a leading
+  apostrophe, so a spreadsheet never runs a group name from Wikipedia's tables as a formula.
+- A webhook target naming a US event starts the view with the map (a webhook-only run sent none); the night's
+  state reads the probe's own check (it read a key the probe never writes); `/search` and the map's US card carry
+  the notices; `/status`'s errors name no local paths (an OSError named its file, the account's name in it);
+  rows cut to `fields` keep what the schema requires, a cut list says so (`rows_total`, `truncated`), and the
+  schema describes the other answers (`$defs`: groups, stocks, history, search, status, errors, the streams).
+- The symbol directory is checked once a trade date: a stock gone from it (a ticker change, a delisting) is not
+  asked any more (unknown, not "did not trade" at $0 until the weekly re-rank) and the ranking runs again that
+  night outside the US day session.
+- `[us_market]`: a wrong type is a config error (it crashed the start, or `enabled = "false"` turned the view
+  on), and `history_sessions` is 22 at least (fewer broke 1M).
+- Not changed: σ5's level and time-of-day profile stay the fallback (each stock's daily σ over sqrt 78, the
+  generic U shape; flat outside the regular session): the history's stored nets were measured with them, and a
+  learned σ for today alone would set today's flow against baselines measured another way. The bucket in progress
+  is scaled to its minutes now. Learning both together (history measured again) is a later step.
+- **Tests: 537 pass** (and 1 skipped on a clean copy).
 
 ---
 

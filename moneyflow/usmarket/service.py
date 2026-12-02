@@ -63,6 +63,18 @@ EXPORT_SCHEMA = "moneyflow.us.export/1"
 EXPORT_COLUMNS = ("date", "id", "name", "level", "parent", "members", "gross_usd", "net_usd", "phi", "ret_pct")
 
 
+def _no_paths(text: str, *folders) -> str:
+    """An error's text without local paths (an OSError names its file, and the account's name is in the path): the
+    data and home folders named so, a quoted path cut to its file name."""
+    import re
+    for f, name in folders:
+        if f:
+            for v in {str(f), str(f).replace(chr(92), "/"), str(f).replace("/", chr(92))}:
+                text = text.replace(v, name)
+    text = re.sub(r"'[^']*[/\\]([^'/\\]*)'", r"'\1'", text)
+    return re.sub(r'"[^"]*[/\\]([^"/\\]*)"', r'"\1"', text)
+
+
 class NotReady(Exception):
     """A read the module cannot answer yet (the API's 503 "warming up")."""
 
@@ -241,6 +253,7 @@ class UsMarketService:
         self.counters = {"requests": 0}
         self.etf = ETF.EtfLayer(self.base)     # the sector funds' own book and history (never in the stock groups)
         self.webhooks = None                    # the map's Webhooks (server.py), when it has targets
+        self._listing_for, self._listing_tried = None, -1e18
         self._hook_state: dict = {"rotation": None, "extreme": set(), "summary": None, "day": None}
 
     # ── availability and activation ──────────────────────────────────────────────────────────────
@@ -296,7 +309,9 @@ class UsMarketService:
                 pass
 
     def _err(self, what: str, e: Exception) -> None:
-        msg = self.host.keys.redact(f"{what}: {type(e).__name__}: {e}")[:240]
+        import os                           # (/status answers any origin: no local paths in it)
+        msg = _no_paths(self.host.keys.redact(f"{what}: {type(e).__name__}: {e}"),
+                        (self.base, "<data>"), (self.host.data_dir, "<data>"), (os.path.expanduser("~"), "~"))[:240]
         self.errors.append({"at": _iso(self.host.now()), "error": msg})
         log.warning("US view %s", msg)
 
@@ -341,6 +356,8 @@ class UsMarketService:
                 await self._setup()
             await self._ensure_book(sessions.current_trade_date(now))
             if await self._job_splits(now):
+                return True
+            if self.book.date == sessions.current_trade_date(now) and await self._job_listing(now):
                 return True
             if self._tables_stale:
                 await self._job_tables()
@@ -548,7 +565,32 @@ class UsMarketService:
         if self.taxonomy.get("fetched_ts") == now:
             self.tree = None                        # (re-grouped next round: the same stocks keep today's book)
 
+    async def _job_listing(self, now: float) -> bool:
+        """Once a trade date: the symbol directory (2 small files) against the universe. A stock missing from it (a
+        ticker change, a delisting) is not asked any more (its buckets unknown, not 'did not trade' at $0) and the
+        ranking is asked again outside the US day session (the new ticker joins then)."""
+        td = sessions.current_trade_date(now).isoformat()
+        if self._listing_for == td or now - self._listing_tried < self.RETRY_FIRST_S:
+            return False
+        self._listing_tried = now
+        try:
+            listed = {c["symbol"] for c in U.parse(*await reference.directory(self.host.session))}
+        except Exception as e:  # noqa: BLE001 - tried again in 10 minutes
+            self._err("symbol directory", e)
+            return True
+        self._listing_for = td
+        gone = [s for s in self.symbols if s not in listed]
+        if gone and len(gone) < 0.1 * max(1, len(self.symbols)):       # (a broken file is not 150 delistings)
+            for s in gone:
+                self.quarantine[s] = f"not listed on {td}"
+            self.universe = {**(self.universe or {}), "stale": True}
+            self._err("symbol directory", RuntimeError(f"not listed today: {', '.join(gone[:10])}"
+                                                       f"{' and more' if len(gone) > 10 else ''} (the ranking again tonight)"))
+        return True
+
     def _due_universe(self, now: float) -> bool:
+        if (self.universe or {}).get("stale"):
+            return True
         return self._due(self.universe, "ranked_ts", now)
 
     async def _job_universe(self, now: float) -> None:
@@ -1548,6 +1590,15 @@ class UsMarketService:
     HOOK_ROTATION_S = 15 * 60
     HOOK_SUMMARY_AT = (16, 25)                  # New York: the session's summary (the auction confirmed)
 
+    US_EVENTS = ("us_rotation_change", "us_extreme_flow", "us_session_summary")
+
+    def attach_webhooks(self, wh) -> None:
+        """The map's Webhooks: a target that names a US event starts the view (its confirmed lane) with the map, so
+        its events come in a run nobody opens the tab or the API in."""
+        self.webhooks = wh
+        if wh is not None and any(wh.wants(e) for e in self.US_EVENTS) and self.s["activate"] != "off":
+            self.activate()
+
     async def _webhook_events(self, now: float) -> int:
         """us_rotation_change (the strongest flow-confirmed sector arrow of weight 1 or more changes; at most every
         15 minutes), us_extreme_flow (|flow z| >= 3 and rvol >= 2 at sector or industry level; once a group a day),
@@ -1646,7 +1697,7 @@ class UsMarketService:
                 w.writeheader()
             for a in sorted(new, key=lambda a: a.date):
                 for row in self._day_rows(a, tree):
-                    w.writerow(row)
+                    w.writerow({k: store.csv_cell(v) for k, v in row.items()})
                 have.add(a.date.isoformat())
         man["sessions"] = sorted(have)
         store.write_json(d / "manifest.json", man)
@@ -1735,15 +1786,15 @@ class UsMarketService:
                             "path": [t.ids[a] for a in t.anc[x]], "approx": bool((self.cls.get(s) or {}).get("approx"))})
             else:
                 out.append({"kind": "group", "id": t.ids[x], "name": t.name[x], "level": t.level[x], "path": path_of(x)})
-        return {"schema": CONTRACT_ID, "q": q, "results": out}
+        return {"schema": CONTRACT_ID, "q": q, "results": out, "notices": self.notices()}
 
     def night_state(self) -> dict:
         """The night session's lane: off until the probe (python -m moneyflow.usmarket probe, after 23/5's first
         night) has shown this plan's data carries night prints; never marked live from a feed that does not."""
         cap = store.read_json(self.base / "capabilities.json") or {}
-        night = cap.get("night") or {}
+        night = (cap.get("checks") or {}).get("night") or cap.get("night") or {}     # (the probe's checks.night)
         first = clock.US_23X5_FIRST_TRADE_DATE.isoformat() if clock.US_23X5_FIRST_TRADE_DATE else None
-        verified = bool(night.get("verified"))
+        verified = bool(night.get("checked") and night.get("ok"))
         return {"state": "off" if self.s.get("night") == "off" else ("verified" if verified else "unverified"),
                 "first_trade_date": first, "checked": night.get("checked")}
 
@@ -2127,6 +2178,7 @@ class UsMarketService:
                   "rvol": lambda r: -(r.get("rvol") or 0), "z": lambda r: -abs(r.get("z") or 0)}.get(sort or "",
                                                                                                     lambda r: -(r.get("gross_usd") or 0))
         rows.sort(key=key_fn)
+        total = len(rows)
         if limit:
             rows = rows[:limit]
         out = {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "level": level,
@@ -2145,7 +2197,7 @@ class UsMarketService:
                **({"etf_activity": {"title": ETF.TITLE, "rows": er}} if (
                    level == "sector" and p == 0 and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
                "edges": edge_list, "no_edge": no_edge, "edges_basis": basis,
-               ("stocks" if level == "stock" else "groups"): rows,
+               ("stocks" if level == "stock" else "groups"): rows, "rows_total": total, "truncated": len(rows) < total,
                "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
                           "live": "IEX 1-min bars ÷ each stock's learned IEX share; the newest 16-21 min only"},
                "notices": self.notices()}

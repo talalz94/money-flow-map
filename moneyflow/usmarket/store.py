@@ -25,6 +25,14 @@ class Corrupt(Exception):
     pass
 
 
+def csv_cell(v):
+    """A CSV cell that a spreadsheet will not run: text starting with = + - @ (or a tab or a return) gets a leading
+    apostrophe (a group name from Wikipedia's tables is written as it came)."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 def us_dir(data_dir: Path) -> Path:
     d = Path(data_dir) / "cache" / "us"
     (d / "days").mkdir(parents=True, exist_ok=True)

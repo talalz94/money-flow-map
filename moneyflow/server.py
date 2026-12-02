@@ -477,7 +477,7 @@ def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
         try:
             from .usmarket import api as us_api
             us_api.add_routes(app, us, idle, cors)
-            us.webhooks = hub.webhooks              # (its events go to the targets that name them)
+            us.attach_webhooks(hub.webhooks)        # (its events go to the targets that name them)
         except Exception as e:  # noqa: BLE001 - the map's API runs without it
             log.warning("US stocks view's API not added: %s", e)
     app.router.add_route("OPTIONS", "/api/{tail:.*}", index_api)

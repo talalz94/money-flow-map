@@ -33,7 +33,7 @@ from pathlib import Path
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from .. import jsonutil
-from . import CONTRACT_ID
+from . import CONTRACT_ID, store
 from .service import CORE_FIELDS, EXPORT_COLUMNS, NotReady
 from .tree import MARKET
 
@@ -90,7 +90,8 @@ def trim(obj: dict, fields) -> dict:
     """The payload with its rows cut to `fields` (core, full or a list; ids always kept)."""
     if not fields or fields == "full":
         return obj
-    keep = set(CORE_FIELDS) if fields == "core" else set(fields) | {"id", "symbol"}
+    # (what the schema requires of a row stays: a row cut to its id failed the schema it was served with)
+    keep = (set(CORE_FIELDS) if fields == "core" else set(fields)) | {"id", "symbol", "name", "level", "gross_usd", "net_usd"}
 
     def cut(r):
         return {k: v for k, v in r.items() if k in keep} if isinstance(r, dict) else r
@@ -119,7 +120,7 @@ def to_csv(rows: list[dict], columns=None) -> str:
     w = csv.DictWriter(buf, fieldnames=list(columns), extrasaction="ignore", lineterminator="\n")
     w.writeheader()
     for r in rows:
-        w.writerow({k: r.get(k) for k in columns})
+        w.writerow({k: store.csv_cell(r.get(k)) for k in columns})
     return buf.getvalue()
 
 
