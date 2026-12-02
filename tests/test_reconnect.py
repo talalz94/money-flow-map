@@ -4175,7 +4175,11 @@ def test_a_copy_finnhub_refuses_from_its_start_has_its_dollar_filled_from_yahoos
     monkeypatch.setattr(pollers, "yahoo_chart", chart)
     klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
     monkeypatch.setattr(bn, "fetch_klines", klines)
-    asyncio.run(eng.seed_history())
+
+    async def start():                                     # (the legs' pricing: a task after the download)
+        await eng.seed_history()
+        await eng._fx_start_task
+    asyncio.run(start())
     assert all(leg.price == leg.price for leg in legs) and len(asked) == len(legs) - 1  # priced at the start
     assert legs[0].symbol.split(":")[1].replace("_", "") + "=X" not in [a[0] for a in asked]
     assert eng._feed_expected("finnhub")
@@ -4203,7 +4207,12 @@ def test_yahoos_fx_quotes_are_not_asked_at_a_start_over_fxs_shut_hours(cfg, keys
     monkeypatch.setattr(pollers, "yahoo_chart", chart)
     klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
     monkeypatch.setattr(bn, "fetch_klines", klines)
-    asyncio.run(eng.seed_history())
+    eng.FX_START_GRACE_S = 0.0
+
+    async def start():
+        await eng.seed_history()
+        await eng._fx_start_task
+    asyncio.run(start())
     assert asked == [] and all(leg.price != leg.price for leg in legs)
 
 
@@ -4235,3 +4244,153 @@ def test_an_fx_refill_after_the_feed_came_back_leaves_its_live_minutes(cfg, keys
     asyncio.run(asyncio.wait_for(eng._backfill("the feeds are back"), timeout=10))
     assert all(leg.g1.get(late) == 9.99 for leg in legs)                             # the gap: from Yahoo
     assert all(leg.g1.get(back) in (1.08, 1.25) and leg.g1.is_live(back) for leg in legs)   # the live minute kept
+
+
+
+# ── round 21: REST refused and the ETFs' own stream; the FX legs' pricing at a start ─────────────────
+def test_with_rest_refused_only_the_etfs_own_stream_tells_of_them(keys):
+    """Alpaca's REST refusing the keys the stream accepts, the fallback stands by. Its round counted the
+    newest message of any stream (Binance's, Finnhub's) as the ETFs heard: with their own stream down,
+    refused (406) or stalled, their last print was carried into every minute of it, flagged live, never
+    back-filled, and so cached. Only their own stream tells of them then: alive (connected, heard within
+    a minute, as the REST path asks after that) as before, else its own newest message."""
+    from moneyflow.connectors.alpaca import AlpacaFallback, AlpacaStream
+    from moneyflow.connectors.base import STANDBY, Health
+    ctx = ctx_for(None)
+    ctx.keys = keys
+    st = AlpacaStream(ctx, {})
+    fb = AlpacaFallback(ctx, {}, st)
+    other = types.SimpleNamespace(health=Health("binance_spot", "stream", "x"))
+    ctx.engine.connectors = {"alpaca": st, "alpaca_rest": fb, "binance_spot": other}
+    now = 1795528800.0
+    other.health.last_msg = now - 1                        # Binance heard a second ago
+    st.rest_refused = True
+    st.health.state, st.ws, st.health.last_msg = "reconnecting", None, now - 600       # dropped 10 minutes ago
+    assert fb.heard(STANDBY, now) == now - 600
+    st.health.last_msg = None
+    assert fb.heard(STANDBY, now) is None                  # never heard: nothing
+    st.health.state, st.ws, st.health.last_msg = "connected", object(), now - 30       # alive: as before
+    assert fb.heard(STANDBY, now) == now - 1
+    st.health.last_msg = now - 120                         # connected but silent two minutes: stalled
+    assert fb.heard(STANDBY, now) == now - 120
+    st.rest_refused = False                                # REST fine: as before
+    assert fb.heard(STANDBY, now) == now - 1 and fb.heard(None, now) == now
+
+
+def test_with_rest_refused_the_etfs_gaps_are_refilled_from_yahoo_every_5_minutes(cfg, keys, monkeypatch, tmp_path):
+    """Their own stream down with REST refusing the keys, every minute of the ETFs is a gap, refilled from
+    Yahoo's chart (two requests an ETF): asked each minute, 20 requests a minute. At most every 5 minutes,
+    as the FX legs' (REST fine: the back-off as before)."""
+    from moneyflow.connectors import pollers
+    t0 = 1795528800.0
+    eng, clk = _gap_engine(cfg, keys, t0, tmp_path)
+    eng.cfg = dict(eng.cfg, connectors=dict(eng.cfg["connectors"], yahoo={"enabled": True}))
+    alp = types.SimpleNamespace(available=lambda: (True, ""), cfg={}, rest_refused=True, auth_failed=False)
+    eng.connectors["alpaca"] = alp
+    spy = eng.instruments["alpaca:SPY"]
+    spy.holes = {"g1": t0 - 600, "g5": t0 - 600}
+    wanted = []
+    eng.want_backfill = lambda why: wanted.append(why)
+    eng._etf_refilled = t0 - 60                            # refilled a minute ago
+    assert eng._refill_due(eng.holes()) == t0 - 60 + eng.FX_REFILL_S
+    eng.check_holes()
+    assert wanted == []                                    # not yet
+    eng._etf_refilled = t0 - eng.FX_REFILL_S
+    eng.check_holes()
+    assert wanted == ["network outage"]                    # due
+    alp.rest_refused = False
+    assert eng._refill_due(eng.holes()) is None            # REST fine: the back-off as before
+
+    async def chart(session, symbol, interval="5m", rng="60d", now=None):
+        return [(t0 - 600, 600.0)]
+    monkeypatch.setattr(pollers, "yahoo_chart", chart)
+    alp.rest_refused = True
+    clk.set_fixed(t0 + 30)
+    asyncio.run(eng.seed_history(incremental=True, state={"ok": [], "errors": [], "failed": [], "done": 0},
+                                 only={"alpaca:SPY"}))
+    assert eng._etf_refilled == t0 + 30                    # a refill from Yahoo: the cadence from now
+
+
+@pytest.mark.parametrize("with_key", [True, False])
+def test_the_legs_are_priced_from_yahoo_at_a_start_only_with_a_finnhub_key(with_key, cfg, keys, monkeypatch, tmp_path):
+    """Without a Finnhub key the legs never tick: priced once from Yahoo at the start, they were carried all
+    run, the dollar's grids a flat line (231 of 235 minutes wrong in the review's run, 1H +0.00%, z 0, stale
+    instead of warming up). Only with the key; without one they keep no price (the dollar: ICE's)."""
+    from conftest import ny_ts
+    from moneyflow.connectors import pollers
+    t0 = ny_ts(2026, 11, 24, 10, 0)
+    eng, clk, fh, usd, legs = _fx_engine(cfg, keys, t0, tmp_path)
+    fh.available = (lambda: (True, "")) if with_key else (lambda: (False, "no FINNHUB_KEY"))
+    eng.FX_START_GRACE_S = 0.0
+    asked = []
+    monkeypatch.setattr(pollers, "yahoo_fx", _yahoo_fx(0.0, asked))
+    asyncio.run(eng._fx_start(usd))
+    if with_key:
+        assert len(asked) == len(legs) and all(leg.price == leg.price for leg in legs)
+    else:
+        assert asked == [] and all(leg.price != leg.price for leg in legs)
+
+
+@pytest.mark.parametrize("case", ["ticked", "silent", "refused"])
+def test_the_legs_pricing_at_a_start_waits_for_finnhub_and_does_not_hold_the_download_back(
+        case, cfg, keys, monkeypatch, tmp_path):
+    """Inside the start's download, six requests in a row (8 of Yahoo's instead of 2 at every start, even
+    with Finnhub working) held "history ready" back, the stablecoin anchor, the stock screen and the
+    back-fill with it: up to minutes with Yahoo slow. A task after the download now: Finnhub's first ticks
+    in the grace price the legs (nothing asked); legs still without a price then are asked all at once;
+    with Finnhub refusing this copy at once."""
+    from conftest import ny_ts
+    from moneyflow.connectors import binance as bn, pollers
+    t0 = ny_ts(2026, 11, 24, 10, 0)
+    eng, clk, fh, usd, legs = _fx_engine(cfg, keys, t0, tmp_path)
+    eng.FX_START_GRACE_S = 0.2
+    if case == "refused":
+        fh.refused_until = t0 + 86400
+    asked, live, peak = [], [0], [0]
+    release = {"ev": None}
+
+    async def fx(session, symbol, interval, start, now):
+        asked.append(symbol)
+        live[0] += 1
+        peak[0] = max(peak[0], live[0])
+        await release["ev"].wait()                         # (slow Yahoo: answers only when released)
+        live[0] -= 1
+        return [(k * 60, 1.1) for k in range(int(start // 60), int(now // 60))]
+    monkeypatch.setattr(pollers, "yahoo_fx", fx)
+
+    async def chart(session, symbol, interval="5m", rng="60d", now=None):
+        return [] if symbol != "DX-Y.NYB" else [(t0 - 900, 100.0)]
+    monkeypatch.setattr(pollers, "yahoo_chart", chart)
+    klines, _ = _exchange(lambda t: 100.0, fail=lambda: False)
+    monkeypatch.setattr(bn, "fetch_klines", klines)
+    eng.save_cache = lambda insts=None: None              # (the start's cache save: seconds, not tested here)
+
+    async def start():
+        release["ev"] = asyncio.Event()
+        if case == "ticked":                               # Finnhub's first ticks within the grace
+            eng.FX_START_GRACE_S = 1.0
+            task = asyncio.ensure_future(eng._fx_start(usd))
+            await asyncio.sleep(0.05)
+            for leg in legs:
+                leg.on_price(1.2, t0, t0)
+            release["ev"].set()
+            await asyncio.wait_for(task, timeout=30)
+            return
+        if case == "refused":
+            eng.FX_START_GRACE_S = 60.0                    # (asked at once: not after the grace)
+        await asyncio.wait_for(eng.seed_history(), timeout=60)      # not held back by Yahoo's FX quotes (held
+        # back, it never ends: the stand-in Yahoo answers only when released below)
+        assert eng.seed_state["state"] == "done" and eng._fx_start_task is not None
+        for _ in range(2000):                              # (silent: after the grace; refused: at once)
+            if len(asked) == len(legs):
+                break
+            await asyncio.sleep(0.01)
+        assert len(asked) == len(legs) and peak[0] == len(legs)     # every leg asked, all at once
+        release["ev"].set()
+        await asyncio.wait_for(eng._fx_start_task, timeout=30)
+    asyncio.run(start())
+    if case == "ticked":
+        assert asked == []
+    else:
+        assert len(asked) == len(legs) and peak[0] == len(legs)     # every leg at once
+        assert all(leg.price == leg.price for leg in legs)

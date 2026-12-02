@@ -60,6 +60,21 @@ FLOW_STATUSES = ("live", "delayed", "closed")
 # trades: measured 24 Nov 2026, IEF went 150 s without one at 11:30 New York. Their price is
 # still the latest real trade, and its true age is always shown.
 SOURCE_STALE_S = {"alpaca": 600.0}
+
+
+def _seed_fx(leg, rows1: list, start: float) -> bool:
+    """An FX leg's steps from Yahoo's 1-minute bars of its pair, from `start`: the 1-minute grid, and the
+    5-minute closes from them (whole steps only). False: none came."""
+    if not rows1:
+        return False
+    end5 = int((rows1[-1][0] + 60) // 300) * 300
+    rows5 = sorted({int(t // 300) * 300: c for t, c in rows1 if t < end5}.items())
+    if rows5:
+        leg.seed("g5", rows5, end5, since=start)
+    leg.seed("g1", rows1, rows1[-1][0] + 60, since=start)
+    return True
+
+
 # the sources whose history is downloaded and cached (the cache is loaded for these at the start)
 HISTORY_SOURCES = ("binance_spot", "binance_fut", "alpaca", "hyperliquid")
 # The final save writes this many files at once. Its time goes into closing each file (Windows scans a
@@ -126,6 +141,8 @@ class Engine:
         self._ice_seen = 0.0                        # ...as of that answer
         self._ice_tried = False                     # the last back-fill attempt asked ICE (not Yahoo's FX)
         self._fx_refilled = -math.inf               # the FX legs' last refill from Yahoo's FX quotes
+        self._etf_refilled = -math.inf              # the ETFs' last refill from Yahoo while REST refuses the keys
+        self._fx_start_task = None                  # the FX legs' pricing after the start (_fx_start)
         self._save_lock = threading.Lock()  # one cache save at a time (they run in worker threads)
         self._daily_lock = asyncio.Lock()   # one daily download at a time (the half-hourly check, a pick's)
         self.resumes = 0
@@ -853,6 +870,8 @@ class Engine:
                     await keyless()
                 finally:
                     st["done"] += len(alp_insts)
+                    if only is not None and getattr(conn, "rest_refused", False):
+                        self._etf_refilled = self.clock.now()     # (a refill: at the cadence, _refill_due)
                 return
             try:
                 since5, since1 = min(start_of(i) for i in alp_insts), _on_5min(now - 86400 + 60)
@@ -933,28 +952,7 @@ class Engine:
                 live = None if empty is None else next((k for k in range(empty, last + 1) if g.is_live(k)), None)
                 if live is not None:
                     rows1 = [r for r in rows1 if r[0] < live * 60]
-            if not rows1:
-                return False
-            end5 = int((rows1[-1][0] + 60) // 300) * 300
-            rows5 = sorted({int(t // 300) * 300: c for t, c in rows1 if t < end5}.items())
-            if rows5:
-                leg.seed("g5", rows5, end5, since=start)
-            leg.seed("g1", rows1, rows1[-1][0] + 60, since=start)
-            return True
-
-        async def fx_start(d) -> None:
-            """At the start, each FX leg without a price (their files are not read at a start) takes the last
-            hour of Yahoo's quotes of its pair: its price until Finnhub's first tick. With Finnhub refusing this
-            copy from its start (another program holding the key's one stream), the legs had no price, nothing
-            rolled and nothing asked Yahoo: the dollar kept the start's ICE value all day."""
-            if any(not clock.market_open(d.hours, t) for t in range(int(now) - 3600, int(now), 300)):
-                return                  # (over FX's shut hours: the dollar holds ICE's close there)
-            for leg in d.inputs:
-                if leg.price != leg.price:
-                    try:
-                        await fx_quotes(leg, (int(now // 300) - 12) * 300)
-                    except Exception as e:  # noqa: BLE001 - without it as before: Finnhub's first tick
-                        log.info("history %s: Yahoo FX at the start: %s", leg.key, self.keys.redact(e)[:160])
+            return _seed_fx(leg, rows1, start)
 
         async def yahoo_dxy():
             if not cfgmod.connector_enabled(self.cfg, "yahoo"):
@@ -1005,8 +1003,6 @@ class Engine:
                 except Exception as e:  # noqa: BLE001
                     st["errors"].append(f"yahoo {h.get('symbol')}: {e}"[:200])
                     st["failed"].extend(legs)
-                if only is None:
-                    await fx_start(s.inst)
             st["done"] += 1
 
         # the dollar's own history (ICE via Yahoo): at the start, and in a back-fill whenever one of
@@ -1014,6 +1010,11 @@ class Engine:
         # the next roll, ~20 h)
         dxy = only is None or any(self._dxy_of(self.instruments[k]) is not None for k in only if k in self.instruments)
         await asyncio.gather(*tasks, alpaca_all(), *([yahoo_dxy()] if dxy else []))
+        if startup and cfgmod.connector_enabled(self.cfg, "yahoo") and (
+                self._fx_start_task is None or self._fx_start_task.done()):
+            for s in self.series.values():          # the FX legs' price until Finnhub's first tick: not awaited
+                if s.kind == "dxy" and (s.cfg.get("history") or {}).get("source") == "yahoo":
+                    self._fx_start_task = self._spawn(self._fx_start(s.inst), "fx_start")
         oi = self.connectors.get("binance_oi")
         if oi is not None and not incremental:
             try:
@@ -1982,13 +1983,59 @@ class Engine:
         if back:
             self._feeds_back()
         holes = self.holes()
-        if holes and self._fx_only(holes) and self.clock.now() - self._fx_refilled < self.FX_REFILL_S:
-            return          # only the FX legs' newest minutes, refilled from Yahoo minutes ago: at the cadence
+        due = self._refill_due(holes) if holes else None
+        if due is not None and due > self.clock.now():
+            return          # only gaps Yahoo refills while their feed is down, refilled minutes ago: at the cadence
         if holes and (back or self._backfill_task is None or self._backfill_task.done()):
             self.want_backfill("the feeds are back" if back else "network outage")
 
-    def _fx_only(self, holes: dict) -> bool:
-        return all(k in self.instruments and self._dxy_of(self.instruments[k]) is not None for k in holes)
+    FX_START_GRACE_S = 15.0                 # Finnhub's first ticks price the legs this soon, normally
+
+    async def _fx_start(self, d) -> None:
+        """After the start, each FX leg still without a price (their files are not read at a start) takes the
+        last hour of Yahoo's quotes of its pair, every leg at once: its price until Finnhub's first tick. With
+        Finnhub refusing this copy from its start (another program holding the key's one stream) the legs had
+        no price, nothing rolled and nothing asked Yahoo: the dollar kept the start's ICE value all day. At
+        once then; else after FX_START_GRACE_S (inside the start's download, six requests in a row held
+        "history ready" back, up to minutes with Yahoo slow, at every start). Only with a Finnhub key: without
+        one the legs never tick, and priced once they were carried all run (the dollar's grids a flat line)."""
+        fh = self.connectors.get("finnhub")
+        if fh is None or not fh.available()[0]:
+            return
+        if not getattr(fh, "refused_until", 0.0) > self.clock.now():
+            await asyncio.sleep(self.FX_START_GRACE_S)
+        now = self.clock.now()
+        if any(not clock.market_open(d.hours, t) for t in range(int(now) - 3600, int(now), 300)):
+            return                      # (over FX's shut hours: the dollar holds ICE's close there)
+        start = (int(now // 300) - 12) * 300
+        from .connectors import pollers
+
+        async def one(leg):
+            sym = leg.symbol.split(":")[-1].replace("_", "") + "=X"
+            try:
+                rows1 = await pollers.yahoo_fx(self.ctx.session, sym, "1m", start, now)
+            except Exception as e:  # noqa: BLE001 - without it as before: Finnhub's first tick
+                log.info("history %s: Yahoo FX at the start: %s", leg.key, self.keys.redact(e)[:160])
+                return
+            if leg.price != leg.price:      # (not if it ticked meanwhile)
+                _seed_fx(leg, rows1, start)
+        await asyncio.gather(*(one(leg) for leg in d.inputs if leg.price != leg.price))
+
+    def _refill_due(self, holes: dict) -> float | None:
+        """When every gap is one Yahoo refills while its feed is down (an FX leg, from Yahoo's FX quotes; an
+        ETF while Alpaca's REST refuses the keys, from Yahoo's chart), the next refill's time: FX_REFILL_S
+        after the last of its kind. None: some gap is another's. (An ETF's refill every minute of a dropped
+        stream was 20 Yahoo requests a minute.)"""
+        due = []
+        for k in holes:
+            i = self.instruments.get(k)
+            if i is not None and self._dxy_of(i) is not None:
+                due.append(self._fx_refilled + self.FX_REFILL_S)
+            elif i is not None and i.source == "alpaca" and getattr(self.connectors.get("alpaca"), "rest_refused", False):
+                due.append(self._etf_refilled + self.FX_REFILL_S)
+            else:
+                return None
+        return min(due) if due else None
 
     def _feeds_back(self) -> None:
         for ev in list(self._feed_waiters):
@@ -2106,10 +2153,11 @@ class Engine:
                     # the last answer, about 10 minutes) has their start, not before
                     lag = self._ice_seen - ice
                     wait = min(self.BACKFILL_MAX, max(delay, min(fx) + lag + 60 - self.clock.now()))
-                elif left and self._fx_only(left) and not self._ice_tried:
-                    # only FX legs' newest minutes (Yahoo's quotes a minute late, or the feed still down):
-                    # at the cadence, not on the back-off's 30 s
-                    wait = min(self.BACKFILL_MAX, max(delay, self._fx_refilled + self.FX_REFILL_S - self.clock.now()))
+                elif left and not self._ice_tried and self._refill_due(left) is not None:
+                    # only gaps Yahoo refills while their feed is down (FX legs' newest minutes, Yahoo's quotes
+                    # a minute late or the feed still down; ETFs with REST refused): at the cadence, not on
+                    # the back-off's 30 s
+                    wait = min(self.BACKFILL_MAX, max(delay, self._refill_due(left) - self.clock.now()))
                 st.update(state="retrying", retry_in_s=wait)
                 log.warning("history gap since %s not back-filled yet (%d instruments, e.g. %s): retrying in %.0f s",
                             clock.iso(since), len(left), (st.get("errors") or ["?"])[0][:120], wait)

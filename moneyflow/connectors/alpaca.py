@@ -318,6 +318,17 @@ class AlpacaFallback(PollConnector):
         fetched. None: nothing heard yet."""
         if result != STANDBY:
             return now
+        st = self.stream
+        if getattr(st, "rest_refused", False):
+            # REST refused: nothing asks for the ETFs, so only their own stream tells of them. Alive (connected,
+            # heard within STREAM_QUIET_S, as the REST path asks after that) as far as the network is known up,
+            # below; down, refused (406) or stalled, its own newest message only. Other streams' messages kept a
+            # dropped stream's ETFs heard: their last print carried into every minute of the drop, flagged live,
+            # nothing back-filled, and so cached
+            own = getattr(st.health, "last_msg", None)
+            if not (st.health.state == "connected" and st.ws is not None and own is not None
+                    and now - own <= self.STREAM_QUIET_S):
+                return None if own is None else min(own, now)
         best = None
         for c in getattr(getattr(self.ctx, "engine", None), "connectors", {}).values():
             if getattr(c, "auth_failed", False) or (isinstance(c, PollConnector) and c is not self):
