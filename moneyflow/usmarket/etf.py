@@ -1,0 +1,215 @@
+"""Sector ETF activity: 18 sector and industry funds, read as the stocks are (dollars traded, net buying pressure
+by BVC on 5-minute buckets, return, rvol, flow z), shown beside the groups as "Sector ETF activity (trading, not
+fund flow)": an ETF's trading is not its creations and redemptions. Never added into the stock groups; leveraged
+and inverse funds left out everywhere.
+
+Their bars come in the stocks' own requests (18 more symbols: rarely another page), into a book of their own and
+their own day files (data/cache/us/etf/days/); their history, 1-2 requests a session, after the stocks'. A flat
+tree: each fund a group of its own (so the history tables' same-clock baselines apply unchanged)."""
+from __future__ import annotations
+
+import datetime as dt
+import math
+from pathlib import Path
+
+from . import book as B, bvc, reads, sessions, store, tables, tree as T
+
+ETFS = {"XLK": "Technology", "XLF": "Financials", "XLV": "Health Care", "XLE": "Energy",
+        "XLP": "Consumer Staples", "XLI": "Industrials", "XLY": "Consumer Discretionary", "XLU": "Utilities",
+        "XLC": "Communication Services", "XLB": "Materials", "XLRE": "Real Estate", "SMH": "Semiconductors",
+        "KRE": "Regional Banks", "XBI": "Biotech", "IGV": "Software", "XOP": "Oil & Gas Exploration",
+        "XRT": "Retail", "GDX": "Gold Miners"}
+TITLE = "Sector ETF activity (trading, not fund flow)"
+IEX_SHARE = 0.025                       # the live estimate's IEX share for a fund (the market's prior)
+SIGMA_DAILY = 0.012                     # a fund's typical day before its own history is in
+NAN = float("nan")
+
+
+class EtfLayer:
+    def __init__(self, base: Path):
+        self.symbols = list(ETFS)
+        self.sym_index = {s: i for i, s in enumerate(self.symbols)}
+        codes = [f"e{i:x}" if i < 16 else f"f{i - 16:x}" for i in range(len(self.symbols))]
+        self.tree = T.Tree({T.group_id("sector", c): s for c, s in zip(codes, self.symbols)}, codes)
+        self.group_of = [self.tree.anc[i][1] for i in range(len(self.symbols))]   # each fund's own group
+        self.base = Path(base) / "etf"
+        (self.base / "days").mkdir(parents=True, exist_ok=True)
+        n = len(self.symbols)
+        self.book: B.TodayBook | None = None
+        self.tables: tables.Tables | None = None
+        self.prev_close = [NAN] * n
+        self.anchor_date: dt.date | None = None
+        self.weights = [1.0] * n
+        self.s5 = [SIGMA_DAILY / math.sqrt(78)] * n
+        self.u = bvc.generic_u()
+        self.tail: dict[tuple[int, int], dict] = {}
+        self._past: tuple | None = None
+        self._sig = None                        # (today, the day files' dates and times): rebuilt when it changes
+
+    # ── the book ─────────────────────────────────────────────────────────────────────────────────
+    def ensure_book(self, td: dt.date) -> None:
+        if self.book is not None and self.book.date == td:
+            return
+        bk = B.TodayBook(td, self.tree, len(self.symbols))
+        p = store.day_path(self.base, td)
+        if p.exists():
+            try:
+                head, cols = store.read_day(p)
+                _load(bk, head, cols, self.sym_index)
+            except store.Corrupt:
+                pass
+        self.book, self.tail = bk, {}
+
+    def apply_sip(self, bars: dict, k_lo: int, k_hi: int) -> None:
+        from .service import fill_sip
+        if self.book is None:
+            return
+        mine = {s: b for s, b in bars.items() if s in self.sym_index}
+        fill_sip(self.book, mine, k_lo, k_hi, self.sym_index, self.symbols, self.s5, self.u, set())
+        self.tail = {key: v for key, v in self.tail.items() if key[1] >= k_hi}
+
+    def apply_live(self, bars: dict, m0: int, sigma5_of) -> None:
+        """IEX 1-minute bars: each bucket's IEX dollars over the funds' IEX share (an estimate, replaced by SIP)."""
+        from .. import clock
+        if self.book is None:
+            return
+        touched = set()
+        for sym, bs in bars.items():
+            i = self.sym_index.get(sym)
+            if i is None:
+                continue
+            for b in bs:
+                m = int(clock.parse_iso(b["t"]) // 60)
+                k = (m - m0) // 5
+                if 0 <= k < bvc.DAY_BUCKETS:
+                    self.tail.setdefault((i, k), {})[m] = [b["o"], b["c"], b["v"] * b["vw"]]
+                    touched.add((i, k))
+        for i, k in touched:
+            mins = sorted(self.tail[(i, k)].items())
+            o, c = mins[0][1][0], mins[-1][1][1]
+            self.book.apply(i, k, o, c, sum(v[2] for _, v in mins) / IEX_SHARE, "live",
+                            bvc.sigma5(self.s5[i], 1.0, c))
+
+    def write_day(self, bk: B.TodayBook | None = None) -> None:
+        bk = bk or self.book
+        if bk is None:
+            return
+        from .service import _day_cols
+        store.write_day(self.base, bk.date, self.symbols, _day_cols(bk))
+
+    # ── history ──────────────────────────────────────────────────────────────────────────────────
+    def missing(self, dates: list[dt.date]) -> list[dt.date]:
+        have = set(store.days_on_disk(self.base))
+        return [d for d in dates if d not in have]
+
+    async def backfill_session(self, bars_fn, d: dt.date) -> None:
+        """One regular session of the funds' SIP 5-minute bars into its day file (`bars_fn(symbols, start, end)`)."""
+        import asyncio
+        from .service import _day_cols, _z, fill_sip
+        k0, k1 = bvc.REG_OPEN_K, bvc.regular_close_k(d) + 1
+        bars, bad, failed = await bars_fn(self.symbols, _z(bvc.bucket_start(d, k0)), _z(bvc.bucket_start(d, k1) - 1))
+        if failed:
+            raise OSError(f"{len(failed)} funds failed for {d}")
+
+        def build():
+            bk = B.TodayBook(d, self.tree, len(self.symbols), sums=False)
+            fill_sip(bk, bars, k0, k1, self.sym_index, self.symbols, self.s5, self.u, set(bad))
+            store.write_day(self.base, d, self.symbols, _day_cols(bk))
+        await asyncio.to_thread(build)
+
+    def build_tables(self, today: dt.date, keep: int) -> None:
+        """The funds' history tables (sessions before `today`) and their previous closes."""
+        days = [d for d in store.days_on_disk(self.base) if d < today][-keep:]
+        sig = (today, tuple((d, _mtime(store.day_path(self.base, d))) for d in days))
+        if sig == self._sig:
+            return
+        self._sig = sig
+        aggs, prev, prev_d = [], {}, None
+        for d in days:
+            try:
+                head, cols = store.read_day(store.day_path(self.base, d))
+            except store.Corrupt:
+                continue
+            anchored = prev_d is not None and prev_d == sessions.trading_date_on_or_before(d - dt.timedelta(days=1))
+            aggs.append(tables.aggregate(head, cols, self.tree, self.sym_index, self.weights, dict(prev) if anchored else {}))
+            ck = bvc.regular_close_k(d)
+            closes = {}
+            for j, s in enumerate(head["symbols"]):
+                for k in range(min(ck, head["buckets"] - 1), bvc.REG_OPEN_K - 1, -1):
+                    c = cols["close"][k][j]
+                    if c == c and c > 0:
+                        closes[s] = c
+                        break
+            prev = {**prev, **closes} if anchored else dict(closes)
+            prev_d = d
+        self.tables = tables.Tables(self.tree, aggs)
+        if prev_d is not None:
+            self.prev_close = [prev.get(s, NAN) for s in self.symbols]
+            self.anchor_date = prev_d
+            rets = {s: [] for s in self.symbols}
+            for a in aggs:
+                for s in self.symbols:
+                    px, p0 = a.stock_px.get(s), a.stock_prev.get(s)
+                    if px is not None and p0 and p0 == p0 and p0 > 0 and px[a.close_k] == px[a.close_k]:
+                        rets[s].append(math.log(px[a.close_k] / p0))
+            from .. import stats
+            self.s5 = [(stats.robust_rms(rets[s]) if len(rets[s]) >= 5 else SIGMA_DAILY) / math.sqrt(78)
+                       for s in self.symbols]
+        self._past = None
+
+    # ── reads ────────────────────────────────────────────────────────────────────────────────────
+    def _book_for(self, td: dt.date):
+        """(book, previous closes, tables) for a TODAY / 1H window's trade date (a past one from its day file)."""
+        if self.book is not None and self.book.date == td:
+            want = sessions.trading_date_on_or_before(td - dt.timedelta(days=1))
+            return self.book, (self.prev_close if self.anchor_date == want else [NAN] * len(self.symbols)), self.tables
+        if self._past is not None and self._past[0].date == td:
+            return self._past
+        p = store.day_path(self.base, td)
+        if not p.exists():
+            return None
+        try:
+            head, cols = store.read_day(p)
+        except store.Corrupt:
+            return None
+        bk = B.TodayBook(td, self.tree, len(self.symbols))
+        _load(bk, head, cols, self.sym_index)
+        days = self.tables.days if self.tables is not None else []
+        agg = next((a for a in days if a.date == td), None)
+        prev = [agg.stock_prev.get(s, NAN) for s in self.symbols] if agg else [NAN] * len(self.symbols)
+        self._past = (bk, prev, tables.Tables(self.tree, [a for a in days if a.date < td]))
+        return self._past
+
+    def rows(self, w, lane: str, keep=None) -> list[dict] | None:
+        """The funds' figures over a TODAY / 1H window (None for 1W / 1M, or while its session is not in)."""
+        if w.dates:
+            return None
+        got = self._book_for(w.trade_date)
+        if got is None:
+            return None
+        bk, prev, tbl = got
+        out = []
+        for i, s in enumerate(self.symbols):
+            g = self.group_of[i]
+            r = reads.group_read(bk, g, w.k0, w.k1, prev, self.weights, self.symbols, 0.0, keep=keep, lane=lane)
+            base = {}
+            if tbl is not None and len(tbl) and w.session == "reg":
+                ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
+                base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret)
+            out.append({"id": f"us:etf:{s}", "symbol": s, "name": ETFS[s], "gross_usd": r["gross_usd"],
+                        "net_usd": r["net_usd"], "phi": r["phi"], "est_share": r["est_share"], "ret_pct": r["ret_pct"],
+                        "rvol": base.get("rvol"), "flow_z": base.get("flow_z"), "z": base.get("z"),
+                        "status": "final" if w.pinned else "live_estimate" if r["est_usd"] > 0 else "confirmed"})
+        return out
+
+
+def _mtime(p: Path) -> int | None:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _load(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict) -> None:
+    from .service import _load_day_into
+    _load_day_into(bk, head, cols, sym_index)

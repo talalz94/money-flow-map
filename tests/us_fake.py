@@ -11,6 +11,8 @@ import urllib.parse
 from moneyflow import clock
 
 SYMBOLS = [f"S{i:03d}" for i in range(40)]
+ETF_SYMBOLS = ["XLK", "XLF", "XLV", "XLE", "XLP", "XLI", "XLY", "XLU", "XLC", "XLB", "XLRE", "SMH", "KRE", "XBI", "IGV",
+               "XOP", "XRT", "GDX"]                     # (the sector funds: their own synthetic prices)
 SECTORS = [f"{c:02d}" for c in (10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60)]
 
 
@@ -51,14 +53,18 @@ def wiki_html(key: str) -> str:
     return _table(["Symbol", "Security", "GICS Sector", "GICS Sub-Industry"], rows)
 
 
+def _ix(sym: str) -> int:
+    return SYMBOLS.index(sym) if sym in SYMBOLS else (40 + ETF_SYMBOLS.index(sym) if sym in ETF_SYMBOLS else 7)
+
+
 def price(sym: str, t: float) -> float:
-    i = SYMBOLS.index(sym) if sym in SYMBOLS else 7
+    i = _ix(sym)
     m = t / 300.0
     return 50.0 + i + 2.0 * math.sin(m / 37.0 + i) + 0.4 * math.sin(m / 3.1 + 2 * i)
 
 
 def dollars(sym: str, t: float, step: float) -> float:
-    i = SYMBOLS.index(sym) if sym in SYMBOLS else 7
+    i = _ix(sym)
     return (1.0 + i / 10.0) * 2e5 * (step / 300.0)
 
 
@@ -153,7 +159,7 @@ class FakeSession:
         step = {"1Day": 86400, "5Min": 300, "1Min": 60}[tf]
         out = {}
         for s in syms:
-            if s not in SYMBOLS:
+            if s not in SYMBOLS and s not in ETF_SYMBOLS:
                 continue
             bars = []
             t = (int(start // step) + (0 if start % step == 0 else 1)) * step if tf != "1Day" else start

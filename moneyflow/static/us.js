@@ -33,6 +33,7 @@
     <div class="us-side panel" id="usMarket"></div>
   </div>
   <div class="panel us-tablewrap"><table class="us-table" id="usTable"></table></div>
+  <div class="panel us-tablewrap" id="usEtf" hidden></div>
   <div class="us-notices muted" id="usNotices"></div>`;
   const $ = (id) => document.getElementById(id);
   const canvas = $("usMap"), ctx = canvas.getContext("2d"), tip = $("usTip");
@@ -211,6 +212,15 @@
           `<td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td>${r.delta_share == null ? "—" : fmtPct(r.delta_share * 100, 1)}</td>` +
           `<td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.breadth ? `${r.breadth.adv} / ${r.breadth.dec}` : "—"}</td>` +
           `<td>${(r.top || []).slice(0, 2).map((t) => `${esc(t.symbol)}${t.share_of_net != null ? ` ${(t.share_of_net * 100).toFixed(0)}%` : ""}`).join(", ")}</td></tr>`).join("") + "</tbody>";
+    const ea = d.etf_activity;
+    $("usEtf").hidden = !(ea && ea.rows && ea.rows.length);
+    if (ea && ea.rows) {
+      $("usEtf").innerHTML = `<h3>${esc(ea.title)}</h3><table class="us-table"><thead><tr><th>Fund</th><th>Net $ (est.)</th><th>Flow z</th><th>Dollars</th><th>rvol</th><th>Return</th></tr></thead><tbody>` +
+        ea.rows.slice().sort((a, b) => (b.gross_usd || 0) - (a.gross_usd || 0)).map((r) =>
+          `<tr><td>${esc(r.symbol)} <span class="muted">${esc(r.name)}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td>` +
+          `<td>${fmtUsd(r.gross_usd).replace("+", "")}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td></tr>`).join("") +
+        `</tbody></table><div class="note muted">A fund's trading, not its creations and redemptions; never added into the stock groups.</div>`;
+    }
     $("usNotices").innerHTML = (d.notices || []).map(esc).join(" · ");
     draw();
   }

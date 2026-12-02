@@ -40,6 +40,13 @@
     "no_edge": {"type": "object", "description": "group id -> why it has no arrow: {code, text, ...}",
       "additionalProperties": {"type": "object", "required": ["code", "text"]}},
     "edges_basis": {"enum": ["relative", "absolute", "flow", "none"]},
+    "etf_activity": {"type": "object", "description": "the sector and industry funds' trading (not their creations and redemptions), at the sector level of the market (TODAY and 1H)",
+      "required": ["title", "rows"], "properties": {"title": {"type": "string"},
+      "rows": {"type": "array", "items": {"type": "object", "required": ["id", "symbol", "gross_usd", "net_usd"], "properties": {
+        "id": {"type": "string"}, "symbol": {"type": "string"}, "name": {"type": "string"}, "gross_usd": {"type": "number"},
+        "net_usd": {"type": "number"}, "phi": {"$ref": "#/$defs/num"}, "est_share": {"$ref": "#/$defs/num"},
+        "ret_pct": {"$ref": "#/$defs/num"}, "rvol": {"$ref": "#/$defs/num"}, "flow_z": {"$ref": "#/$defs/num"},
+        "z": {"$ref": "#/$defs/num"}, "status": {"type": "string"}}}}}},
     "method": {"type": "object"},
     "notices": {"type": "array", "items": {"type": "string"}}
   },

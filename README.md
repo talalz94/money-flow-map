@@ -454,6 +454,11 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   RMS ÷ √sessions: an iid approximation, which persistent flow makes understate σ (it says so). rvol
   compares the earlier blocks of as many sessions, each cut at the same clock time on its last (1M: a year
   of daily bars, completed sessions); z divides by the daily returns' RMS × √sessions (1M: a year's).
+- **Sector ETF activity (trading, not fund flow)**, below the market's sectors (TODAY and 1H): XLK, XLF, XLV,
+  XLE, XLP, XLI, XLY, XLU, XLC, XLB, XLRE, SMH, KRE, XBI, IGV, XOP, XRT and GDX read as the stocks are (dollars,
+  net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
+  requests a session). A fund's trading is not its creations and redemptions; never added into the stock
+  groups; leveraged and inverse funds left out.
 - **Rotation arrows** between the boxes of a level (the 11 sectors, or a group's children), as the map draws
   its own (section 3.4's rule, unchanged): from groups that fell against their parent to groups that rose
   against it, each group's move in its own σ (`rel_z`: its return less the parent's, over that excess's
@@ -2412,6 +2417,11 @@ status) and its limits, `fields`, CSV, `/history/{id}`, `/export/{date}`, the da
 `MoneyFlowClient.us` and `examples/us_client.py`; the schema frozen at `moneyflow.us/1`. The example client is
 tested over REST, the WebSocket and the export file, against a real server.
 - **Tests: 489 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2e (2 Dec 2026): sector ETF activity.** 18 funds in a book and day files of their
+own (a flat tree: each its own group, so the same-clock baselines apply unchanged), in the lanes' own requests,
+their history after the stocks'; the panel and `etf_activity` in the market's sector snapshot.
+- **Tests: 492 pass** (and 1 skipped on a clean copy).
 
 ---
 

@@ -721,3 +721,52 @@ def test_the_python_client_and_the_example_over_rest_ws_and_files(tmp_path, keys
         assert ex.files(tmp_path)[0].startswith("2026-12-07 ")
     finally:
         stop()
+
+
+# ── sector ETF activity ──────────────────────────────────────────────────────────────────────────
+def test_sector_etf_activity_beside_the_groups(tmp_path, keys, small):
+    """18 funds read as the stocks are, in the stocks' own requests, with their own history (1-2 requests a
+    session); never inside a stock group; at the market's sector level only."""
+    from moneyflow.usmarket import etf as ETF, store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate("live")
+    run_until_ready(svc)
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "live")
+    jsonschema.validate(snap, US_SCHEMA)
+    ea = snap["etf_activity"]
+    assert ea["title"] == ETF.TITLE and [r["symbol"] for r in ea["rows"]] == list(ETF.ETFS)
+    assert all(r["gross_usd"] > 0 and r["rvol"] is not None and r["flow_z"] is not None for r in ea["rows"])
+    assert any(r["est_share"] > 0 for r in ea["rows"])                     # the live lane's newest minutes
+    assert abs(sum(g["gross_usd"] for g in snap["groups"]) - snap["market"]["gross_usd"]) < 1e-6 * snap["market"]["gross_usd"]
+    stock_ids = {s["symbol"] for s in svc.snapshot("today", "stock", "us:mkt", "reg", "live")["stocks"]}
+    assert not stock_ids & set(ETF.ETFS)
+    assert len(store.days_on_disk(svc.etf.base)) == 9
+    assert "etf_activity" not in svc.snapshot("today", "industry", "us:mkt", "reg", "live")
+    assert "etf_activity" not in svc.snapshot("1w", "sector", "us:mkt", "reg", "live")
+    fund_calls = [u for u in host.session.calls if "symbols=XLK" in u or "%2CXLK" in u or ",XLK" in u]
+    history_only = [u for u in fund_calls if "S000" not in u]
+    assert len(history_only) == 9                                           # one request a session (40-stock test)
+
+
+def test_sector_etfs_before_the_open_read_the_last_session(tmp_path, keys, small):
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 6, 0))
+    svc.activate()
+    run_until_ready(svc)
+    ea = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")["etf_activity"]
+    assert all(r["gross_usd"] > 0 and r["status"] == "final" for r in ea["rows"])
+
+
+def test_the_funds_history_comes_even_when_the_stocks_is_complete(tmp_path, keys, small):
+    """An install whose stocks' history is complete (an upgrade, a restart) still fetches the funds' sessions: the
+    back-fill's later stages start on their own work."""
+    import shutil
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    shutil.rmtree(svc.etf.base / "days")
+    (svc.etf.base / "days").mkdir()
+    host2, svc2 = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 5))
+    svc2.activate()
+    run_until_ready(svc2)
+    assert len(store.days_on_disk(svc2.etf.base)) == 9 and svc2.backfill["state"] == "done"

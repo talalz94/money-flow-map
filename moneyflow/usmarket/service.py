@@ -25,7 +25,8 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 from .. import clock, stats
-from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, labels as LB, reads, rotation, sessions
+from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, etf as ETF, labels as LB, reads, rotation
+from . import sessions
 from . import store, tables, taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
@@ -199,10 +200,12 @@ class UsMarketService:
         self._frames: OrderedDict = OrderedDict()
         self._backfill_task: asyncio.Task | None = None
         self._backfill_after = 0.0
+        self._pending_checked = -1e18
         self.backfill = {"state": "idle", "done": 0, "of": 0, "session": None}
         self._refused_until = 0.0
         self.connector = None                   # (set by create(): its kick() starts a round now)
         self.counters = {"requests": 0}
+        self.etf = ETF.EtfLayer(self.base)     # the sector funds' own book and history (never in the stock groups)
 
     # ── availability and activation ──────────────────────────────────────────────────────────────
     def available(self) -> tuple[bool, str]:
@@ -351,6 +354,14 @@ class UsMarketService:
         if self.backfill["state"] == "waiting":
             waits.append(self._backfill_after - now)
         return max(1.0, min(60.0, min(waits)))
+
+    def _etf_asked(self) -> list[str]:
+        return [s for s in self.etf.symbols if s not in self.quarantine]
+
+    async def _etf_bars(self, symbols: list[str], start: str, end: str):
+        return await A.bars(self.host.session, self.host.keys, [s for s in symbols if s not in self.quarantine],
+                            timeframe="5Min", feed="sip", start=start, end=end, adjustment="split",
+                            gate=self._bars("backfill"), note=self.budget.note_headers)
 
     def _asked(self) -> list[str]:
         """The symbols a request asks for: the universe less those Alpaca refused (a 400 bisected down to them:
@@ -505,6 +516,8 @@ class UsMarketService:
             # from a run that started late, would stand for the session: history fetches its regular session)
             if self.confirmed_k is not None and self.confirmed_k >= bvc.late_end_k(bk.date):
                 await asyncio.to_thread(self._write_day, bk, list(self.symbols))
+                await asyncio.to_thread(self.etf.write_day)
+        await asyncio.to_thread(self.etf.ensure_book, td)
         new = B.TodayBook(td, self.tree, len(self.symbols))
         path = store.day_path(self.base, td)
         if path.exists():
@@ -572,13 +585,21 @@ class UsMarketService:
         todo, n = self._history_todo()
         self.backfill.update(done=n - len(todo), of=n)
         if not todo:
-            self.backfill.update(state="done", session=None)
-            return
+            if self.backfill["state"] == "done" and now - self._pending_checked < 300.0:
+                return                                  # (the later stages checked within 5 minutes)
+            self._pending_checked = now
+            if not self._later_pending():               # the funds' sessions, the extended hours, the priors:
+                self.backfill.update(state="done", session=None)        # their own work, history complete or not
+                return
         if now < self._backfill_after:
             self.backfill["state"] = "waiting"
             return
         self.backfill["state"] = "running"
         self._backfill_task = asyncio.get_running_loop().create_task(self._backfill(), name="us_market history")
+
+    def _later_pending(self) -> bool:
+        """History's later stages with work left: the funds' sessions."""
+        return bool(self.etf.missing(self._history_dates(self.book.date)))
 
     def _stop_backfill(self) -> None:
         t, self._backfill_task = self._backfill_task, None
@@ -598,6 +619,11 @@ class UsMarketService:
                 todo, n = self._history_todo()
                 self.backfill.update(done=n - len(todo), of=n)
                 if not todo:
+                    for d in self.etf.missing(self._history_dates(self.book.date)):      # (1-2 requests a session)
+                        self.backfill["session"] = f"funds {d.isoformat()}"
+                        await self.etf.backfill_session(self._etf_bars, d)
+                    if self.etf.tables is None or len(self.etf.tables) < len(self._history_dates(self.book.date)):
+                        self._tables_stale = True
                     self.backfill.update(state="done", session=None)
                     self._kick()
                     return
@@ -686,6 +712,7 @@ class UsMarketService:
             dkey = (None, tg)
         dly = (self.daily if dkey == self._daily_key else
                await asyncio.to_thread(DY.load, self.base, tree, sym_index, weights))
+        await asyncio.to_thread(self.etf.build_tables, today, keep)
         if tg != self._tree_gen or self.book is None or self.book.date != today:
             self._tables_stale = True               # (the tree or the day changed meanwhile: again next round)
             return
@@ -723,8 +750,8 @@ class UsMarketService:
             self.next_confirmed = now + 30
             return False
         self.detail = "today's catch-up" if self.confirmed_k is None else "confirmed lane"
-        bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked(), timeframe="5Min", feed="sip",
-                                         start=_z(bvc.bucket_start(bk.date, k_lo)),
+        bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked() + self._etf_asked(),
+                                         timeframe="5Min", feed="sip", start=_z(bvc.bucket_start(bk.date, k_lo)),
                                          end=_z(bvc.bucket_start(bk.date, k_hi) - 1), adjustment="split",
                                          gate=self._bars("catchup" if self.confirmed_k is None else "confirmed"),
                                          note=self.budget.note_headers)
@@ -744,6 +771,7 @@ class UsMarketService:
                 await asyncio.to_thread(self._apply_sip, bars, k_lo, k_hi)    # CPU) off the event loop (the map's tick)
             else:
                 self._apply_sip(bars, k_lo, k_hi)
+            self.etf.apply_sip(bars, k_lo, k_hi)
             self.confirmed_k = k_hi
         # the next: when the next bucket has ended 16 min 20 s ago
         self.next_confirmed = bvc.bucket_start(bk.date, k_hi + 1) + CONFIRMED_LAG_S
@@ -772,12 +800,13 @@ class UsMarketService:
         bk = self.book
         last_min = int(now // 60) - 1                           # the last complete minute
         self.detail = "live lane"
-        bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked(), timeframe="1Min", feed="iex",
-                                         start=_z((last_min - 1) * 60), gate=self._bars("live"),
-                                         note=self.budget.note_headers)
+        bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked() + self._etf_asked(),
+                                         timeframe="1Min", feed="iex", start=_z((last_min - 1) * 60),
+                                         gate=self._bars("live"), note=self.budget.note_headers)
         if bk is not self.book:
             return True
         m0 = self._m0(bk)
+        self.etf.apply_live(bars, m0, None)
         touched = set()
         for sym, bs in bars.items():
             i = self.sym_index.get(sym)
@@ -810,6 +839,7 @@ class UsMarketService:
         if now < end or self.confirmed_k is None or self.confirmed_k < bvc.late_end_k(bk.date):
             return False                                    # (the confirmed lane has the whole day first)
         await asyncio.to_thread(self._write_day, bk, list(self.symbols))
+        await asyncio.to_thread(self.etf.write_day)
         self._tables_stale = True
         self.bump()
         return True
@@ -1381,6 +1411,8 @@ class UsMarketService:
                                                        "rvol", "ret_pct", "z", "breadth", "est_share", "members",
                                                        "traded", "share", "baseline_sessions")},
                "path": path[::-1],
+               **({"etf_activity": {"title": ETF.TITLE, "rows": er}} if (
+                   level == "sector" and p == 0 and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
                "edges": edge_list, "no_edge": no_edge, "edges_basis": basis,
                ("stocks" if level == "stock" else "groups"): rows,
                "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
