@@ -100,7 +100,7 @@ Windows. Everything is in `requirements.txt`.
 | **Curved edge with moving dots** | An **inferred** flow from an outflow asset to an inflow asset in the same window. Thicker means stronger. Hover over an asset to see its arrows, or, if it has none, why not (for example "it moved −0.4σ, inside ±0.5σ, too small to count"). |
 | **Notable stock** (right of the map) | The large-cap US stock whose move is most unusual in the window, with why it was picked (section 3.8). It changes with the window and the moment; when no stock clears the threshold the spot shows "none stands out now". |
 | **The Fed** (centre) | Days to the next FOMC rate decision. |
-| **1H / TODAY / 1W / 1M** | The window: the last 60 minutes; since **17:00 New York** yesterday (the global trading-day roll, i.e. the US close); the last 7 days; the last 30 days (section 3.9). |
+| **1H / TODAY / 1W / 1M** | The window: the last 60 minutes; since **17:00 New York** yesterday (the global trading-day roll of FX and futures, for every asset; the US regular session closes at 16:00); the last 7 days; the last 30 days (section 3.9). |
 | **Risk-on / risk-off meter** | A −100…+100 composite of documented components (section 3). |
 | **FEAR · VIX** | The VIX level. It is licensed and **15 minutes delayed**, and is labelled so. Beside it is a live 24/7 proxy, the UVXY perpetual. |
 | **DOLLAR · DXY** | The ICE Dollar Index formula, computed live from six FX pairs. |
@@ -119,7 +119,7 @@ Every asset reports one of these statuses:
 |---|---|
 | `live` | Receiving live data. |
 | `delayed` | The source is delayed by design (the VIX level). |
-| `closed` | Its market is shut. |
+| `closed` | Its market is shut. For an ETF: its regular session, the only one the map reads (an extended or night price is a separate, display-only reading: section 4.1). |
 | `stale` | Its market is open but the feed has been silent too long: 2 min for most feeds, 10 min for IEX ETFs, which can go minutes between trades on that one exchange. A price loaded from the history cache also counts as stale until the first live message arrives. |
 | `warming_up` | Not enough history for σ. A brand-new listing carries `history_from` instead. |
 | `no_data` | Nothing received. |
@@ -440,6 +440,29 @@ source) it falls back to the last 30 days' roll-to-roll moves from the 5-minute 
 | VIX tile | Cboe delayed quote and Yahoo quote (both **15 min delayed**) | live proxy: Binance **UVXYUSDT** perpetual | VIX hours |
 | Credit (risk input) | HYG and IEF on IEX | | US regular hours |
 
+**US equity sessions and the night session (23/5).** From trade date **7 Dec 2026** (Sunday 6 Dec,
+21:00 New York) Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X add a **night session, 21:00-04:00** on
+Sunday to Thursday nights before a trading day; the SIPs run Sunday 21:00 to Friday 20:00 with a
+**20:00-21:00 pause** Monday to Thursday, and the **trade date rolls at 20:00** (21:30 on Sunday belongs
+to Monday). There is no night session on a holiday's eve, and after a holiday it opens at 21:00 on the
+holiday itself; on an early-close day (13:00) the late session ends at 17:00. One calendar in
+`clock.py` says which of six sessions a moment is in (`pre`, `regular`, `post`, `overnight`, `pause`,
+`closed`), and its trade date. The launch is still conditional: `us_23x5_first_trade_date` (section 5)
+moves it, or turns the night session off.
+- **What it changes: the labels.** The footer shows the session (e.g. "overnight (trade date 2026-12-08)"),
+  the narrative's caveat says "US stock market in its overnight session", and the bonds source "TLT
+  outside its regular session (overnight session)". The API adds `market.us_session`; `market.us_equities`
+  keeps its day-session meaning (the night reads `closed` there).
+- **What it does not change: the numbers.** An ETF's regular session stays the only input to σ, z,
+  TODAY, 1H, 1W, 1M, the arrows, the risk meter, the narrative and the stock screen. Its pre-, post-market
+  and night prints are an **extended reading**: display only, against the regular close the windows
+  measure from, with its session, age, prints and the feed's coverage, labelled "indicative, thin". It
+  is never live: **IEX (the default feed) trades 08:00-17:00 only, nothing at night**, nor do NYSE, NYSE
+  American, NYSE National, Cboe BZX, BYX or EDGA. With the paid SIP feed the night's prints reach the
+  extended reading, and its night volume is kept out of the volume, whose baselines have none. The
+  perpetuals (NDX, SPX, the stock slot) keep their 24/7 index and their σ: whether their night moves
+  change once the exchanges trade at night is to be measured after the launch, not assumed.
+
 Context sources:
 - **FRED:** DGS10, DGS2 and the HY spread (daily).
 - **federalreserve.gov:** the FOMC calendar.
@@ -598,6 +621,8 @@ env_files = [".env", "../my-other-project/.env"]
 
 [general]
 local_timezone = "Asia/Karachi"   # the second clock; "" (the default) = this PC's own zone
+us_23x5_first_trade_date = "2026-12-07"   # the US night session's first trade date (default); a later
+                                          # date if the launch slips, "" for no night session
 ```
 A `local_timezone` that is not in the tz database (e.g. "Asia/Islamabad"; Pakistan's is Asia/Karachi)
 stops the start with a config error, like the other mistakes; it used to pass, and then every snapshot
@@ -690,7 +715,11 @@ ws.onmessage = (m) => { const s = JSON.parse(m.data).data; console.log(s.risk.la
             "direction": "outflow", "status": "live", "age_s": 0.15, "latency_ms": 121,
             "source": {"id": "binance_fut", "name": "Binance USD-M perpetual", "symbol": "QQQUSDT", "proxy": true},
             "volume": {"rvol": 1.92, "net_taker": -15307890, "taker_buy_ratio": 0.48},
-            "reference": [{"symbol": "QQQ", "source": "alpaca", "price": 635.76, "status": "closed"}],
+            "reference": [{"symbol": "QQQ", "source": "alpaca", "price": 635.76, "status": "closed",
+                           "extended": {"symbol": "QQQ", "session": "post", "kind": "trade", "price": 636.41,
+                                        "change_pct_vs_regular_close": 0.102, "age_s": 312, "prints": 14,
+                                        "indicative": true, "label": "indicative, thin",
+                                        "coverage": "IEX only: 08:00-09:30 and 16:00-17:00 New York, nothing at night"}}],
             "spark": [-0.04, 0.03, "..."], "no_edge": null},
            {"id": "oil", "label": "Crude Oil (WTI)", "z": -0.4, "...": "...",
             "no_edge": {"code": "neutral", "text": "No arrow: it moved -0.4σ, inside ±0.5σ, too small to count as money moving in or out."}},
@@ -714,6 +743,13 @@ ws.onmessage = (m) => { const s = JSON.parse(m.data).data; console.log(s.risk.la
  "sources": [{"id": "binance_spot", "state": "connected", "latency_ms_median": 89.6, "msgs_per_s": 13.4}],
  "meta": {"heuristic": true, "clock": {"offset_ms": -983}}}
 ```
+`market` holds `us_equities` (the US day session: `pre`, `regular`, `post` or `closed`, the night reading
+`closed`) and `us_session`: `{"session": "overnight", "trade_date": "2026-12-08", "next_regular_open":
+"2026-12-08T14:30:00.000Z", "night_sessions_from": "2026-12-07"}`, the six sessions of section 4.1 with the
+trade date (20:00 roll) while trading. An ETF's `extended` (on its reference row; on HYG, IEF and the bonds
+node for TLT) is its newest pre-, post-market or night print while its regular session is shut, against
+its regular close: display only, `indicative` always true, `null` when there is none. Both are additive:
+the schema stays `moneyflow.snapshot/1`.
 
 **Webhooks** (`moneyflow.toml`):
 ```toml
@@ -957,7 +993,7 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     Yahoo history is carried on through the hours its market was shut since its last bar (not over
     open ones: a delayed feed's minutes are unknown).
   - **An ETF's history is its regular session**, as its live series is: Alpaca's IEX bars include
-    pre- and post-market prints, which are kept aside (the latest as `ext_price`, like a live one)
+    pre- and post-market prints, which are kept aside (the latest as the extended reading, like a live one)
     while the session's close is carried over those hours. Stored as closes, Friday evening's
     prints were carried all weekend and became Monday's TODAY reference (0.46% off in this PC's
     cache, with the price on the session). A cache written before this (format version 2 or older)
@@ -2140,6 +2176,19 @@ a virtual clock, every provider stubbed), a76a33d and now:
   fails every time (4 of 4 with 8 runs at once).
 - Section 4.4's list of Yahoo's uses completed (while Alpaca's REST refuses the keys).
 - **Tests: 380 pass** (and 1 skipped on a clean copy: the replay test needs local recordings).
+
+**The US night session (2 Dec 2026, ahead of 23/5's launch on 6 Dec).** One dated calendar in
+`clock.py` (section 4.1): six sessions, the 20:00 trade date, the late session's 17:00 end on early-close
+days, the launch date a setting. Checked on the dates the design names (the first night, a Monday's pause
+and night, a Friday, Christmas Eve's early close and the nights around Christmas, New Year and Martin
+Luther King Jr. Day, Thanksgiving 2027) and on both DST weeks of 2027 (14 Mar, 7 Nov): 38 cases. Before
+the launch date it answers as before, but for 17:00-20:00 on an early-close day (closed: the late session
+ends at 17:00; it said post-market). `us_extended` is the day session only: with the night states its
+"not closed" would have covered the night, and the IEX stream's 600 s silence limit (a reconnect every 10
+minutes) would have run all night; the IEX stream now keeps that limit to IEX's own hours, 08:00-17:00.
+An ETF's extended reading replaces the never-shown `ext_price`: newest by event time, late prints counted
+apart, starting again at each session print; night trades and night bars stay out of the volume.
+- **Tests: 431 pass** (and 1 skipped on a clean copy).
 
 ---
 
