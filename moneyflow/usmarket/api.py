@@ -319,7 +319,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                             why = f"warming up: {e}"     # (its data follow once they are in)
                         except KeyError as e:            # (its group gone, a regrouping: said, then the end)
                             body = _body({"code": "not_found", "message": f"unknown id {e.args[0]!r}"})
-                            await resp.write(f"event: error\ndata: {body}\n\n".encode())
+                            await resp.write(f"event: not_found\ndata: {body}\n\n".encode())
                             break
                 if data is not None:
                     await resp.write(f"event: {topic}\ndata: {data}\n\n".encode())
@@ -466,3 +466,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     r.add_get("/api/v1/us/schema", schema)
     r.add_get("/api/v1/us/sse", sse)
     r.add_get("/api/v1/us/ws", ws)
+
+    async def no_such(request):                     # (aiohttp's text/plain 404 did not follow the contract)
+        return _err("not_found", f"no endpoint {request.path!r}: see /api/v1/us", 404)
+    r.add_route("*", "/api/v1/us/{tail:.*}", no_such)

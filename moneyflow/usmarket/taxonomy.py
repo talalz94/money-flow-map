@@ -124,7 +124,9 @@ def classify(symbols: list[str], taxonomy: dict | None, overrides: dict[str, str
             c = overrides[s]
             out[s] = {"code": c, "class_source": "overrides", "class_depth": len(c) // 2, "approx": False}
         elif s in st:
-            out[s] = {"code": st[s]["code"], "class_source": "gics_wikipedia", "class_depth": 4, "approx": False}
+            c = st[s]["code"]                       # (GICS from Wikipedia; or, without it, sectors.py's)
+            out[s] = {"code": c, "class_source": st[s].get("source", "gics_wikipedia"), "class_depth": len(c) // 2,
+                      "approx": bool(st[s].get("approx"))}
         elif s in approx:
             c = approx[s]["code"]
             out[s] = {"code": c, "class_source": approx[s]["source"], "class_depth": len(c) // 2, "approx": True}

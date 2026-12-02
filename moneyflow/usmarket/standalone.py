@@ -71,7 +71,8 @@ def make_app(service, cfg: dict) -> web.Application:
     api.add_routes(app, service, idle, cors)
 
     async def page(request):
-        raise web.HTTPFound("/us.html#/us")
+        qs = request.query_string                   # (?token= kept: the page reads it from its own address)
+        raise web.HTTPFound("/us.html" + (f"?{qs}" if qs else "") + "#/us")
 
     async def us_page(request):
         return web.FileResponse(STATIC / "us.html")
@@ -99,4 +100,5 @@ async def serve(cfg: dict, keys, data_dir: Path, host: str = "127.0.0.1", port: 
         finally:
             stop.set()
             task.cancel()
+            await service.stop()
             await runner.cleanup()

@@ -573,7 +573,7 @@
     S.fed = fed;
     $("fedWhen").innerHTML = `${esc(fed.when_ny)} · <b>${esc(fed.when_local)}</b> ${esc(localTzLabel())}<br><span class="muted">${esc(fed.label)} · press conference 2:30 PM New York</span>`;
     const ev = (events || []).slice(0, 4);
-    $("fedEvents").innerHTML = ev.length ? "<div style='color:#c4ccd6'>Scheduled high-impact data:</div>" + ev.map((e) =>
+    $("fedEvents").innerHTML = ev.length ? "<div class='fed-sched'>Scheduled high-impact data:</div>" + ev.map((e) =>
       `<div>${esc(e.country)} · ${esc(e.title)} · ${esc(e.when_text)}</div>`).join("") : "";
     tickFed();
   }

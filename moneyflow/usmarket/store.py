@@ -60,7 +60,7 @@ def day_path(base: Path, trade_date: dt.date) -> Path:
 
 
 def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[str, list[array]],
-              ext: bool = False, fetched_ts: float | None = None) -> Path:
+              ext: bool = False, fetched_ts: float | None = None, fetched_by: dict | None = None) -> Path:
     """`cols[field][k]`: an array('f') of len(symbols) per bucket k (bucket-major). `ext`: it holds the pre- and
     post-market too (a whole day, or a regular session with its extended hours merged in). `fetched_ts`: when its
     bars were fetched (a split after that is applied when it is read: splits.py)."""
@@ -76,6 +76,8 @@ def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[st
             "buckets": nk, "ext": bool(ext), "crc": zlib.crc32(bytes(body))}
     if fetched_ts is not None:
         meta["fetched_ts"] = round(float(fetched_ts), 3)
+    if fetched_by:
+        meta["fetched_by"] = fetched_by         # (stocks merged in later: when theirs were fetched)
     head = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     path = day_path(base, trade_date)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")

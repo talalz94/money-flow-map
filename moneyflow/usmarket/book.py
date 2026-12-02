@@ -72,9 +72,17 @@ class TodayBook:
                 return c, j
         return None, None
 
-    def price_at(self, i: int, k: int) -> float:
-        """The stock's last close at or before bucket k today (NaN if none)."""
-        for j in range(k, -1, -1):
+    def price_at(self, i: int, k: int, lo: int = 0) -> float:
+        """The stock's last close at or before bucket k today, from bucket lo on (NaN if none: a regular-session
+        window from 09:30, never a pre-market print). The closing auction's bucket gives its first print, the
+        cross: its close is the last post-market trade before 16:05 (a move on after-hours news booked to the
+        session)."""
+        ak = self.auction_k
+        for j in range(k, lo - 1, -1):
+            if j == ak:
+                c = self.o[j][i]
+                if c == c and c > 0:
+                    return c
             c = self.c[j][i]
             if c == c:
                 return c

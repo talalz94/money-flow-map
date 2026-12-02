@@ -49,6 +49,14 @@ def main(argv=None) -> int:
         if uscfg.settings(cfg).get("activate") == "off":
             print("us_market.activate = off: nothing to serve", file=sys.stderr)
             return 2
+        # beyond this PC only with a token, as the map's server (its config refuses one without the other): the
+        # guard's Host check alone let any device on the LAN in with 'Host: localhost'
+        scfg = dict(cfg.get("server") or {})
+        if args.host not in ("127.0.0.1", "localhost", "::1") and not str(scfg.get("token") or "").strip():
+            print(f"serving on {args.host} (beyond this PC) needs [server] token in your config: the same rule as the "
+                  "map's server", file=sys.stderr)
+            return 2
+        cfg = {**cfg, "server": {**scfg, "host": args.host}}
         try:
             asyncio.run(standalone.serve(cfg, keys, cfgmod.data_dir(cfg), args.host, args.port))
         except KeyboardInterrupt:

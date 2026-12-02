@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .. import clock, stats
 from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, etf as ETF, labels as LB, reads, rotation
-from . import sessions, splits as SP
+from . import sectors as SX, sessions, splits as SP
 from . import store, tables, taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
@@ -113,8 +113,18 @@ def _load_day_into(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict[str,
 
 
 def _day_cols(bk: B.TodayBook) -> dict:
+    """A book's columns for its day file; the closing auction's bucket closes at its first print, the cross (the
+    session's close: the next session's anchor and the history's index; its bar's close is the last post-market
+    trade before 16:05)."""
     from array import array
-    return {"close": [array("f", bk.c[k]) for k in range(bvc.DAY_BUCKETS)],
+    close = [array("f", bk.c[k]) for k in range(bvc.DAY_BUCKETS)]
+    ak = bk.auction_k
+    if 0 <= ak < bvc.DAY_BUCKETS:
+        row, o = close[ak], bk.o[ak]
+        for i in range(len(row)):
+            if o[i] == o[i] and o[i] > 0:
+                row[i] = o[i]
+    return {"close": close,
             "gross": [array("f", bk.gross[k]) for k in range(bvc.DAY_BUCKETS)],
             "net": [array("f", bk.net[k]) for k in range(bvc.DAY_BUCKETS)]}
 
@@ -187,6 +197,7 @@ class UsMarketService:
         self.daily: DY.DailyTable | None = None   # a year of daily bars on the current tree (1M's yardsticks)
         self._daily_key = None                    # (its file's mtime, the tree): built again only when one changes
         self.finnhub = store.read_json(self.base / "finnhub.json") or {}   # profiles, peers, the gate's scores
+        self.ssga = store.read_json(self.base / "ssga.json") or {}         # the SPDR sector funds' members (no contact)
         self._splits_meta = store.read_json(self.base / "splits.json") or {}   # Alpaca's splits (corporate actions)
         self.splits = SP.Splits(self._splits_meta.get("rows"))
         self._splits_gen = 0
@@ -316,6 +327,9 @@ class UsMarketService:
             if self._due_taxonomy(now) and not (self.taxonomy or {}).get("fetched_ts"):
                 await self._job_taxonomy(now)
                 return True
+            if self._due_sectors(now) and not (self.ssga or {}).get("fetched_ts"):
+                await self._job_sectors(now)
+                return True
             if self._due_universe(now) and not (self.universe or {}).get("symbols"):
                 await self._job_universe(now)
                 return True
@@ -352,6 +366,11 @@ class UsMarketService:
             if not backfilling and self._due_taxonomy(now) and self._refresh_ok(self.taxonomy, "fetched_ts", now):
                 await self._job_taxonomy(now)
                 return True
+            if self._due_sectors(now):
+                await self._job_sectors(now)
+                return True
+            if self.fallback() and self.backfill["state"] != "done":
+                self._ensure_labels(now)            # (without GICS the sectors need the profiles: not after history)
             if not backfilling and self._due_universe(now) and self._refresh_ok(self.universe, "ranked_ts", now):
                 await self._job_universe(now)
                 return True
@@ -441,8 +460,56 @@ class UsMarketService:
         hm = d.hour * 60 + d.minute
         return not (clock.is_us_trading_day(d.date()) and 4 * 60 <= hm < 20 * 60 + 30)
 
+    def fallback(self) -> bool:
+        """No GICS from Wikipedia to classify with (no contact, Wikipedia refusing, or not asked for): the sectors
+        without a contact (sectors.py)."""
+        return not (self.taxonomy or {}).get("stocks")
+
+    def _taxonomy_in_use(self, symbols: list[str]) -> dict | None:
+        if not self.fallback():
+            return self.taxonomy
+        return SX.taxonomy(symbols, (self.ssga or {}).get("members") or {}, (self.finnhub or {}).get("profiles") or {})
+
+    def _taxonomy_out(self) -> dict:
+        """The payloads' taxonomy: its source, and without GICS what a contact is and what it is for."""
+        if not self.fallback():
+            t = self.taxonomy or {}
+            out = {"id": "gics-wikipedia", "as_of": t.get("as_of")}
+            if t.get("review"):                     # (a refresh the checks rejected: the last good one is in use)
+                out["review"] = ("An update of the classification was held for review (the last good one is in use): "
+                                 + str(t.get("review_reason") or "it failed a check"))
+            return out
+        contact = str(self.s.get("contact") or "").strip()
+        prompt = ("Sectors are approximate: the S&P 500's from the SPDR sector funds' holdings, the other stocks' from "
+                  "Finnhub's industry, each sector's stocks grouped by that industry (no GICS industries below them). "
+                  + ("Wikipedia has not answered yet: GICS from it once it does." if contact else
+                     "For GICS from Wikipedia, set [us_market] contact in moneyflow.local.toml to an email address or a "
+                     "web page of yours: it is sent only to Wikipedia (wikipedia.org), in the User-Agent of the view's "
+                     "few requests a week, as Wikimedia's policy asks of automated clients. It is never filled in for "
+                     "you."))
+        return {"id": "sectors-approx", "as_of": (self.ssga or {}).get("as_of"), "prompt": prompt}
+
     def _due_taxonomy(self, now: float) -> bool:
-        return "gics_wikipedia" in self.s["classification"] and self._due(self.taxonomy, "fetched_ts", now)
+        rec = self.taxonomy or {}
+        if (not str(self.s.get("contact") or "").strip() and not rec.get("fetched_ts")
+                and now - rec.get("tried_ts", -1e18) < 86400.0):
+            return False                            # (without a contact, Wikipedia refuses: asked once a day, not
+        return "gics_wikipedia" in self.s["classification"] and self._due(self.taxonomy, "fetched_ts", now)  # every 10 min)
+
+    def _due_sectors(self, now: float) -> bool:
+        return self.fallback() and self._due(self.ssga, "fetched_ts", now)
+
+    async def _job_sectors(self, now: float) -> None:
+        """The SPDR sector funds' members (11 small downloads a week), for the sectors without a contact."""
+        self.detail = "fetching the sector funds' holdings (no contact: approximate sectors)"
+        try:
+            members = await SX.fetch_members(self.host.session, self.user_agent())
+            self.ssga = {"members": members, "fetched_ts": now, "as_of": _iso(now)[:10], "tried_ts": now}
+            self.tree = None                        # (re-grouped next round)
+        except Exception as e:  # noqa: BLE001 - tried again later; the crosswalk places the stocks meanwhile
+            self._err("sector funds (SSGA)", e)
+            self.ssga = {**(self.ssga or {}), "tried_ts": now}
+        await self.off(store.write_json, self.base / "ssga.json", self.ssga)
 
     def user_agent(self) -> str:
         """For Wikimedia (its robot policy asks for an identifying User-Agent): the client, the library, and the
@@ -492,7 +559,8 @@ class UsMarketService:
         try:
             cands = U.parse(*await reference.directory(self.host.session))
             syms = [c["symbol"] for c in cands]
-            sp500 = {s for s, v in ((self.taxonomy or {}).get("stocks") or {}).items() if v.get("index") == "sp500"}
+            sp500 = ({s for s, v in ((self.taxonomy or {}).get("stocks") or {}).items() if v.get("index") == "sp500"}
+                     or set((self.ssga or {}).get("members") or {}))      # (without GICS: the sector funds' members)
             syms = sorted(set(syms) | sp500)
             td = sessions.current_trade_date(now)
             end = bvc.day_start(td) - 4 * 3600 - 1             # 23:59:59 New York before the current trade date
@@ -536,12 +604,16 @@ class UsMarketService:
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")   # (the user's own)
 
         def classify():                     # (in the worker: the peers' votes over 1,500 stocks, the tree)
-            cls = tx.classify(symbols, self.taxonomy, overrides, self._approx(symbols, overrides))
-            return cls, T.Tree(tx.names(self.taxonomy), [cls[s]["code"] for s in symbols])
+            tax = self._taxonomy_in_use(symbols)
+            cls = tx.classify(symbols, tax, overrides, self._approx(symbols, overrides))
+            return cls, T.Tree(tx.names(tax), [cls[s]["code"] for s in symbols])
         cls, tree = await self.off(classify)
         keep = self.book is not None and symbols == self.symbols
         book = (await self.off(self.book.regroup, tree)) if keep else None
-        self._stop_backfill()
+        if not keep:
+            self._stop_backfill()                   # (history's files hold stocks, not groups: a regroup keeps it)
+        if not keep:
+            self._pending_checked = 0.0             # (new stocks: history's later stages checked at once)
 
         def install():                      # (in the worker: a read sees the old tree or the new one, whole)
             n = len(symbols)
@@ -761,9 +833,59 @@ class UsMarketService:
         self.backfill["state"] = "running"
         self._backfill_task = asyncio.get_running_loop().create_task(self._backfill(), name="us_market history")
 
+    def _members_todo(self) -> list[tuple[dt.date, list[str]]]:
+        """History's sessions whose day file lacks stocks of the universe (new members since it was written), each
+        with the stocks it lacks (not those Alpaca refused)."""
+        out = []
+        want = [s for s in self.symbols if s not in self.quarantine]
+        for d in self._history_dates(self.book.date):
+            h = store.read_head(store.day_path(self.base, d))
+            if h is None:
+                continue
+            have = set(h.get("symbols") or [])
+            miss = [s for s in want if s not in have]
+            if miss:
+                out.append((d, miss))
+        return out
+
+    async def _member_session(self, d: dt.date, miss: list[str], snap) -> bool:
+        """A history session's day file given the stocks it lacks: their regular session's SIP bars merged in (a
+        new member had no rvol or z for a month, and its groups' history left it out)."""
+        tree, symbols, sym_index, s5, u, _ = snap
+        path = store.day_path(self.base, d)
+        try:
+            head, cols = await self.off(store.read_day, path)
+        except store.Corrupt:
+            return True                                     # (set aside: history fetches the session again)
+        k0, k1 = bvc.REG_OPEN_K, bvc.regular_close_k(d) + 1
+        bars, bad, failed = await A.bars(self.host.session, self.host.keys, miss, timeframe="5Min", feed="sip",
+                                         start=_z(bvc.bucket_start(d, k0)), end=_z(bvc.bucket_start(d, k1) - 1),
+                                         adjustment="split", gate=self._bars("backfill"), note=self.budget.note_headers)
+        for s in bad:
+            self.quarantine[s] = d.isoformat()
+        if failed:
+            return False
+        quarantined, fetched = set(self.quarantine), self.host.now()
+
+        def build():
+            syms = list(head["symbols"]) + [s for s in miss if s not in head["symbols"]]
+            ix = {s: j for j, s in enumerate(syms)}
+            bk = B.TodayBook(d, tree, len(syms), sums=False)
+            _load_day_into(bk, head, cols, ix)
+            s5x = [s5[sym_index[s]] if s in sym_index else 0.02 / math.sqrt(78) for s in syms]
+            fill_sip(bk, {s: b for s, b in bars.items() if s in set(miss)}, k0, k1, ix, syms, s5x, u, quarantined)
+            by = {**(head.get("fetched_by") or {}), **{s: round(fetched, 3) for s in miss}}
+            store.write_day(self.base, d, syms, _day_cols(bk), ext=bool(head.get("ext")),
+                            fetched_ts=head.get("fetched_ts") or path.stat().st_mtime, fetched_by=by)
+        await self.off(build)
+        return True
+
     def _later_pending(self) -> bool:
-        """History's later stages with work left: the funds' sessions, the extended hours, the IEX priors."""
+        """History's later stages with work left: new members' sessions, the funds' sessions, the extended hours,
+        the IEX priors."""
         dates = self._history_dates(self.book.date)
+        if self._members_todo():
+            return True
         if self.etf.missing(dates):
             return True
         if self.s.get("history_ext_hours", True) and self._ext_todo():
@@ -784,11 +906,17 @@ class UsMarketService:
         snap = (self.tree, list(self.symbols), dict(self.sym_index), list(self.s5), list(self.u), self._tree_gen)
         try:
             while True:
-                if self.book is None or self._tree_gen != snap[5]:
+                if self.book is None or self.symbols != snap[1]:
                     return
                 todo, n = self._history_todo()
                 self.backfill.update(done=n - len(todo), of=n)
                 if not todo:
+                    for d, miss in self._members_todo():                                 # (new members: a request a session)
+                        self.backfill["session"] = f"new stocks {d.isoformat()}"
+                        if not await self._member_session(d, miss, snap):
+                            raise OSError(f"the new stocks of {d} failed")
+                        self._tables_stale = True
+                        self._kick()
                     for d in self.etf.missing(self._history_dates(self.book.date)):      # (1-2 requests a session)
                         self.backfill["session"] = f"funds {d.isoformat()}"
                         await self.etf.backfill_session(self._etf_bars, d)
@@ -995,10 +1123,16 @@ class UsMarketService:
             self.tables = tables.Tables(tree, aggs)
             self.daily, self._daily_key = dly, dkey
             if prev_d is not None and (self.anchor_date is None or prev_d >= self.anchor_date):
-                for s, c in prev.items():           # the latest session's closes: today's anchor
-                    i = self.sym_index.get(s)
-                    if i is not None:
+                # the latest sessions' closes: today's anchor. A stock none of them holds (new to the universe)
+                # keeps the ranking's close only when that is the same session's; else it is unknown until its
+                # history is in (a two-session move read as one day)
+                same = (self.universe or {}).get("prev_close_date") == prev_d.isoformat()
+                for i, s in enumerate(self.symbols):
+                    c = prev.get(s)
+                    if c is not None:
                         self.prev_close[i] = c
+                    elif not same:
+                        self.prev_close[i] = NAN
                 self.anchor_date = prev_d
         await self.off(install)
         try:
@@ -1232,11 +1366,12 @@ class UsMarketService:
 
     # ── approximate labels and cap weights (Finnhub) ─────────────────────────────────────────────
     def notices(self) -> list[str]:
-        return NOTICES + ([LB.NOTICE] if (self.finnhub or {}).get("profiles") else [])
+        return (NOTICES + ([LB.NOTICE] if (self.finnhub or {}).get("profiles") else [])
+                + ([SX.NOTICE] if self.fallback() and (self.ssga or {}).get("members") else []))
 
     def _labelled(self, overrides: dict) -> dict[str, str]:
         """Symbol -> code for every stock the taxonomy (or the user) labels, in the universe or not (peers often
-        are S&P members outside the 1,500)."""
+        are S&P members outside the 1,500). Without GICS: the user's own only."""
         out = {s: v.get("code") for s, v in ((self.taxonomy or {}).get("stocks") or {}).items() if v.get("code")}
         out.update({s: c for s, c in overrides.items() if c})
         return out
@@ -1277,6 +1412,9 @@ class UsMarketService:
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")
         labelled = self._labelled(overrides)
         need_p = [s for s in self.symbols if now - pts.get(s, -1e18) > MONTH]          # (missing or a month old)
+        if self.fallback():                         # (without GICS no peers' vote: the profiles, biggest first)
+            need_p.sort(key=lambda s: -((self.info.get(s) or {}).get("adv20") or 0.0))
+            return need_p, []
         outsiders = [s for s in self.symbols if not labelled.get(s)]
         sample = LB.loo_sample([s for s in self.symbols if labelled.get(s)],
                                {s: (self.info.get(s) or {}).get("adv20") or 0.0 for s in self.symbols})
@@ -1364,6 +1502,10 @@ class UsMarketService:
                 self.labels["done"] = n
                 if n % 50 == 0:
                     await self.off(store.write_json, self.base / "finnhub.json", fh)
+                if n % 500 == 0 and self.fallback():    # (without GICS the sectors fill in as the profiles come)
+                    self.finnhub = {**(self.finnhub or {}), "profiles": dict(fh["profiles"]),
+                                    "profiles_ts": dict(fh["profiles_ts"])}
+                    self.tree = None
             for s in need_q:
                 j = await self._fh_get("/stock/peers", {"symbol": s, "grouping": "subIndustry"})
                 fh["peers"][s] = [x for x in (j or []) if isinstance(x, str)][:30]
@@ -1387,6 +1529,8 @@ class UsMarketService:
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")
 
         def gate():                         # (in the worker: the leave-one-out votes)
+            if self.fallback():
+                return {}                           # (nothing labelled to score)
             labelled = self._labelled(overrides)
             sample = LB.loo_sample([s for s in self.symbols if labelled.get(s)],
                                    {s: (self.info.get(s) or {}).get("adv20") or 0.0 for s in self.symbols})
@@ -1803,7 +1947,7 @@ class UsMarketService:
         bk, prev, tbl = ctx
         sw = bk.stock_window(i, w.k0, w.k1, self._keep(w))
         g, n, e = reads.lane_sums(sw, lane)
-        ret = reads.stock_return(bk, i, w.k0, w.k1, prev[i])
+        ret = reads.stock_return(bk, i, w.k0, w.k1, prev[i], reg=w.session == "reg")
         base = (tbl.stock_read(self.symbols[i], w.k0, w.k1, g, ret, w.frac)
                 if (tbl is not None and len(tbl) and w.session == "reg") else {})
         return self._stock_dict(i, g, n, e, ret, base, sw["unknown"])
@@ -1813,6 +1957,7 @@ class UsMarketService:
         c = self.cls.get(sym) or {}
         return {"id": f"us:stk:{sym}", "symbol": sym, "name": (self.info.get(sym) or {}).get("name", sym),
                 "gross_usd": g, "net_usd": n, "phi": B.phi(n, g), "est_usd": e,
+                "est_share": (max(0.0, e) / g) if g > 0 else 0.0,
                 "ret_pct": None if ret is None else ret * 100.0, "rvol": base.get("rvol"), "z": base.get("z"),
                 "flow_z": base.get("flow_z"), "path": [self.tree.ids[a] for a in self.tree.anc[i][1:]],
                 "class_source": c.get("class_source"), "approx": bool(c.get("approx")), "unknown_buckets": unknown}
@@ -1850,7 +1995,7 @@ class UsMarketService:
             if use_book:
                 g_, n_, e_ = reads.lane_sums(bk.stock_window(i, bvc.REG_OPEN_K, w.k1), lane)
                 gross, net, est = gross + g_, net + n_, est + e_
-                p_end = bk.price_at(i, w.k1 - 1)
+                p_end = bk.price_at(i, w.k1 - 1, bvc.REG_OPEN_K)
             if p_end != p_end:
                 for a in reversed(aggs):
                     px = a.stock_px.get(s)
@@ -1963,6 +2108,8 @@ class UsMarketService:
             path.append({"id": self.tree.ids[a], "name": self.tree.name[a]})
             a = self.tree.parent[a]
         edge_list, no_edge = [], {}
+        if level != "stock" and not self._rows_for(level, parent):
+            level = "stock"                         # (no groups at that level below it: its stocks)
         if level == "stock":
             rows = [stk(i) for i in self._rows_for("stock", parent)]
         else:
@@ -1985,7 +2132,7 @@ class UsMarketService:
         out = {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "level": level,
                "parent": parent, "session": session, "lane": lane, "window": self._window_out(w, now),
                "freshness": self.freshness(), "warmup": self._warmup(tbl),
-               "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of"),
+               "taxonomy": {**self._taxonomy_out(),
                             "unclassified_share": (0.0 if T.UNCLASSIFIED not in self.tree.index
                                                    else (ug / mg) if mg else None),
                             "approx_share": (self._approx_gross(w, lane, rd) / mg) if mg else None},
@@ -2048,8 +2195,7 @@ class UsMarketService:
         groups = [{"id": t.ids[g], "name": t.name[g], "level": t.level[g],
                    "parent": None if t.parent[g] is None else t.ids[t.parent[g]], "members": len(t.members[g])}
                   for g in range(len(t)) if t.level[g] in lv]
-        return {"schema": CONTRACT_ID, "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of")},
-                "groups": groups, "notices": self.notices()}
+        return {"schema": CONTRACT_ID, "taxonomy": self._taxonomy_out(), "groups": groups, "notices": self.notices()}
 
     def freshness(self) -> dict:
         bk = self.book
@@ -2069,7 +2215,10 @@ class UsMarketService:
                            "approx_stocks": sum(1 for c in self.cls.values() if c.get("approx"))},
                 "enabled": True, "universe": {"stocks": len(self.symbols), "as_of": (self.universe or {}).get("as_of"),
                                               "candidates": (self.universe or {}).get("candidates")},
-                "taxonomy": {"as_of": (self.taxonomy or {}).get("as_of"), "quality": (self.taxonomy or {}).get("quality")},
+                "taxonomy": {**self._taxonomy_out(), "quality": (self.taxonomy or {}).get("quality"),
+                             "contact": bool(str(self.s.get("contact") or "").strip()),
+                             "review": bool((self.taxonomy or {}).get("review")),
+                             "review_reason": (self.taxonomy or {}).get("review_reason")},
                 "history_sessions": len(self.tables or []), "backfill": dict(self.backfill),
                 "warmup": self._warmup(self.tables), "freshness": self.freshness() if self.book else None,
                 "budget": self.budget.status(), "quarantined": sorted(self.quarantine), "errors": list(self.errors),

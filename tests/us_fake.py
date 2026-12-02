@@ -14,6 +14,35 @@ SYMBOLS = [f"S{i:03d}" for i in range(40)]
 ETF_SYMBOLS = ["XLK", "XLF", "XLV", "XLE", "XLP", "XLI", "XLY", "XLU", "XLC", "XLB", "XLRE", "SMH", "KRE", "XBI", "IGV",
                "XOP", "XRT", "GDX"]                     # (the sector funds: their own synthetic prices)
 SECTORS = [f"{c:02d}" for c in (10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60)]
+# each synthetic sector's stocks' Finnhub industry: one the sectors' crosswalk (sectors.py) puts in that sector
+FH_INDUSTRY = {"10": "Energy", "15": "Chemicals", "20": "Machinery", "25": "Retail", "30": "Food Products",
+               "35": "Pharmaceuticals", "40": "Banking", "45": "Semiconductors", "50": "Media", "55": "Utilities",
+               "60": "Real Estate"}
+FUNDS = {"xle": "10", "xlb": "15", "xli": "20", "xly": "25", "xlp": "30", "xlv": "35", "xlf": "40", "xlk": "45",
+         "xlc": "50", "xlu": "55", "xlre": "60"}
+
+
+def xlsx(rows: list[list[str]]) -> bytes:
+    """A minimal spreadsheet (shared strings and one sheet), as the SPDR funds' holdings files are."""
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+    strings, ix = [], {}
+    for r in rows:
+        for v in r:
+            if v not in ix:
+                ix[v] = len(strings)
+                strings.append(v)
+    ss = ('<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+          + "".join(f"<si><t>{escape(s)}</t></si>" for s in strings) + "</sst>")
+    sheet = ('<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+             "<sheetData>" + "".join("<row>" + "".join(f'<c t="s"><v>{ix[v]}</v></c>' for v in r) + "</row>" for r in rows)
+             + "</sheetData></worksheet>")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("xl/sharedStrings.xml", ss)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
 
 
 def code_tree() -> dict[str, str]:
@@ -96,6 +125,15 @@ class _Resp:
         return False
 
 
+class _BinResp(_Resp):
+    def __init__(self, status, data: bytes):
+        super().__init__(status, "")
+        self._data = data
+
+    async def read(self):
+        return self._data
+
+
 class FakeSession:
     """Answers the module's GETs. `now()`: the synthetic clock (the SIP embargo and IEX's newest minute). `splits`:
     [(symbol, ex date, ratio)]: from its ex-date's 04:00 New York a stock trades on the new scale (its price over the
@@ -105,6 +143,7 @@ class FakeSession:
         self.now = now
         self.calls: list[str] = []
         self.splits: list[tuple] = []
+        self.wiki_status = 200                  # (403: Wikipedia refusing, as it does without a contact)
 
     def get(self, url, params=None, headers=None, timeout=None):
         if params:
@@ -118,6 +157,17 @@ class FakeSession:
             return _Resp(200, "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
                          "File Creation Time: x|||||||\n")
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        if "ssga.com" in url:                   # the SPDR sector funds' holdings: the S&P 500's (S000-S019) by sector
+            fund = url.rsplit("-", 1)[1].split(".")[0]
+            code = FUNDS.get(fund)
+            if code is None:
+                return _Resp(404, "{}")
+            rows = [["Fund Name:", f"Synthetic {fund.upper()}"], ["Holdings:", "As of 07-Dec-2026"], [],
+                    ["Name", "Ticker", "Identifier", "Weight"]]
+            rows += [[f"Synthetic {SYMBOLS[i]} Inc.", SYMBOLS[i], "x", "1.0"] for i in range(20) if stock_code(i)[:2] == code]
+            return _BinResp(200, xlsx(rows))
+        if "wikipedia.org" in url and self.wiki_status != 200:
+            return _Resp(self.wiki_status, '{"error":"refused"}')
         if "wikipedia.org" in url:
             if q.get("action") == "query":
                 return _Resp(200, {"query": {"pages": [{"title": t, "revisions": [{"revid": 1}]} for t in
@@ -190,11 +240,11 @@ class FakeSession:
                 return _Resp(200, {})
             if i == 39:
                 return _Resp(200, {"ticker": "9039.TW", "name": "Synthetic Foundry", "currency": "TWD",
-                                   "shareOutstanding": 25000.0, "finnhubIndustry": f"Industry {SECTORS[i % 11]}"})
+                                   "shareOutstanding": 25000.0, "finnhubIndustry": FH_INDUSTRY[SECTORS[i % 11]]})
             name = "Synthetic Twin Corp" if i in (37, 38) else f"Synthetic {sym} Inc."
             shares = (500.0 if i in (37, 38) else 100.0 + i) * self._scale(sym, self.now(), False)
             return _Resp(200, {"ticker": sym, "name": name, "currency": "USD", "shareOutstanding": shares,
-                               "finnhubIndustry": f"Industry {SECTORS[i % 11]}"})
+                               "finnhubIndustry": FH_INDUSTRY[SECTORS[i % 11]]})
         return _Resp(404, "{}")
 
     def _bars(self, q):

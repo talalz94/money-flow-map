@@ -98,10 +98,11 @@ def adjust(head: dict, cols: dict, day: dt.date, fetched_ts: float | None, split
         return 0
     n = 0
     rows = cols.get("close") or []
+    by = head.get("fetched_by") or {}
     for j, s in enumerate(head.get("symbols") or []):
         if s not in splits.by_sym:
             continue
-        f = splits.factor(s, day, fetched_ts, today)
+        f = splits.factor(s, day, by.get(s, fetched_ts), today)
         if f == 1.0:
             continue
         for r in rows:

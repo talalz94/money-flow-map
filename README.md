@@ -512,8 +512,19 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   any stock where you want. GICS® is a registered trademark of MSCI Inc. and S&P Global; Wikipedia's
   text is CC BY-SA. Wikimedia asks automated clients for an identifying User-Agent with a contact: the
   view sends one naming itself and its library, and `[us_market] contact` adds yours (never filled in
-  automatically). A refused fetch is tried again after 10 minutes (an hour once one has worked), the
-  stocks Unclassified meanwhile; a new classification re-groups today's figures without asking again.
+  automatically). A refused fetch is tried again after 10 minutes (an hour once one has worked; once a day
+  without a contact); a new classification re-groups today's figures without asking again. The pages'
+  revisions are asked first: they are downloaded again only when one changed.
+- **Without a contact** (or while Wikipedia refuses): **approximate sectors**. The S&P 500's members get
+  their GICS sector from the SPDR sector funds' daily holdings (State Street Global Advisors' public files,
+  11 small downloads a week, runtime only: `data/cache/us/ssga.json`); every other stock its Finnhub
+  industry's sector through the view's own crosswalk (`moneyflow/usmarket/sectors.py`; the profiles are
+  fetched from the start, biggest stocks first, the sectors filling in as they come); below each sector,
+  its stocks grouped by their Finnhub industry. Checked against GICS on the 1,048 S&P 500/400/600 members
+  of a live universe (2 Dec 2026), the crosswalk put 93.6% of them in their GICS sector (96.0% of their
+  dollars), 92.5% (90.6%) of the S&P 400/600's, the stocks it places itself. The tab says so, with what a
+  contact is for: an email address or a web page of yours, sent only to Wikipedia, in the User-Agent of
+  the view's few requests a week.
 - **Approximate labels** (with `FINNHUB_KEY`): the stocks the S&P lists leave out (about 450 of the 1,500)
   are placed by Finnhub's peers of each (the deepest level at which 3 or more labelled peers agree by 60%,
   used only at the levels a weekly leave-one-out test on 150 S&P members passes at 80%), else by Finnhub's
@@ -947,8 +958,8 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 | `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]` |
 | `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds) |
 | `GET /api/v1/us/search?q=&limit=` | stocks (by symbol and name) and groups (by name), each with its path |
-| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason |
-| `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s (while they are not in, `{"type": "unavailable", "sub", "error"}` with the reason, once a reason); at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
+| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason; an unknown id: 404 before the stream (a group gone mid-stream: a `not_found` event, then the end) |
+| `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s (while they are not in, `{"type": "unavailable", "sub", "error"}` with the reason, once a reason); `fields` as a list or a comma-separated string; a socket that does not read for 5 s is closed (reconnect); at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
 
 `fields=core` (the main figures of each row) or `fields=net_usd,flow_z,...` trims the rows; `format=csv` gives
 the rows (snapshot, a group's stocks, movers) as CSV. Each session the history holds is also appended once to
@@ -2604,6 +2615,30 @@ harness at full size (1,500 stocks of a 5,000-symbol directory, 22 sessions, 298
   the webhook's 15 minutes is sent once they are up (it was dropped), and the events carry their notices. The
   classification asks its pages' revisions first and downloads them only when one changed.
 - **Tests: 526 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: round 23's review, the rest of its medium findings (3 Dec 2026).**
+- **No contact meant no sectors** (the reviewer's own live run): Wikipedia refused, all 1,500 stocks sat in one
+  Unclassified group and the Finnhub labels never ran (they waited for history and voted GICS labels). Now the
+  sectors come from the SPDR funds' holdings and Finnhub's industries (above), the labels' profiles from the start,
+  and the tab says what a contact is and where it would go. Live: the funds' files answer with no contact (XLK
+  76 holdings, XLRE 30).
+- **The session's close** was the auction bucket's last print, a post-market trade before 16:05 (an after-hours
+  move on news was booked to the session, and the next day measured from it): it is the bucket's first print, the
+  closing cross, in the day files, the anchors and the pinned session's returns.
+- **A regular-session return before its first regular bucket** read the pre-market's move (09:30-09:51 on the
+  confirmed lane): unchanged until the session has a print.
+- **A new universe member** kept the ranking's close as its anchor (a two-session move as one day) and never got
+  its history: its sessions are fetched into the stored day files (a request a session) and its anchor is unknown
+  until then.
+- The stock rows carry their estimate share (the LIVE est. marks at the stock level); the standalone `serve --host`
+  beyond this PC needs `[server] token` (the map's rule) and `/` keeps `?token=` on its way to the page; the guard's
+  refusals and an unknown path under `/api/v1/us/` are the contract's error object.
+- **The tab**: Escape and a crumb pass the single-child levels (they re-opened the child: Escape stayed put); the
+  treemap keeps its tiles in place while the shares hold (re-squarified on every update, tiles swapped places and
+  the keyboard's selection moved to another group); Enter in search uses this query's results; the light theme's
+  tooltip and text are readable; the tooltip stays inside the map; a deep link to a group that is gone says so; the
+  sparkline follows the lane and the theme; tile labels keep their contrast on the strongest tiles.
+- **Tests: 533 pass** (and 1 skipped on a clean copy).
 
 ---
 

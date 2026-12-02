@@ -223,11 +223,13 @@ def test_a_first_run_on_a_weekend_shows_the_last_session_final(tmp_path, keys, s
     assert ext["window"]["pinned"] and 0 < ext["market"]["gross_usd"] < snap["market"]["gross_usd"]
 
 
-def test_a_refused_reference_fetch_waits_and_the_view_goes_on(tmp_path, keys, small):
+@pytest.mark.parametrize("contact", ["", "me@example.com"])
+def test_a_refused_reference_fetch_waits_and_the_view_goes_on(tmp_path, keys, small, contact):
     """Wikipedia refusing the request (its robot policy: 403): asked again each round, a refusal was asked ~1,000
-    times in a minute. Once, then again 10 minutes later; meanwhile the view runs with its stocks Unclassified."""
+    times in a minute. Once, then again 10 minutes later (a day without a contact: it refuses those); meanwhile the
+    view runs with the sectors it has without GICS (the SPDR funds' members, Finnhub's industries)."""
     now = ny_ts(2026, 12, 8, 11, 0)
-    host, svc = make_service(tmp_path, keys, now)
+    host, svc = make_service(tmp_path, keys, now, contact=contact)
     real, wiki = host.session.get, []
 
     def refusing(url, params=None, headers=None, timeout=None):
@@ -240,14 +242,20 @@ def test_a_refused_reference_fetch_waits_and_the_view_goes_on(tmp_path, keys, sm
     run_until_ready(svc)
     assert len(wiki) == 1 and "moneyflow/" in wiki[0]["User-Agent"] and "aiohttp/" in wiki[0]["User-Agent"]
     snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
-    assert [g["id"] for g in snap["groups"]] == ["us:sec:00"] and snap["market"]["gross_usd"] > 0
-    assert any("contact" in e["error"] for e in svc.status()["errors"])
+    assert snap["taxonomy"]["id"] == "sectors-approx" and len(snap["groups"]) >= 11 and snap["market"]["gross_usd"] > 0
+    assert (contact in wiki[0]["User-Agent"]) if contact else ("@" not in wiki[0]["User-Agent"])
+    if not contact:
+        assert any("contact" in e["error"] for e in svc.status()["errors"])
     for _ in range(3):
         asyncio.run(svc.round())
     assert len(wiki) == 1
     host.t = now + 601
     asyncio.run(svc.round())
-    assert len(wiki) == 2
+    assert len(wiki) == (2 if contact else 1)
+    if not contact:
+        host.t = now + 86401
+        run_until_ready(svc)
+        assert len(wiki) == 2
 
 
 def test_a_symbol_alpaca_refuses_is_found_once_and_left_out(tmp_path, keys, small):
@@ -1374,4 +1382,144 @@ def test_the_streams_answer_an_unknown_id_and_stalls_and_lists(tmp_path, keys, s
             await app.shutdown()                                             # the service stopping: closed at once
             msg = await ws2.receive(timeout=5)
             assert msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING)
+    asyncio.run(go())
+
+
+
+# ── round 23: the session's close, the regular session's prices, new members, the stocks' estimate marks ────────
+def test_the_sessions_close_is_its_closing_cross(tmp_path, keys, small):
+    """Found in review: the session's close (the next anchor, history's index, a pinned REG return) was the auction
+    bucket's last print, a post-market trade before 16:05: a move on after-hours news was booked to the session.
+    It is the bucket's first print, the cross."""
+    import datetime as dt
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    d = dt.date(2026, 12, 7)
+    head, cols = store.read_day(store.day_path(svc.base, d))
+    ak, j = svcmod.bvc.regular_close_k(d), head["symbols"].index("S003")
+    t16 = ny_ts(2026, 12, 7, 16, 0)
+    assert cols["close"][ak][j] == pytest.approx(us_fake.price("S003", t16), rel=1e-6)          # (the bar's open)
+    assert abs(cols["close"][ak][j] / us_fake.price("S003", t16 + 300) - 1) > 1e-4               # (not its close)
+    assert svc.prev_close[svc.sym_index["S003"]] == pytest.approx(us_fake.price("S003", t16), rel=1e-6)
+
+
+def test_before_the_first_regular_bucket_a_regular_return_is_unchanged(tmp_path, keys, small):
+    """Found in review: on the confirmed lane no regular bucket exists until ~09:51, and REG returns were the
+    pre-market's moves (a +6% pre-market read +5.5% for 'the regular session'). A regular-session window is priced
+    from the regular session only: unchanged until it has a print."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 9, 45))
+    svc.activate()
+    run_until_ready(svc)
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    assert snap["market"]["ret_pct"] == 0.0 and snap["market"]["gross_usd"] == 0
+    live = svc.snapshot("today", "sector", "us:mkt", "ext", "confirmed")
+    assert live["market"]["ret_pct"] != 0.0                              # (the extended hours keep theirs)
+
+
+def test_a_new_member_gets_its_anchor_and_history(tmp_path, keys, small, monkeypatch):
+    """Found in review: a stock joining at a re-rank kept the ranking's close as its anchor (a two-session move read
+    as one day) and its history was never fetched (no rvol or z for a month; its groups' history left it out)."""
+    from moneyflow.usmarket import store, universe as U
+    real = U.select
+
+    def without(ranked, n, sp500, prev):
+        out = real(ranked, n, sp500, prev)
+        return {**out, "symbols": [s for s in out["symbols"] if s != "S039"]}
+    monkeypatch.setattr(U, "select", without)
+    now = ny_ts(2026, 12, 8, 11, 0)
+    host, svc = make_service(tmp_path, keys, now)
+    svc.activate()
+    run_until_ready(svc)
+    assert "S039" not in svc.symbols
+    monkeypatch.setattr(U, "select", real)
+    asyncio.run(svc._job_universe(now))                                 # (the weekly re-rank: S039 joins)
+    run_until_ready(svc)
+    assert "S039" in svc.symbols
+    i = svc.sym_index["S039"]
+    newest = max(store.days_on_disk(svc.base))
+    head, cols = store.read_day(store.day_path(svc.base, newest))
+    assert "S039" in head["symbols"] and head["fetched_by"]["S039"] == pytest.approx(now)
+    j = head["symbols"].index("S039")
+    assert svc.prev_close[i] == pytest.approx(cols["close"][svcmod.bvc.regular_close_k(newest)][j])
+    st = svc.stock("S039", "today", "reg", "confirmed")["stock"]
+    assert st["rvol"] is not None and st["z"] is not None
+
+
+def test_the_stock_rows_say_how_much_is_estimated(tmp_path, keys, small):
+    """Found in review: stock tiles and rows never got the LIVE est. marks: their rows carried no estimate share."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate("live")
+    run_until_ready(svc)
+    g = svc.snapshot("1h", "sub_industry", "us:mkt", "reg", "live")["groups"][0]["id"]
+    rows = svc.snapshot("1h", "stock", g, "reg", "live")["stocks"]
+    assert rows and all(0 < r["est_share"] < 1 for r in rows if r["gross_usd"] > 0)
+    rows = svc.snapshot("1h", "stock", g, "reg", "confirmed")["stocks"]
+    assert all(r["est_share"] == 0.0 for r in rows)
+
+
+
+# ── round 23: the sectors without a contact ────────────────────────────────────────────────────────────────
+def test_without_a_contact_the_sectors_come_from_the_funds_and_finnhub(tmp_path, keys, small):
+    """Found in the parent's live run: with [us_market] contact empty, Wikipedia answered 403, every stock sat in one
+    Unclassified group and the Finnhub labels never ran. Without GICS the S&P 500's sectors come from the SPDR sector
+    funds' holdings and the others' from Finnhub's industry (our crosswalk), each sector's stocks grouped by that
+    industry; the tab says what a contact is and where it would go, and never fills one in."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    host.session.wiki_status = 403
+    svc.activate()
+    run_until_ready(svc)
+    assert svc.fallback()
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    jsonschema.validate(snap, US_SCHEMA)
+    t = snap["taxonomy"]
+    assert t["id"] == "sectors-approx" and "[us_market] contact" in t["prompt"] and "wikipedia.org" in t["prompt"]
+    assert len({g["id"] for g in snap["groups"]} - {"us:sec:00"}) == 11
+    for i, s in enumerate(us_fake.SYMBOLS):
+        c = svc.cls[s]
+        if i < 20:                                                       # (the funds' members: their sector)
+            assert c["class_source"] == "ssga" and c["code"][:2] == us_fake.stock_code(i)[:2], s
+        else:                                                            # (the others: Finnhub's industry)
+            assert c["class_source"] == "finnhub_sector" and c["code"][:2] == us_fake.SECTORS[i % 11] and c["approx"], s
+    g = snap["groups"][0]["id"]
+    ind = svc.snapshot("today", "industry_group", g, "reg", "confirmed")
+    assert ind["groups"] and all(x["level"] == "industry_group" for x in ind["groups"])
+    below = svc.snapshot("today", "industry", ind["groups"][0]["id"], "reg", "confirmed")["groups"]
+    assert len(below) == 1                                               # (no GICS industries: one level the tab skips)
+    st = svc.snapshot("today", "stock", ind["groups"][0]["id"], "reg", "confirmed")
+    assert st["stocks"] and all(s["approx"] for s in st["stocks"])
+    assert len([c for c in host.session.calls if "wikipedia.org" in c]) == 1      # (once a day without a contact)
+    assert svc.status()["taxonomy"]["contact"] is False and not svc.s.get("contact")
+    assert any("SPDR" in n for n in snap["notices"])
+
+
+
+def test_the_standalone_servers_token_rules_and_the_contracts_errors(tmp_path, keys, small, monkeypatch):
+    """Found in review: `serve --host` beyond this PC ran with no token (any LAN device sending 'Host: localhost' got
+    in); '/' dropped ?token= on its way to the page (which then could not authenticate); the guard's refusals and an
+    unknown path under /api/v1/us were not the documented error object."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow import cli
+    from moneyflow.usmarket import __main__ as usmain, standalone
+    monkeypatch.setattr(cli, "load_keys", lambda cfg: keys)
+    called = []
+    monkeypatch.setattr(standalone, "serve", lambda *a, **k: called.append(a))
+    assert usmain.main(["serve", "--host", "0.0.0.0"]) == 2 and not called          # (no token: refused)
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+
+    async def go():
+        app = standalone.make_app(svc, {"server": {"token": "t0k3n"}})
+        async with TestClient(TestServer(app)) as c:
+            r = await c.get("/?token=t0k3n", allow_redirects=False)
+            assert r.headers["Location"] == "/us.html?token=t0k3n#/us"
+            r = await c.get("/api/v1/us/snapshot")
+            assert r.status == 401 and (await r.json())["error"]["code"] == "unauthorized"
+            r = await c.get("/api/v1/us/nope?token=t0k3n")
+            assert r.status == 404 and (await r.json())["error"]["code"] == "not_found"
+            r = await c.get("/api/v1/us?token=t0k3n", headers={"Host": "evil.example"})
+            assert r.status == 403 and (await r.json())["error"]["code"] == "forbidden"
     asyncio.run(go())

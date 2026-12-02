@@ -78,14 +78,32 @@
     es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane })}`);
     es.addEventListener("snapshot", (ev) => { try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
     es.addEventListener("unavailable", (ev) => { try { showState(esc(JSON.parse(ev.data).message)); } catch (e) { console.error(e); } });
+    es.addEventListener("not_found", () => gone());     // (the group vanished mid-stream: a regrouping)
     es.onopen = () => conn(true, "US view: live");
     // a lost stream (the service stopped, the network): said in the footer and the figures dimmed, whatever was on
     // screen (only an empty view checked before: the last figures stayed bright under the map's "live stream")
-    es.onerror = () => { conn(false, "US view: stream lost, retrying"); stale(true); checkStatus(true); };
+    es.onerror = () => {
+      if (es && es.readyState === EventSource.CLOSED) return closedStream();   // (answered, not lost: a 404, a 401)
+      conn(false, "US view: stream lost, retrying"); stale(true); checkStatus(true);
+    };
     checkStatus();
   }
   function conn(ok, text) { try { window.MF.util.setConn(ok, text); } catch { /* the map's page only */ } }
   function close() { if (es) { es.close(); es = null; } clearTimeout(statusTimer); }
+  // a stream the server refused (no reconnecting): why, from the same read over REST
+  async function closedStream() {
+    try {
+      const level = NEXT[LEVEL_OF(S.parent)] || "stock";
+      const r = await fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane, fields: "core" })}`, { cache: "no-store" });
+      if (r.status === 404) return gone();
+      if (r.status === 401) return showState("This server needs a token: open it as …/?token=YOUR_TOKEN");
+    } catch { /* the service is down: the footer says so */ }
+    checkStatus(true);
+  }
+  function gone() {                                        // a deep link, or a group a regrouping removed
+    close(); stale(true);
+    showState(`This group is not in the current classification (it may have been regrouped). <a href="#/us">Back to the US market</a>`);
+  }
   fetch(`/api/v1/us?${q({})}`, { cache: "no-store" }).then((r) => r.json()).then((ix) => {
     const n = ((ix.capabilities || {}).night) || "unverified", b = document.querySelector('#usSess [data-v="night"]');
     if (b) b.title = n === "verified" ? "The night session (21:00-04:00)" : n === "off" ? "The night session: switched off ([us_market] night = off)"
@@ -113,7 +131,7 @@
     S.data = d;
     const rows = d.groups || d.stocks || [];
     if (!d.stocks && rows.length === 1 && rows[0].id !== S.parent) {   // a single child: skip the level
-      S.crumbs.push({ id: rows[0].id, name: rows[0].name }); S.parent = rows[0].id; return open();
+      S.crumbs.push({ id: rows[0].id, name: rows[0].name, skip: true }); S.parent = rows[0].id; return open();
     }
     hideState(); stale(false); clearTimeout(statusTimer); conn(true, "US view: live"); render();
   }
@@ -169,24 +187,47 @@
     canvas.style.width = rect.width + "px"; canvas.style.height = rect.height + "px";
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, rect.width, rect.height);
     const items = rows.filter((r) => r.gross_usd > 0).sort((a, b) => b.gross_usd - a.gross_usd).map((r) => ({ v: r.gross_usd, r }));
-    S.rects = squarify(items, 0, 0, rect.width, rect.height);
+    S.rects = layout(items, rect.width, rect.height);
     ctx.font = "12px " + (css.getPropertyValue("--sans") || "sans-serif"); ctx.textBaseline = "top";
     for (const t of S.rects) {
-      const r = t.r; ctx.fillStyle = colour(r); ctx.fillRect(t.x + 1, t.y + 1, t.w - 2, t.h - 2);
+      const r = t.r, fill = colour(r); ctx.fillStyle = fill; ctx.fillRect(t.x + 1, t.y + 1, t.w - 2, t.h - 2);
+      const dark = lum(fill) > 0.32;                       // (a bright tile: dark ink; light ink at 1.8:1 before)
       if ((r.est_share || 0) > 0.5) {                      // mostly estimated: hatched
         ctx.save(); ctx.beginPath(); ctx.rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2); ctx.clip(); ctx.strokeStyle = ink(0.12);
         for (let d = -t.h; d < t.w; d += 7) { ctx.beginPath(); ctx.moveTo(t.x + d, t.y + t.h); ctx.lineTo(t.x + d + t.h, t.y); ctx.stroke(); } ctx.restore();
       }
       if (t.w >= 60 && t.h >= 28) {  // (labels; the rotation arrows are drawn over the boxes below)
-        ctx.fillStyle = COL.text; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
+        ctx.fillStyle = dark ? "#0a0d11" : "#f1f4f7"; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
         ctx.fillText(((r.est_share || 0) > 0.1 ? "≈ " : "") + name, t.x + 5, t.y + 4);
-        if (t.h >= 44) { ctx.fillStyle = ink(0.75); ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
+        if (t.h >= 44) { ctx.fillStyle = dark ? "rgba(10,13,17,.8)" : "rgba(241,244,247,.82)"; ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
       }
     }
     drawEdges();
-    const sel = S.rects[S.sel];
+    const sel = S.rects.find((t) => t.r.id === S.selId);
     if (sel) { ctx.save(); ctx.strokeStyle = COL.text; ctx.lineWidth = 2.5; ctx.strokeRect(sel.x + 2, sel.y + 2, sel.w - 4, sel.h - 4); ctx.restore(); }
   }
+  // The layout stays while the same groups are shown at about the same shares: the tiles keep their places (only
+  // their colours move); laid out again on a drill, a resize, a new group or one whose share moved by over 10%.
+  let lay = null;
+  function layout(items, w, h) {
+    const tot = items.reduce((s, it) => s + it.v, 0) || 1;
+    const key = `${S.parent}|${S.tf}|${sessOf()}|${Math.round(w)}x${Math.round(h)}`;
+    const ids = items.map((it) => it.r.id).sort().join(",");
+    const keep = lay && lay.key === key && lay.ids === ids &&
+      items.every((it) => { const s0 = lay.share[it.r.id]; return s0 != null && Math.abs(it.v / tot - s0) <= 0.1 * s0; });
+    if (keep) {
+      const byId = Object.fromEntries(items.map((it) => [it.r.id, it.r]));
+      return lay.rects.map((t) => ({ ...t, r: byId[t.r.id] }));
+    }
+    const rects = squarify(items, 0, 0, w, h);
+    lay = { key, ids, share: Object.fromEntries(items.map((it) => [it.r.id, it.v / tot])), rects };
+    return rects;
+  }
+  const lum = (c) => {                                     // a fill's relative luminance (rgb(...) or #hex)
+    const m = c.match(/\d+/g), v = c.startsWith("#") ? hex(c) : (m || [0, 0, 0]).slice(0, 3).map(Number);
+    const ch = v.map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
   function drawEdges() {                                   // rotation: solid = net buying pressure agrees
     const E = (S.data && S.data.edges) || [], at = {};
     for (const t of S.rects) at[t.r.id] = [t.x + t.w / 2, t.y + t.h / 2];
@@ -238,7 +279,7 @@
         : S.sort === "z" ? Math.abs(b.z || 0) - Math.abs(a.z || 0) : (b.gross_usd || 0) - (a.gross_usd || 0));
     $("usTable").innerHTML = `<thead><tr>${head.map((h) => `<th${keyOf[h] ? ` data-sort="${keyOf[h]}" class="sortable"` : ""}>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
       sorted.map((r) => stock
-        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${esc(r.symbol)}${r.approx ? ' <span class="muted" title="Placed by Finnhub (peers or its industry), not by an S&amp;P list">approx.</span>' : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
+        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.symbol)}${r.approx ? ' <span class="muted" title="Placed by Finnhub (peers or its industry), not by an S&amp;P list">approx.</span>' : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
           `<td>${r.phi == null ? "—" : r.phi.toFixed(3)}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
         : `<tr data-id="${esc(r.id)}" class="drill"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.name)}${r.thin ? ' <span class="muted">thin</span>' : ""}${r.dominance && r.dominance.dominated ? ` <span class="muted">◐ ${esc((r.top[0] || {}).symbol || "")}</span>` : ""}</td>` +
           `<td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
@@ -264,9 +305,9 @@
   async function spark() {
     const box = $("usSpark"), d = S.data;
     if (!d || d.tf !== "today" || d.session !== "reg" || d.stocks) { box.innerHTML = ""; return; }
-    const id = d.parent, now = Date.now();
-    if (sparkAt.id === id && sparkAt.gen === d.gen) return;
-    if (sparkAt.id === id && now - sparkAt.t < 60000 && sparkAt.html) { box.innerHTML = sparkAt.html; return; }
+    const id = d.parent, now = Date.now(), key = `${id}|${S.lane}|${LIGHT ? "light" : "dark"}`;
+    if (sparkAt.key === key && sparkAt.gen === d.gen) return;
+    if (sparkAt.key === key && now - sparkAt.t < 60000 && sparkAt.html) { box.innerHTML = sparkAt.html; return; }
     try {
       const h = await (await fetch(`/api/v1/us/history/${encodeURIComponent(id)}?${q({ res: "5m", lane: S.lane })}`, { cache: "no-store" })).json();
       const P = h.points || [];
@@ -284,15 +325,16 @@
         `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" aria-label="today's index and its usual range">${poly ? `<polygon points="${poly}" fill="${COL.neu}" fill-opacity="0.18"/>` : ""}` +
         `<polyline points="${line}" fill="none" stroke="${COL.text}" stroke-width="1.6"/></svg>` +
         `<svg viewBox="0 0 ${W} 12" width="100%" height="12" aria-label="net buying pressure by 5 minutes">${cells}</svg>`;
-      sparkAt = { id, gen: d.gen, t: now, html };
+      sparkAt = { id, key, gen: d.gen, t: now, html };
       if (S.data && S.data.parent === id) box.innerHTML = html;
     } catch { box.innerHTML = ""; }
   }
   function taxHtml(d) {                                   // how much of the dollars is placed approximately
     const t = d.taxonomy || {}, bits = [];
+    const prompt = (t.prompt || t.review) ? `<div class="note us-prompt">${esc(t.prompt || t.review)}</div>` : "";
     if (t.approx_share) bits.push(`${(t.approx_share * 100).toFixed(1)}% of the dollars in stocks placed approximately (Finnhub)`);
     if (t.unclassified_share) bits.push(`${(t.unclassified_share * 100).toFixed(1)}% Unclassified`);
-    return bits.length ? `<div class="note muted">${esc(bits.join(" · "))}</div>` : "";
+    return prompt + (bits.length ? `<div class="note muted">${esc(bits.join(" · "))}</div>` : "");
   }
   function edgesHtml(d, rows) {
     const E = d.edges || [];
@@ -310,7 +352,16 @@
     if (LEVEL_OF(id) === "stock") return;
     S.crumbs.push({ id, name }); S.parent = id; writeHash(); refresh();
   }
-  function up(i) { S.crumbs = S.crumbs.slice(0, i + 1); S.parent = S.crumbs[i].id; writeHash(); refresh(); }
+  function up(i) {                                         // a crumb's level: through its single-child chain
+    while (S.crumbs[i + 1] && S.crumbs[i + 1].skip) i++;
+    S.crumbs = S.crumbs.slice(0, i + 1); S.parent = S.crumbs[i].id; writeHash(); refresh();
+  }
+  function back() {                                        // Escape: the level above what is shown, past any skipped
+    let i = S.crumbs.length - 2;
+    while (i > 0 && S.crumbs[i + 1] && S.crumbs[i + 1].skip) i--;
+    if (i >= 0 && S.crumbs[i + 1] && S.crumbs[i + 1].skip) return;   // (the market's own single child: nothing above)
+    if (i >= 0) { S.crumbs = S.crumbs.slice(0, i + 1); S.parent = S.crumbs[i].id; writeHash(); refresh(); }
+  }
   function writeHash() { const h = `#/us/${S.parent}`; if (location.hash !== h) history.pushState(null, "", h); }
   $("usCrumbs").addEventListener("click", (e) => { const a = e.target.closest("a[data-i]"); if (!a) return; e.preventDefault(); up(+a.dataset.i); });
   const PHONE = window.matchMedia("(max-width: 640px)");
@@ -334,24 +385,33 @@
     const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA");
     if (e.key === "/" && !typing) { e.preventDefault(); $("usSearch").focus(); return; }
     if (typing) return;
-    if (e.key === "Escape") { if (!$("usSheet").hidden) { $("usSheet").hidden = true; return; } if (S.crumbs.length > 1) up(S.crumbs.length - 2); return; }
-    if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && S.rects.length) {
-      e.preventDefault(); S.sel = ((S.sel == null ? -1 : S.sel) + (e.key === "ArrowRight" ? 1 : -1) + S.rects.length) % S.rects.length; draw(); return;
+    if (e.key === "Escape") { if (!$("usSheet").hidden) { $("usSheet").hidden = true; return; } if (S.crumbs.length > 1) back(); return; }
+    if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && S.rects.length) {     // (the selection is a group's id)
+      e.preventDefault(); const at = S.rects.findIndex((t) => t.r.id === S.selId);
+      const n = ((at < 0 ? -1 : at) + (e.key === "ArrowRight" ? 1 : -1) + S.rects.length) % S.rects.length;
+      S.selId = S.rects[n].r.id; draw(); return;
     }
-    if (e.key === "Enter" && S.sel != null && S.rects[S.sel] && !S.rects[S.sel].r.symbol) { const r = S.rects[S.sel].r; S.sel = null; drill(r.id, r.name); }
+    const st = S.rects.find((t) => t.r.id === S.selId);
+    if (e.key === "Enter" && st && !st.r.symbol) { S.selId = null; drill(st.r.id, st.r.name); }
   });
   let searchTimer = null, results = [];
-  $("usSearch").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(search, 200); });
-  $("usSearch").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && results.length) { e.preventDefault(); go(results[0]); }
-    if (e.key === "Escape") { $("usSearch").value = ""; $("usResults").hidden = true; $("usSearch").blur(); }
+  $("usSearch").addEventListener("input", () => { results = []; clearTimeout(searchTimer); searchTimer = setTimeout(search, 200); });
+  $("usSearch").addEventListener("keydown", async (e) => {
+    if (e.key === "Enter") {                               // (this query's results, asked now if they are not in)
+      e.preventDefault(); clearTimeout(searchTimer);
+      if (!results.length || results.q !== $("usSearch").value.trim()) await search();
+      if (results.length) go(results[0]);
+    }
+    if (e.key === "Escape") { results = []; $("usSearch").value = ""; $("usResults").hidden = true; $("usSearch").blur(); }
   });
   async function search() {
     const v = $("usSearch").value.trim();
     if (!v) { $("usResults").hidden = true; return; }
     try {
       const j = await (await fetch(`/api/v1/us/search?${q({ q: v, limit: 12 })}`, { cache: "no-store" })).json();
+      if ($("usSearch").value.trim() !== v) return;          // (an older query's answer)
       results = j.results || [];
+      results.q = v;
       $("usResults").innerHTML = results.length ? results.map((x, i) => `<div class="us-result" role="option" data-i="${i}">${x.kind === "stock"
         ? `<b>${esc(x.symbol)}</b> ${esc(x.name)}${x.approx ? ' <span class="muted">approx.</span>' : ""}` : `${esc(x.name)} <span class="muted">${esc(x.level.replace("_", " "))}</span>`}</div>`).join("")
         : `<div class="us-result muted">Nothing matches</div>`;
@@ -360,7 +420,7 @@
   }
   $("usResults").addEventListener("click", (e) => { const el = e.target.closest("[data-i]"); if (el) go(results[+el.dataset.i]); });
   function go(x) {                                         // a group: drill to it; a stock: to its sub-industry, marked
-    $("usResults").hidden = true; $("usSearch").value = ""; $("usSearch").blur();
+    $("usResults").hidden = true; $("usSearch").value = ""; $("usSearch").blur(); results = [];
     if (x.kind === "stock") { S.focus = x.symbol; location.hash = "#/us/" + x.path[x.path.length - 1]; }
     else location.hash = "#/us/" + x.id;
   }
@@ -385,8 +445,10 @@
     const r = t.r;
     prefetch(r);
     tip.innerHTML = tipHtml(r);
-    tip.hidden = false; const w = canvas.parentElement.getBoundingClientRect();
-    tip.style.left = Math.min(e.clientX - w.left + 14, w.width - 320) + "px"; tip.style.top = Math.min(e.clientY - w.top + 14, w.height - 120) + "px";
+    tip.hidden = false; const w = canvas.parentElement.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
+    const x = e.clientX - w.left, y = e.clientY - w.top;
+    tip.style.left = Math.max(4, Math.min(x + 14, w.width - tw - 4)) + "px";
+    tip.style.top = Math.max(4, y + 14 + th <= w.height ? y + 14 : y - th - 10) + "px";
   });
   function tipHtml(r) {
     return `<b>${esc(r.symbol || r.name)}</b>${r.symbol ? ` <span class="muted">${esc(r.name || "")}</span>` : ` <span class="muted">${r.traded}/${r.members} traded</span>`}` +

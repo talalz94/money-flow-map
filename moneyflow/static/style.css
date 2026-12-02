@@ -30,6 +30,13 @@
 :root[data-theme="light"] .card-h { color: var(--text); }
 :root[data-theme="light"] .wire { background: var(--bg2); }
 :root[data-theme="light"] .tip .tfrow div, :root[data-theme="light"] .tipspark { background: var(--bg2); }
+/* the light theme's text: the dark theme's literal light greys were 1.6:1 on white */
+:root[data-theme="light"] .subtitle, :root[data-theme="light"] .fed-when, :root[data-theme="light"] .fed-sched { color: var(--muted); }
+:root[data-theme="light"] .tag { color: var(--text); }
+:root[data-theme="light"] .tag.flow { border-color: var(--blue); color: var(--blue); }
+:root[data-theme="light"] .b-live { color: #0b7a4b; }
+:root[data-theme="light"] .b-closed { color: var(--muted); }
+:root[data-theme="light"] .b-stale, :root[data-theme="light"] .b-no_data { color: #b0233d; }
 :root[data-theme="light"] .mapwrap {
   --bg: #07090c; --bg2: #0d1116; --panel: #0f141a; --line: #1f2731; --text: #e8edf3; --muted: #8592a3; --dim: #5b6777;
   background: radial-gradient(900px 520px at 40% 45%, #0e151d 0%, #07090c 70%); border-radius: 10px; color: var(--text);
@@ -137,6 +144,7 @@ h1 { margin: 0; font: 700 30px/1 var(--wide); letter-spacing: .2em; }
 .up { color: var(--in); } .down { color: var(--out); } .flat { color: var(--muted); }
 .fed-count { font: 700 30px/1.1 var(--mono); letter-spacing: .02em; }
 .fed-when { color: #c4ccd6; font-size: 12.5px; margin-top: 4px; }
+.fed-sched { color: #c4ccd6; }
 .fed-events { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .fed-events div { padding: 2px 0; }
 .bullets { list-style: none; margin: 0; padding: 0; }

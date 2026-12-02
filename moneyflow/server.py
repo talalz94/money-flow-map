@@ -237,17 +237,23 @@ def make_guard(scfg: dict, idle: IdleGuard):
         allowed.add(str(scfg.get("host")).lower())
     cors = scfg.get("cors_origin", "*")
 
+    def refuse(path: str, code: str, message: str, status: int):
+        # the US view's contract has an error object (code, message); the map's endpoints keep their text
+        if path.startswith("/api/v1/us"):
+            return _json({"error": {"code": code, "message": message}}, status)
+        return _json({"error": message}, status)
+
     @web.middleware
     async def guard(request, handler):
         raw_host = (request.host or "").lower()             # host names are case-insensitive
         host = raw_host.rsplit(":", 1)[0] if not raw_host.startswith("[") else raw_host.split("]")[0] + "]"
-        if host not in allowed and "*" not in allowed:
-            return _json({"error": "host not allowed"}, 403)
         path = request.path
+        if host not in allowed and "*" not in allowed:
+            return refuse(path, "forbidden", "host not allowed", 403)
         if token and (path.startswith("/api") or path in ("/ws", "/sse")):
             got = request.headers.get("X-Moneyflow-Token") or request.query.get("token")
             if got != token:
-                return _json({"error": "token required"}, 401)
+                return refuse(path, "unauthorized", "token required", 401)
         idle.touch(what=f"request {path}")
         if request.method == "OPTIONS":
             resp = web.Response(status=204)
