@@ -284,22 +284,29 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             resp.headers["Access-Control-Allow-Origin"] = cors
         await resp.prepare(request)
         idle.stream_opened()
-        sent_gen, last_send, last_beat = None, 0.0, 0.0
+        sent_gen, last_send, last_beat, sent_why = None, 0.0, 0.0, None
         loop = asyncio.get_running_loop()
         try:
             while not stopping.is_set():
                 t = loop.time()
                 if p.get("lane") == "live":
                     service.activate("live")             # (an open live stream keeps the live lane on)
-                data = None
-                if service.ready() and service.gen != sent_gen and t - last_send >= SSE_MIN_S:
-                    try:
-                        data = trim(build(service, topic, p, request.query), p.get("fields"))
-                    except NotReady:
-                        data = None                  # (the last session is loading: sent once it is in)
+                data, why = None, None
+                if service.gen != sent_gen and t - last_send >= SSE_MIN_S:
+                    if not service.ready():
+                        why = f"warming up: {service.detail}"
+                    else:
+                        try:
+                            data = trim(build(service, topic, p, request.query), p.get("fields"))
+                        except NotReady as e:
+                            why = f"warming up: {e}"     # (its data follow once they are in)
                 if data is not None:
                     await resp.write(f"event: {topic}\ndata: {_body(data)}\n\n".encode())
-                    sent_gen, last_send, last_beat = service.gen, t, t
+                    sent_gen, last_send, last_beat, sent_why = service.gen, t, t, None
+                elif why is not None and why != sent_why:
+                    body = _body({"code": "us_market_unavailable", "message": why})
+                    await resp.write(f"event: unavailable\ndata: {body}\n\n".encode())
+                    sent_why, last_beat = why, t
                 elif t - last_beat >= KEEPALIVE_S:
                     await resp.write(b": keep-alive\n\n")
                     last_beat = t
@@ -332,19 +339,28 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                 if any(s["p"].get("lane") == "live" for s in subs.values()):
                     service.activate("live")
                 for sid, s in list(subs.items()):
-                    if not service.ready() or service.gen == s["gen"] or loop.time() - s["last"] < SSE_MIN_S:
+                    if service.gen == s["gen"] or loop.time() - s["last"] < SSE_MIN_S:
                         continue
+                    why = None
                     try:
+                        if not service.ready():
+                            raise NotReady(service.detail)
                         data = trim(build(service, s["topic"], s["p"], s["q"]), s["p"].get("fields"))
-                    except NotReady:
-                        continue
+                    except NotReady as e:
+                        why = f"warming up: {e}"
                     except (KeyError, BadParam) as e:
                         subs.pop(sid, None)
                         await send({"type": "error", "sub": sid, "error": {"code": "not_found" if isinstance(e, KeyError)
                                                                            else "bad_param", "message": str(e)}})
                         continue
+                    if why is not None:
+                        if why != s.get("why"):             # (once a reason: its data follow once they are in)
+                            s["why"] = why
+                            await send({"type": "unavailable", "sub": sid,
+                                        "error": {"code": "us_market_unavailable", "message": why}})
+                        continue
                     await send({"type": s["topic"], "sub": sid, "gen": service.gen, "data": data})
-                    s["gen"], s["last"] = service.gen, loop.time()
+                    s["gen"], s["last"], s["why"] = service.gen, loop.time(), None
                 try:
                     await asyncio.wait_for(stopping.wait(), timeout=1.0)
                 except asyncio.TimeoutError:

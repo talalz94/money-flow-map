@@ -74,8 +74,10 @@
     if (!S.visible) return;
     const level = NEXT[LEVEL_OF(S.parent)] || "stock";
     S.want = { parent: S.parent, level };
+    stale(true);                                    // (until this window's data come: never the last one's as its)
     es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane })}`);
     es.addEventListener("snapshot", (ev) => { try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
+    es.addEventListener("unavailable", (ev) => { try { showState(esc(JSON.parse(ev.data).message)); } catch (e) { console.error(e); } });
     es.onerror = () => { if (!S.data) checkStatus(); };
     checkStatus();
   }
@@ -105,8 +107,9 @@
     if (!d.stocks && rows.length === 1 && rows[0].id !== S.parent) {   // a single child: skip the level
       S.crumbs.push({ id: rows[0].id, name: rows[0].name }); S.parent = rows[0].id; return open();
     }
-    hideState(); clearTimeout(statusTimer); render();
+    hideState(); stale(false); clearTimeout(statusTimer); render();
   }
+  function stale(on) { root.classList.toggle("us-stale", on); }
   function refresh() { S.data = null; syncSess(); open(); }
   function showState(html) { const s = $("usState"); s.innerHTML = html; s.hidden = false; }
   function hideState() { $("usState").hidden = true; }

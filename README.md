@@ -923,8 +923,8 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 | `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]` |
 | `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds) |
 | `GET /api/v1/us/search?q=&limit=` | stocks (by symbol and name) and groups (by name), each with its path |
-| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s |
-| `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s; at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
+| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason |
+| `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s (while they are not in, `{"type": "unavailable", "sub", "error"}` with the reason, once a reason); at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
 
 `fields=core` (the main figures of each row) or `fields=net_usd,flow_z,...` trims the rows; `format=csv` gives
 the rows (snapshot, a group's stocks, movers) as CSV. Each session the history holds is also appended once to
@@ -2510,6 +2510,20 @@ against a new close, as before.
   pre-market then read against 13 sessions: the market's rvol 0.78, flow z -0.12. With no member's return
   known (no previous close yet), breadth's up-volume share is null and the view shows a dash, not 0 / 0.
 - **Tests: 507 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: what a window waits for (2 Dec 2026).** Found in the tab on live data: a window not ready
+yet (1W or 1M while history comes in, on a first run up to half an hour) left the previous window's figures on
+screen under the new chip, with no word; and during a first use's catch-up, today's windows showed today's empty
+or partial book, every sector at $0. Now today's windows wait for today's catch-up (503, "warming up"); the streams
+say why they send nothing (an `unavailable` event or message, additive); the tab dims the last window's figures
+the moment the window changes and shows the reason until its own arrive; the map's US card says "warming up".
+- **Checked live** (the view on its own, `serve`): a restart's warm-up showed its reason over an empty map, never
+  a table of zeros; 1M then answered (21 sessions: $14.4 trillion traded, net -$118B, flow z -0.9, return
+  -2.7%); a window change dims the last window's figures until the new ones come (200 ms for TODAY). The same
+  run fetched 10 sessions of history again and merged their extended hours with the fix above: each kept its
+  09:30 bucket's net as before the merge. The self-test's US checks (`--us`) passed against it, 16 of 16: each
+  window's live snapshot matches its JSON Schema, the sectors add up to the market.
+- **Tests: 509 pass** (and 1 skipped on a clean copy).
 
 ---
 

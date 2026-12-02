@@ -988,3 +988,68 @@ def test_merging_the_extended_hours_leaves_each_regular_session_as_it_was(tmp_pa
     after = {d: regular(d) for d in dates}
     assert all(e for e, _ in after.values())
     assert [d for d in dates if after[d][1] != before[d][1]] == []
+
+
+
+def test_todays_windows_wait_for_todays_catch_up(tmp_path, keys, small):
+    """A first use at 11:00: until today's catch-up is in, today's windows are not ready (a part of the day read as
+    the day would show too little), never a table of zeros; then they answer."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+
+    async def until_book():
+        for _ in range(20):
+            await svc.round()
+            if svc.book is not None:
+                return
+    asyncio.run(until_book())
+    assert svc.book is not None and svc.state == "warming"
+    with pytest.raises(svcmod.NotReady):
+        svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    with pytest.raises(svcmod.NotReady) as e:
+        svc.snapshot("1m", "sector", "us:mkt", "reg", "confirmed")
+    assert not str(e.value).startswith("history")                       # (the warm-up said, not "0 of 20")
+    run_until_ready(svc)
+    assert svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")["market"]["gross_usd"] > 0
+
+
+def test_the_streams_say_why_they_wait(tmp_path, keys, small):
+    """SSE: an `unavailable` event with the reason while the view warms up, then its topic once ready; the
+    WebSocket: an `unavailable` message for the subscription, then its data."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, _Idle())
+        async with TestClient(TestServer(app)) as c:
+            r = await c.get("/api/v1/us/sse?tf=today&level=sector")
+            first = (await asyncio.wait_for(r.content.readuntil(b"\n\n"), 10)).decode()
+            assert first.startswith("event: unavailable") and "us_market_unavailable" in first and "warming up" in first
+            ws = await c.ws_connect("/api/v1/us/ws")
+            assert (await ws.receive_json())["type"] == "hello"
+            await ws.send_json({"op": "subscribe", "id": "a", "topic": "snapshot", "level": "sector"})
+            seen = []
+            while not any(m["type"] == "unavailable" for m in seen):
+                seen.append(await asyncio.wait_for(ws.receive_json(), 10))
+            u = next(m for m in seen if m["type"] == "unavailable")
+            assert u["sub"] == "a" and u["error"]["code"] == "us_market_unavailable"
+            for _ in range(80):
+                await svc.round()
+                for t in (svc._backfill_task, svc._labels_task, svc._sec_task):
+                    if t is not None and not t.done():
+                        await t
+                if svc.state == "ready":
+                    break
+            ev = ""
+            while not ev.startswith("event: snapshot"):
+                ev = (await asyncio.wait_for(r.content.readuntil(b"\n\n"), 15)).decode()
+            r.close()
+            m = {"type": None}
+            while m["type"] != "snapshot":
+                m = await asyncio.wait_for(ws.receive_json(), 15)
+            assert m["sub"] == "a" and m["data"]["market"]["gross_usd"] > 0
+            await ws.close()
+    asyncio.run(go())

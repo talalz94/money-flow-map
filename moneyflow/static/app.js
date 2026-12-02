@@ -651,7 +651,13 @@
       if (!ix.active || S.paused) {
         body.innerHTML = `Sectors, industries and stocks: <a href="#/us">open the US stocks view →</a>`;
       } else {
-        const sn = await (await fetch(`/api/v1/us/snapshot?level=sector&fields=core${tq ? "&" + tq : ""}`, { cache: "no-store" })).json();
+        const sr = await fetch(`/api/v1/us/snapshot?level=sector&fields=core${tq ? "&" + tq : ""}`, { cache: "no-store" });
+        const sn = await sr.json();
+        if (!sr.ok || !sn.window) {
+          body.innerHTML = `${esc((sn.error && sn.error.message) || "warming up")}<br><a href="#/us">Open the US stocks view →</a>`;
+          usCardTimer = setTimeout(usCard, 15000);
+          return;
+        }
         const m = sn.market || {}, e = (sn.edges || [])[0], nm = Object.fromEntries((sn.groups || []).map((g) => [g.id, g.name]));
         body.innerHTML = `${esc(sn.window.label)}<br>$${(m.gross_usd / 1e9).toFixed(1)}B traded, net <span class="${cls(m.net_usd)}">${fmtUsd(m.net_usd)}</span>` +
           (e ? `<br>Strongest rotation: ${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}${e.flow_confirmed ? "" : " (price only)"}` : "") +

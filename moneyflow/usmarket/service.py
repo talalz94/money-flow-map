@@ -1454,6 +1454,8 @@ class UsMarketService:
         the session before it and whose baselines leave it out."""
         bk = self.book
         if bk is not None and w.trade_date == bk.date:
+            if self.state == "warming":                 # (today's catch-up under way: a part of the day, not it)
+                raise NotReady(self.detail or "starting")
             want = sessions.trading_date_on_or_before(w.trade_date - dt.timedelta(days=1))
             prev = self.prev_close if self.anchor_date == want else [NAN] * len(self.symbols)
             return bk, prev, self.tables
@@ -1556,6 +1558,8 @@ class UsMarketService:
         """Each stock's totals over a 1W / 1M window: ([({gross, net, est}, return)] by stock, the history days,
         today's book or None). The past sessions come from history (their regular sessions), today's from the book
         while it is one of them; the return runs from the close before the first session to the last price."""
+        if self.state == "warming":                     # (history's tables and today's catch-up still loading)
+            raise NotReady(self.detail or "starting")
         key = (self.gen, "span", w.tf, w.dates, w.k1, lane)
         hit = self._frames.get(key)
         if hit is not None:

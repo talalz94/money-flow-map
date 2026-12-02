@@ -34,6 +34,7 @@
 .us-table .down { color: var(--out); }
 .us-notices { font: 11px var(--sans); line-height: 1.5; }
 .us-state { background: color-mix(in srgb, var(--bg) 72%, transparent); }
+.us-stale #usFresh, .us-stale .us-side, .us-stale .us-tablewrap, .us-stale #usNotices { opacity: .35; }
 .us-searchwrap { position: relative; flex: 1 1 220px; max-width: 360px; }
 .us-searchwrap input { width: 100%; background: var(--bg2); color: var(--text); border: 1px solid var(--line2); border-radius: 6px; padding: 6px 10px; font: 13px var(--sans); }
 .us-results { position: absolute; z-index: 20; left: 0; right: 0; top: 34px; background: var(--panel); border: 1px solid var(--line2); border-radius: 6px; max-height: 320px; overflow-y: auto; }
