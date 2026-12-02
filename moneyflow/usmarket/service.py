@@ -2156,7 +2156,9 @@ class UsMarketService:
         pg = mkt if p == 0 else grp(p)                                      # the group drilled into (its own read)
         path, a = [], p                                                     # ...and its ancestors (the breadcrumb)
         while a is not None:
-            path.append({"id": self.tree.ids[a], "name": self.tree.name[a]})
+            up = self.tree.parent[a]                # (an only child: the tab passes it going up or down)
+            path.append({"id": self.tree.ids[a], "name": self.tree.name[a],
+                         "single": up is not None and len(self.tree.children[up]) == 1})
             a = self.tree.parent[a]
         edge_list, no_edge = [], {}
         if level != "stock" and not self._rows_for(level, parent):

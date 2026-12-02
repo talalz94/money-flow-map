@@ -35,7 +35,7 @@
     "market": {"$ref": "#/$defs/totals"},
     "parent_group": {"$ref": "#/$defs/totals", "description": "the group drilled into (parent): its own figures (the market's at us:mkt)"},
     "path": {"type": "array", "description": "the parent's ancestors from the market down, itself last (a breadcrumb)",
-      "items": {"type": "object", "required": ["id", "name"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}},
+      "items": {"type": "object", "required": ["id", "name"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "single": {"type": "boolean", "description": "its parent's only child: the tab passes it going up"}}}},
     "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}},
     "stocks": {"type": "array", "items": {"$ref": "#/$defs/stock"}},
     "edges": {"type": "array", "description": "rotation among the groups (inferred, never observed): from the group dollars left to the one they went to",

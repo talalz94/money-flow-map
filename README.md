@@ -2662,6 +2662,11 @@ harness at full size (1,500 stocks of a 5,000-symbol directory, 22 sessions, 298
   is scaled to its minutes now. Learning both together (history measured again) is a later step.
 - **Tests: 537 pass** (and 1 skipped on a clean copy).
 
+**The US stocks view: Escape past an only child, found live (3 Dec 2026).** Checked in the tab on live data, the
+fix above still stayed put: each update rebuilt the crumbs from the server's path, which did not say which levels
+were an only child. The path marks them now (`path[].single`), so Escape and a crumb pass them (NVDA's search
+result, four levels down a chain of only children: Escape back to Information Technology).
+
 ---
 
 ## 11. Limits: what is real-time and what is not

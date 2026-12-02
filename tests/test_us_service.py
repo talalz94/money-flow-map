@@ -1487,8 +1487,12 @@ def test_without_a_contact_the_sectors_come_from_the_funds_and_finnhub(tmp_path,
     g = snap["groups"][0]["id"]
     ind = svc.snapshot("today", "industry_group", g, "reg", "confirmed")
     assert ind["groups"] and all(x["level"] == "industry_group" for x in ind["groups"])
-    below = svc.snapshot("today", "industry", ind["groups"][0]["id"], "reg", "confirmed")["groups"]
+    deeper = svc.snapshot("today", "industry", ind["groups"][0]["id"], "reg", "confirmed")
+    below = deeper["groups"]
     assert len(below) == 1                                               # (no GICS industries: one level the tab skips)
+    # the path marks an only child (each update rebuilt the tab's crumbs from it: without the mark Escape re-opened
+    # the only child and stayed put)
+    assert [x.get("single") for x in deeper["path"]] == [False, False, len(ind["groups"]) == 1]
     st = svc.snapshot("today", "stock", ind["groups"][0]["id"], "reg", "confirmed")
     assert st["stocks"] and all(s["approx"] for s in st["stocks"])
     assert len([c for c in host.session.calls if "wikipedia.org" in c]) == 1      # (once a day without a contact)

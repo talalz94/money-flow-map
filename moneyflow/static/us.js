@@ -127,7 +127,7 @@
   }
   function onData(d) {
     if (!S.want || d.parent !== S.want.parent) return;      // (a stream of an earlier view, closing)
-    if (d.path && d.path.length) S.crumbs = d.path.map((x) => ({ id: x.id, name: x.name }));   // (deep links, Back)
+    if (d.path && d.path.length) S.crumbs = d.path.map((x) => ({ id: x.id, name: x.name, skip: !!x.single }));   // (deep links, Back)
     S.data = d;
     const rows = d.groups || d.stocks || [];
     if (!d.stocks && rows.length === 1 && rows[0].id !== S.parent) {   // a single child: skip the level
