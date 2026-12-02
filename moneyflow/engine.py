@@ -171,6 +171,15 @@ class Engine:
         self._stock_book = None                  # the latest screen's book: the 1M screen runs again with it
         self._eased: dict[tuple, float] = {}     # (window, perpetual) -> the screen run at which its move eased
         self.build()
+        # The US stocks view (its own tab and API, off unless [us_market] enabled): its own Alpaca REST lanes,
+        # budget and cache folder; nothing of the map's is touched. A failure to start it leaves the map running.
+        self.us = None
+        from . import usmarket
+        if usmarket.enabled(cfg):
+            try:
+                self.us = usmarket.create(self)
+            except Exception as e:  # noqa: BLE001 - the map runs without it
+                log.warning("US stocks view disabled (error at start): %s", self.keys.redact(str(e))[:200])
 
     # ── construction ────────────────────────────────────────────────────────────────────────
     def instrument(self, source: str, symbol: str, hours: str | None = None, volume: bool = False,
@@ -299,6 +308,8 @@ class Engine:
         if self.stock_slots() and "binance_fut" in c:
             from . import stocks
             c["stocks"] = stocks.StockScanner(self.ctx, self.stock_cfg)
+        if getattr(self, "us", None) is not None:
+            c["us_market"] = self.us.connector
         self.connectors = c
 
     # ── the notable-stock slot(s) ───────────────────────────────────────────────────────────

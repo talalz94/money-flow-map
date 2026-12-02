@@ -1,0 +1,1020 @@
+"""The US view's service: its state for the run, its jobs, and its read API.
+
+Each round (the connector's) does the next job that is due, in the design's order of priority:
+  1. what a first run cannot do without: the classification (Wikipedia), then the universe (the symbol
+     directory ranked by 20 sessions of SIP daily bars);
+  2. the lanes: the live lane while someone watches the live estimate (HOT: IEX 1-minute bars every minute,
+     08:00-17:00), then the confirmed lane (SIP 5-minute bars every 5 minutes, a bucket's end + 16 min 20 s),
+     whose first call is today's catch-up (04:00 to 16 minutes ago; a past session's whole day at once);
+  3. the close-out (the trade date's day file, after the late session), and the pinned last session's book (the
+     regular session before 09:30 shows the last one: read from its day file, no request);
+  4. history: the last `history_sessions` regular sessions of SIP 5-minute bars, newest first, a day file each,
+     as a task beside the rounds (the budget serves the lanes first). Alpaca's pages count minute bars (10,000
+     a page, ~2,000 five-minute bars): a session of 1,500 stocks is ~55 requests;
+  5. the weekly refresh of the classification and the universe, outside the US day session.
+Nothing runs before first use in a run (activate = on_use), nothing before the map's history is in.
+
+Reads build their payload lazily per generation (`gen` changes with the data), cached by their parameters."""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import math
+from collections import OrderedDict, deque
+from pathlib import Path
+
+from .. import clock, stats
+from . import CONTRACT_ID, book as B, bvc, config as uscfg, reads, sessions, store, tables, taxonomy as tx, tree as T
+from . import universe as U
+from .budget import Budget
+from .sources import alpaca as A, reference
+
+log = logging.getLogger("moneyflow.usmarket")
+
+WEEK = 7 * 86400
+IEX_PRIOR = 0.025                       # IEX's share of US dollars traded: the prior a stock's own share shrinks to
+HOT_S = 600.0                           # the live lane runs while someone asked for it in the last 10 minutes
+CONFIRMED_LAG_S = 16 * 60 + 20          # a bucket is asked for 16 min 20 s after it ends (the SIP embargo: 15 min)
+BACKFILL_RETRY_S = 120.0                # a history session that failed: the task starts again 2 minutes later
+REFUSED_RETRY_S = 600.0                 # keys Alpaca refused (this module's own requests): asked again 10 min later
+NAN = float("nan")
+NOTICES = [
+    "Derived figures only; net buying pressure is an estimate (every trade has a buyer and a seller); not advice.",
+    tx.NOTICE_GICS,
+    "Market data from Alpaca (personal use): IEX in real time, SIP (every venue) 16-21 minutes late.",
+]
+LEVELS = ("sector", "industry_group", "industry", "sub_industry", "stock")
+TFS = ("1h", "today")
+
+
+class NotReady(Exception):
+    """A read the module cannot answer yet (the API's 503 "warming up")."""
+
+
+def _iso(ts: float | None) -> str | None:
+    return None if ts is None else clock.iso(ts)
+
+
+def _z(ts: float) -> str:
+    return clock.iso(ts).replace(".000Z", "Z")
+
+
+def _date(s) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(s) if s else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _closes(head: dict, cols: dict, d: dt.date) -> dict[str, float]:
+    """Each stock's last regular-session close in a day file (the next session's anchor)."""
+    ck = min(bvc.regular_close_k(d), head["buckets"] - 1)
+    out = {}
+    for j, s in enumerate(head["symbols"]):
+        for k in range(ck, bvc.REG_OPEN_K - 1, -1):
+            c = cols["close"][k][j]
+            if c == c and c > 0:
+                out[s] = c
+                break
+    return out
+
+
+def _load_day_into(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict[str, int]) -> None:
+    """A day file's buckets into a book, as confirmed (SIP)."""
+    for j, s in enumerate(head["symbols"]):
+        i = sym_index.get(s)
+        if i is None:
+            continue
+        for k in range(min(head["buckets"], bvc.DAY_BUCKETS)):
+            g, c, n = cols["gross"][k][j], cols["close"][k][j], cols["net"][k][j]
+            if c == c:
+                bk.o[k][i] = bk.c[k][i] = c
+            if g == g and g > 0:
+                n = n if n == n else 0.0
+                bk.gross[k][i], bk.net[k][i], bk.state[k][i] = g, n, B.SIP
+                if bk.groups is not None:
+                    bk.groups[k].add(i, gross=g, net=n, auction=g if k == bk.auction_k else 0.0)
+
+
+def _day_cols(bk: B.TodayBook) -> dict:
+    from array import array
+    return {"close": [array("f", bk.c[k]) for k in range(bvc.DAY_BUCKETS)],
+            "gross": [array("f", bk.gross[k]) for k in range(bvc.DAY_BUCKETS)],
+            "net": [array("f", bk.net[k]) for k in range(bvc.DAY_BUCKETS)]}
+
+
+def _sigma5_of(s5: list[float], u: list[float], i: int, k: int, price: float, td: dt.date) -> float:
+    seg = bvc.segment(td, k)
+    j = k - bvc.REG_OPEN_K
+    slot = u[j] if seg == bvc.REG and 0 <= j < len(u) else 1.0
+    return bvc.sigma5(s5[i], slot, price)
+
+
+def fill_sip(bk: B.TodayBook, bars: dict, k_lo: int, k_hi: int, sym_index: dict[str, int], symbols: list[str],
+             s5: list[float], u: list[float], quarantined: set) -> None:
+    """SIP 5-minute bars into buckets [k_lo, k_hi) of a book. A stock asked for with no bar in a covered bucket
+    did not trade there (SIP_ZERO); one not asked (quarantined: Alpaca refused it) stays unknown."""
+    seen = set()
+    for sym, bs in bars.items():
+        i = sym_index.get(sym)
+        if i is None:
+            continue
+        for b in bs:
+            k = bvc.bucket_of(clock.parse_iso(b["t"]), bk.date)
+            if k is None or not (k_lo <= k < k_hi):
+                continue
+            bk.apply(i, k, b["o"], b["c"], b["v"] * b["vw"], "sip", _sigma5_of(s5, u, i, k, b["c"], bk.date))
+            seen.add((i, k))
+    for i, s in enumerate(symbols):
+        q = s in quarantined
+        for k in range(k_lo, k_hi):
+            if (i, k) not in seen and bk.state[k][i] != B.SIP:
+                if q:
+                    bk.unknown(i, k)
+                else:
+                    bk.zero(i, k)
+
+
+class UsMarketService:
+    RETRY_FIRST_S, RETRY_S = 600.0, 3600.0     # a reference job that failed: again in 10 min (never done) or an hour
+
+    def __init__(self, host, cfg: dict):
+        self.host = host
+        self.s = uscfg.settings(cfg)
+        self.base = store.us_dir(host.data_dir)
+        self.budget = Budget(per_min=self.s["alpaca_max_per_min"])
+        self.budget.ready = host.map_ready
+        self.state, self.detail = "idle", "not used yet this run"
+        self.active = self.s["activate"] == "always"
+        self.hot_until = 0.0
+        self.universe = store.read_json(self.base / "universe.json")
+        self.taxonomy = store.read_json(self.base / "taxonomy.json")
+        self.symbols: list[str] = []
+        self.sym_index: dict[str, int] = {}
+        self.info: dict[str, dict] = {}
+        self.cls: dict[str, dict] = {}
+        self.tree: T.Tree | None = None
+        self._tree_gen = 0
+        self.book: B.TodayBook | None = None
+        self.past: B.TodayBook | None = None    # the pinned last session's book (its day file), while shown
+        self._past_key = None
+        self.tables: tables.Tables | None = None
+        self._tables_stale = True
+        self._agg_cache: dict = {}              # date -> (key, DayAgg, closes): a day aggregated once per tree
+        self.weights: list[float] = []
+        self.prev_close: list[float] = []       # each stock's previous regular close: today's anchor...
+        self.anchor_date: dt.date | None = None  # ...and the session it is the close of
+        self.s5: list[float] = []               # each stock's 5-minute sigma level (log)
+        self.u = bvc.generic_u()
+        self.iex_a: list[float] = []            # matched IEX dollars per stock (the nowcast's numerator)
+        self.iex_b: list[float] = []            # ...and SIP dollars (its denominator)
+        self.tail: dict[tuple[int, int], dict] = {}    # (stock, bucket) -> {minute: [o, c, dollars]}: IEX 1-min bars
+        self.nowcast_err: deque = deque(maxlen=400)
+        self.confirmed_k: int | None = None     # the newest bucket the confirmed lane covered today
+        self.live_through: float | None = None
+        self.next_confirmed = 0.0
+        self.next_live = 0.0
+        self.closed_out: set = set()
+        self.quarantine: dict[str, str] = {}
+        self.errors: deque = deque(maxlen=20)
+        self.gen = 0
+        self._frames: OrderedDict = OrderedDict()
+        self._backfill_task: asyncio.Task | None = None
+        self._backfill_after = 0.0
+        self.backfill = {"state": "idle", "done": 0, "of": 0, "session": None}
+        self._refused_until = 0.0
+        self.connector = None                   # (set by create(): its kick() starts a round now)
+        self.counters = {"requests": 0}
+
+    # ── availability and activation ──────────────────────────────────────────────────────────────
+    def available(self) -> tuple[bool, str]:
+        if not self.host.keys.has("ALPACA_KEY_ID", "ALPACA_SECRET"):
+            return False, "the US view needs the Alpaca keys"
+        if self.s["activate"] == "off":
+            return False, "us_market.activate = off"
+        return True, ""
+
+    def activate(self, lane: str | None = None) -> None:
+        """First use (the tab or the API) turns the module on for the run; lane=live keeps the live lane on."""
+        if self.s["activate"] == "off":
+            return
+        if not self.active:
+            self.active = True
+            self.state, self.detail = "warming", "starting"
+            self.bump()
+            self._kick()
+        if lane == "live":
+            was = self.hot()
+            self.hot_until = self.host.now() + HOT_S
+            if not was:
+                self._kick()
+
+    def hot(self) -> bool:
+        return self.host.now() < self.hot_until
+
+    def bump(self) -> None:
+        self.gen += 1
+        self._frames.clear()
+
+    def _kick(self) -> None:
+        c = self.connector
+        if c is not None:
+            try:
+                c.kick()
+            except Exception:  # noqa: BLE001 - a wake-up only
+                pass
+
+    def _err(self, what: str, e: Exception) -> None:
+        msg = self.host.keys.redact(f"{what}: {type(e).__name__}: {e}")[:240]
+        self.errors.append({"at": _iso(self.host.now()), "error": msg})
+        log.warning("US view %s", msg)
+
+    def _refused(self, e: Exception) -> None:
+        self.state, self.detail = "failed", "Alpaca refused the keys (US view): standing by, asked again in 10 minutes"
+        self._refused_until = self.host.now() + REFUSED_RETRY_S
+        self._stop_backfill()
+        self._err("auth", e)
+
+    # ── the rounds (the connector calls this) ────────────────────────────────────────────────────
+    async def round(self) -> bool:
+        """Does the next job that is due. True: it worked, False: nothing to do (standby)."""
+        if not self.active:
+            return False
+        flags = self.host.alpaca_flags()
+        if flags.get("auth_failed") or flags.get("rest_refused"):
+            self.state, self.detail = "failed", "Alpaca refused the keys (the map's flags): standing by, read-only"
+            self._stop_backfill()
+            return False
+        if not self.host.map_ready():
+            self.detail = "waiting for the map's history"
+            return False
+        now = self.host.now()
+        if now < self._refused_until:
+            return False
+        try:
+            # 1. what a first run cannot do without
+            if self._due_taxonomy(now) and not (self.taxonomy or {}).get("fetched_ts"):
+                await self._job_taxonomy(now)
+                return True
+            if self._due_universe(now) and not (self.universe or {}).get("symbols"):
+                await self._job_universe(now)
+                return True
+            if not (self.universe or {}).get("symbols"):
+                self.state = "warming"
+                self.detail = "ranking the universe failed (the symbol directory or Alpaca): tried again in 10 minutes"
+                return False
+            if self.tree is None:
+                await self._setup()
+            await self._ensure_book(sessions.current_trade_date(now))
+            if self._tables_stale:
+                await self._job_tables()
+            if await self._job_closeout(now):
+                return True
+            # 2. the lanes
+            if self.hot() and await self._job_live(now):
+                return True
+            if await self._job_confirmed(now):
+                return True
+            # 3. the pinned last session (no request)
+            if await self._job_past(now):
+                return True
+            # 4. history, beside the rounds
+            self._ensure_backfill(now)
+            # 5. the weekly refresh, outside the US day session, once history is in (the re-rank's requests are
+            #    the budget's last: behind a running back-fill they would hold this round, and the lanes, up)
+            backfilling = self._backfill_task is not None and not self._backfill_task.done()
+            if not backfilling and self._due_taxonomy(now) and self._refresh_ok(self.taxonomy, "fetched_ts", now):
+                await self._job_taxonomy(now)
+                return True
+            if not backfilling and self._due_universe(now) and self._refresh_ok(self.universe, "ranked_ts", now):
+                await self._job_universe(now)
+                return True
+            past = self._past_date(now)
+            if past is not None and (self.past is None or self.past.date != past):
+                self.state = "warming"
+                self.detail = (f"loading the last session ({past:%a} {past.day} {past:%b}): its history first, "
+                               f"{self.backfill['done']}/{self.backfill['of']} sessions in")
+                return False
+            if self.state != "ready":
+                self.state = "ready"
+                self.bump()
+            self.detail = self._detail()
+            return False
+        except A.AuthRefused as e:
+            self._refused(e)
+            return False
+        except A.RateLimited as e:
+            self.budget.note_429(e.retry_after)
+            self._err("rate limited", e)
+            return False
+
+    def _detail(self) -> str:
+        b = self.backfill
+        if b["state"] in ("running", "waiting") and b["of"]:
+            return (f"current · history {b['done']}/{b['of']} sessions (rvol from {tables.MIN_RVOL_DAYS}, "
+                    f"z from {tables.MIN_Z_DAYS})")
+        return "current"
+
+    def next_interval(self) -> float:
+        if not self.active:
+            return 10.0
+        now = self.host.now()
+        if self.state == "failed":
+            return max(5.0, min(60.0, self._refused_until - now))
+        if self.state != "ready" or self._tables_stale:
+            return 2.0
+        waits = [self.next_confirmed - now]
+        if self.hot():
+            waits.append(self.next_live - now)
+        if self.backfill["state"] == "waiting":
+            waits.append(self._backfill_after - now)
+        return max(1.0, min(60.0, min(waits)))
+
+    def _asked(self) -> list[str]:
+        """The symbols a request asks for: the universe less those Alpaca refused (a 400 bisected down to them:
+        each search costs ~2 log2(chunk) requests, so a refused symbol is not asked again this run)."""
+        return [s for s in self.symbols if s not in self.quarantine]
+
+    async def _gate(self, lane: str):
+        await self.budget.acquire(lane)
+        self.counters["requests"] += 1
+
+    def _bars(self, lane):
+        async def gate():
+            await self._gate(lane)
+        return gate
+
+    # ── the taxonomy and the universe ────────────────────────────────────────────────────────────
+    def _due(self, rec: dict | None, done_key: str, now: float) -> bool:
+        """A weekly reference job: due a week after it was done, and never sooner than RETRY_*_S after it was
+        last tried (its requests to Wikipedia and Nasdaq Trader are not the Alpaca budget's: retried each round,
+        a refusal was asked again ~1,000 times in a minute)."""
+        rec = rec or {}
+        done = rec.get(done_key)
+        if now - rec.get("tried_ts", -1e18) < (self.RETRY_FIRST_S if done is None else self.RETRY_S):
+            return False
+        return done is None or now - done > WEEK
+
+    @staticmethod
+    def _refresh_ok(rec: dict | None, done_key: str, now: float) -> bool:
+        """A refresh runs outside the US day session (04:00-20:30 New York on a trading day: it starts today's
+        book again), or once it is two weeks old."""
+        done = (rec or {}).get(done_key)
+        if done is None or now - done > 2 * WEEK:
+            return True
+        d = clock.at(now, clock.NY)
+        hm = d.hour * 60 + d.minute
+        return not (clock.is_us_trading_day(d.date()) and 4 * 60 <= hm < 20 * 60 + 30)
+
+    def _due_taxonomy(self, now: float) -> bool:
+        return "gics_wikipedia" in self.s["classification"] and self._due(self.taxonomy, "fetched_ts", now)
+
+    def user_agent(self) -> str:
+        """For Wikimedia (its robot policy asks for an identifying User-Agent): the client, the library, and the
+        user's own contact only if they set one ([us_market] contact; never filled in automatically)."""
+        import aiohttp
+        from .. import __version__
+        contact = (self.s.get("contact") or "").strip()
+        return (f"moneyflow/{__version__} (Money Flow Map US stocks view; personal use{'; ' + contact if contact else ''}) "
+                f"aiohttp/{aiohttp.__version__}")
+
+    async def _job_taxonomy(self, now: float) -> None:
+        self.detail = "fetching the classification (Wikipedia)"
+        ua = self.user_agent()
+        try:
+            html, revids = await tx.fetch(self.host.session, None, ua)
+            built = tx.build(html, self.taxonomy)
+            built.update(fetched_ts=now, as_of=_iso(now)[:10], revids=revids, tried_ts=now)
+            self.taxonomy = built
+        except tx.Invalid as e:
+            self._err("taxonomy (the last good one is kept)", e)
+            self.taxonomy = {**(self.taxonomy or {}), "tried_ts": now, "review": True}
+        except Exception as e:  # noqa: BLE001 - the network, a refusal: tried again later (stocks Unclassified meanwhile)
+            hint = (" (Wikimedia asks for a contact in the User-Agent: [us_market] contact in moneyflow.local.toml)"
+                    if "403" in str(e) and not (self.s.get("contact") or "").strip() else "")
+            self._err("taxonomy" + hint, e)
+            self.taxonomy = {**(self.taxonomy or {}), "tried_ts": now}
+        await asyncio.to_thread(store.write_json, self.base / "taxonomy.json", self.taxonomy)
+        if self.taxonomy.get("fetched_ts") == now:
+            self.tree = None                        # (re-grouped next round: the same stocks keep today's book)
+
+    def _due_universe(self, now: float) -> bool:
+        return self._due(self.universe, "ranked_ts", now)
+
+    async def _job_universe(self, now: float) -> None:
+        """The symbol directory ranked by its last 20 completed sessions' dollars traded (SIP daily bars ending
+        before the current trade date: never a partial day). The last bar's close is each stock's anchor until
+        history has the session itself."""
+        self.detail = "ranking the universe (20 sessions of daily bars)"
+        try:
+            cands = U.parse(*await reference.directory(self.host.session))
+            syms = [c["symbol"] for c in cands]
+            sp500 = {s for s, v in ((self.taxonomy or {}).get("stocks") or {}).items() if v.get("index") == "sp500"}
+            syms = sorted(set(syms) | sp500)
+            td = sessions.current_trade_date(now)
+            end = bvc.day_start(td) - 4 * 3600 - 1             # 23:59:59 New York before the current trade date
+            daily, bad, failed = await A.bars(self.host.session, self.host.keys, syms, timeframe="1Day", feed="sip",
+                                              start=_z(now - 45 * 86400), end=_z(end), adjustment="split",
+                                              gate=self._bars("reference"), note=self.budget.note_headers)
+            ranked = U.dollar_volumes(daily)
+            sel = U.select(ranked, self.s["universe_size"], sp500, self.universe)
+            info = {}
+            names = {c["symbol"]: c for c in cands}
+            for s in sel["symbols"]:
+                r = ranked.get(s, {})
+                bars = daily.get(s) or []
+                rets = [math.log(b["c"] / a["c"]) for a, b in zip(bars, bars[1:]) if a["c"] > 0 and b["c"] > 0]
+                info[s] = {"name": (names.get(s) or {}).get("name", s), "exchange": (names.get(s) or {}).get("exchange"),
+                           "adv20": r.get("adv20", 0.0), "prev_close": r.get("prev_close"),
+                           "sigma_daily": stats.robust_rms(rets) if len(rets) >= 5 else None,
+                           "new": s in sel["new"]}
+            last = [clock.at(clock.parse_iso(bs[-1]["t"]), clock.NY).date() for bs in daily.values() if bs]
+            self.universe = {"ranked_ts": now, "as_of": _iso(now)[:10], "symbols": sel["symbols"],
+                             "strikes": sel["strikes"], "info": info, "candidates": len(cands), "tried_ts": now,
+                             "quarantined": bad, "prev_close_date": max(last).isoformat() if last else None}
+            self.tree = None
+        except (A.AuthRefused, A.RateLimited):
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._err("universe", e)
+            self.universe = {**(self.universe or {}), "tried_ts": now}
+        await asyncio.to_thread(store.write_json, self.base / "universe.json", self.universe)
+
+    async def _setup(self) -> None:
+        """The tree and each stock's row, from the universe and the taxonomy (and the overrides). The same stocks
+        under a new classification keep today's book, re-grouped; a new universe starts it again."""
+        u = self.universe or {}
+        symbols = list(u.get("symbols") or [])
+        info = u.get("info") or {}
+        overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")   # (the user's own)
+        cls = tx.classify(symbols, self.taxonomy, overrides)
+        tree = T.Tree(tx.names(self.taxonomy), [cls[s]["code"] for s in symbols])
+        keep = self.book is not None and symbols == self.symbols
+        book = (await asyncio.to_thread(self.book.regroup, tree)) if keep else None
+        self._stop_backfill()
+        n = len(symbols)
+        self.symbols, self.info, self.cls, self.tree = symbols, info, cls, tree
+        self.sym_index = {s: i for i, s in enumerate(symbols)}
+        self._tree_gen += 1
+        self.weights = [float((info.get(s) or {}).get("adv20") or 0.0) for s in symbols]
+        self.s5 = [((info.get(s) or {}).get("sigma_daily") or 0.02) / math.sqrt(78) for s in symbols]
+        if not keep:
+            self.prev_close = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
+            self.anchor_date = _date(u.get("prev_close_date"))
+            self.iex_a, self.iex_b = [0.0] * n, [0.0] * n
+        self.book = book
+        self.past, self._past_key = None, None
+        self.tables, self._tables_stale = None, True
+        self.bump()
+
+    # ── today's book ─────────────────────────────────────────────────────────────────────────────
+    async def _ensure_book(self, td: dt.date) -> None:
+        bk = self.book
+        if bk is not None and bk.date == td:
+            return
+        if bk is not None and bk.date < td and bk.date not in self.closed_out:
+            # a missed close-out: written only when the confirmed lane covered the whole day (an unfinished one,
+            # from a run that started late, would stand for the session: history fetches its regular session)
+            if self.confirmed_k is not None and self.confirmed_k >= bvc.late_end_k(bk.date):
+                await asyncio.to_thread(self._write_day, bk, list(self.symbols))
+        new = B.TodayBook(td, self.tree, len(self.symbols))
+        path = store.day_path(self.base, td)
+        if path.exists():
+            try:
+                head, cols = await asyncio.to_thread(store.read_day, path)
+                await asyncio.to_thread(_load_day_into, new, head, cols, dict(self.sym_index))
+                self.closed_out.add(td)
+            except store.Corrupt as e:
+                self._err("day file", e)
+        self.book, self.confirmed_k, self.tail = new, None, {}
+        self.next_confirmed = 0.0
+        self.bump()
+
+    def _apply_sip(self, bars: dict, k_lo: int, k_hi: int) -> None:
+        """The confirmed lane's SIP bars into today's book, the nowcast learning from them first: each bucket's
+        IEX dollars (the live lane's tail) against SIP's."""
+        bk = self.book
+        for sym, bs in bars.items():
+            i = self.sym_index.get(sym)
+            if i is None:
+                continue
+            for b in bs:
+                k = bvc.bucket_of(clock.parse_iso(b["t"]), bk.date)
+                if k is None or not (k_lo <= k < k_hi):
+                    continue
+                d = b["v"] * b["vw"]
+                iex = sum(v[2] for v in (self.tail.get((i, k)) or {}).values())
+                if iex > 0 and d > 0:
+                    self.iex_a[i] += iex
+                    self.iex_b[i] += d
+                    if bk.state[k][i] == B.EST and bk.gross[k][i] > 0:
+                        self.nowcast_err.append(abs(bk.gross[k][i] - d) / d)
+        fill_sip(bk, bars, k_lo, k_hi, self.sym_index, self.symbols, self.s5, self.u, set(self.quarantine))
+        self.tail = {key: v for key, v in self.tail.items() if key[1] >= k_hi}
+
+    @staticmethod
+    def _m0(bk: B.TodayBook) -> int:
+        return int(bvc.day_start(bk.date) // 60)
+
+    def _write_day(self, bk: B.TodayBook, symbols: list[str]) -> None:
+        store.write_day(self.base, bk.date, symbols, _day_cols(bk))
+        self.closed_out.add(bk.date)
+        store.prune(self.base, self.s["history_sessions"] + 6)
+
+    # ── history (a task beside the rounds) ───────────────────────────────────────────────────────
+    def _history_dates(self, today: dt.date) -> list[dt.date]:
+        """The sessions history holds, newest first: `history_sessions`, and one more before them, whose close
+        anchors the oldest's returns (a session's return is from the previous session's close)."""
+        out, d = [], today - dt.timedelta(days=1)
+        while len(out) < self.s["history_sessions"] + 1:
+            if clock.is_us_trading_day(d):
+                out.append(d)
+            d -= dt.timedelta(days=1)
+        return out
+
+    def _history_todo(self) -> tuple[list[dt.date], int]:
+        have = set(store.days_on_disk(self.base))
+        want = self._history_dates(self.book.date)
+        return [d for d in want if d not in have], len(want)
+
+    def _ensure_backfill(self, now: float) -> None:
+        t = self._backfill_task
+        if t is not None and not t.done():
+            return
+        todo, n = self._history_todo()
+        self.backfill.update(done=n - len(todo), of=n)
+        if not todo:
+            self.backfill.update(state="done", session=None)
+            return
+        if now < self._backfill_after:
+            self.backfill["state"] = "waiting"
+            return
+        self.backfill["state"] = "running"
+        self._backfill_task = asyncio.get_running_loop().create_task(self._backfill(), name="us_market history")
+
+    def _stop_backfill(self) -> None:
+        t, self._backfill_task = self._backfill_task, None
+        if t is not None and not t.done():
+            t.cancel()
+        if self.backfill["state"] == "running":
+            self.backfill["state"] = "idle"
+
+    async def _backfill(self) -> None:
+        """History, newest session first, one day file each, until it is all in. A failed session stops it for
+        BACKFILL_RETRY_S; a new tree (the classification or the universe) cancels it."""
+        snap = (self.tree, list(self.symbols), dict(self.sym_index), list(self.s5), list(self.u), self._tree_gen)
+        try:
+            while True:
+                if self.book is None or self._tree_gen != snap[5]:
+                    return
+                todo, n = self._history_todo()
+                self.backfill.update(done=n - len(todo), of=n)
+                if not todo:
+                    self.backfill.update(state="done", session=None)
+                    self._kick()
+                    return
+                d = todo[0]
+                self.backfill["session"] = d.isoformat()
+                if not await self._history_session(d, snap):
+                    self.backfill["state"] = "waiting"
+                    self._backfill_after = self.host.now() + BACKFILL_RETRY_S
+                    return
+                self._tables_stale = True
+                self._kick()
+        except asyncio.CancelledError:
+            raise
+        except A.AuthRefused as e:
+            self._refused(e)
+        except Exception as e:  # noqa: BLE001 - the network, a 429: again later (the lanes go on meanwhile)
+            if isinstance(e, A.RateLimited):
+                self.budget.note_429(e.retry_after)
+            self._err("history", e)
+            self.backfill["state"] = "waiting"
+            self._backfill_after = self.host.now() + BACKFILL_RETRY_S
+
+    async def _history_session(self, d: dt.date, snap) -> bool:
+        """One regular session (09:30 to the close, the auction included) of SIP 5-minute bars into its day file."""
+        tree, symbols, sym_index, s5, u, _ = snap
+        k0, k1 = bvc.REG_OPEN_K, bvc.regular_close_k(d) + 1
+        asked = [s for s in symbols if s not in self.quarantine]
+        bars, bad, failed = await A.bars(self.host.session, self.host.keys, asked, timeframe="5Min", feed="sip",
+                                         start=_z(bvc.bucket_start(d, k0)), end=_z(bvc.bucket_start(d, k1) - 1),
+                                         adjustment="split", gate=self._bars("backfill"), note=self.budget.note_headers)
+        for s in bad:
+            self.quarantine[s] = d.isoformat()
+        if failed:
+            self._err("history", RuntimeError(f"{len(failed)} symbols failed for {d}"))
+            return False
+        quarantined = set(self.quarantine)
+
+        def build():
+            bk = B.TodayBook(d, tree, len(symbols), sums=False)
+            fill_sip(bk, bars, k0, k1, sym_index, symbols, s5, u, quarantined)
+            store.write_day(self.base, d, symbols, _day_cols(bk))
+            store.prune(self.base, self.s["history_sessions"] + 6)
+        await asyncio.to_thread(build)
+        return True
+
+    async def _job_tables(self) -> None:
+        """The tables from the day files before today's trade date, in a worker thread. A day already aggregated
+        on the same tree, anchored on the same previous file, is reused (history arrives a session at a time). A
+        session is anchored on the one before it only when that is the previous trading day (a gap: no anchor)."""
+        self._tables_stale = False
+        tree, sym_index, weights, tg = self.tree, dict(self.sym_index), list(self.weights), self._tree_gen
+        today = self.book.date
+        keep = self.s["history_sessions"] + 1
+        cache = dict(self._agg_cache)
+
+        def build():
+            days = [d for d in store.days_on_disk(self.base) if d < today][-keep:]
+            aggs, out, prev, prev_d, prev_key = [], {}, {}, None, None
+            for d in days:
+                p = store.day_path(self.base, d)
+                try:
+                    m = p.stat().st_mtime_ns
+                except OSError:
+                    continue
+                anchored = prev_d is not None and prev_d == sessions.trading_date_on_or_before(d - dt.timedelta(days=1))
+                key = (m, prev_key if anchored else None, tg)
+                hit = cache.get(d)
+                if hit is not None and hit[0] == key:
+                    agg, closes = hit[1], hit[2]
+                else:
+                    try:
+                        head, cols = store.read_day(p)
+                    except store.Corrupt:
+                        continue
+                    agg = tables.aggregate(head, cols, tree, sym_index, weights, dict(prev) if anchored else {})
+                    closes = _closes(head, cols, d)
+                out[d] = (key, agg, closes)
+                aggs.append(agg)
+                prev = {**prev, **closes} if anchored else dict(closes)
+                prev_d, prev_key = d, (m, d)
+            return aggs, out, prev, prev_d
+        aggs, out, prev, prev_d = await asyncio.to_thread(build)
+        if tg != self._tree_gen or self.book is None or self.book.date != today:
+            self._tables_stale = True               # (the tree or the day changed meanwhile: again next round)
+            return
+        self._agg_cache = out
+        self.tables = tables.Tables(tree, aggs)
+        if prev_d is not None and (self.anchor_date is None or prev_d >= self.anchor_date):
+            for s, c in prev.items():               # the latest session's closes: today's anchor
+                i = self.sym_index.get(s)
+                if i is not None:
+                    self.prev_close[i] = c
+            self.anchor_date = prev_d
+        self.bump()
+
+    # ── the lanes ────────────────────────────────────────────────────────────────────────────────
+    async def _job_confirmed(self, now: float) -> bool:
+        bk = self.book
+        if bk.date in self.closed_out or now < self.next_confirmed:
+            return False
+        late = bvc.late_end_k(bk.date)
+        if now - CONFIRMED_LAG_S >= bvc.bucket_start(bk.date, late):
+            k_hi = late                                      # the whole day session is past the embargo (a pinned
+        else:                                                # last session on a first run: fetched at once)
+            if now - CONFIRMED_LAG_S < bvc.day_start(bk.date):
+                self.next_confirmed = now + 60
+                return False
+            newest = bvc.bucket_of(now - CONFIRMED_LAG_S, bk.date)
+            k_hi = late if newest is None else min(late, newest)   # buckets fully ended 16 min 20 s ago
+        k_lo = 0 if self.confirmed_k is None else max(0, self.confirmed_k - 2)   # (re-reads the 2 before: late prints)
+        if k_hi <= k_lo:
+            self.next_confirmed = now + 30
+            return False
+        self.detail = "today's catch-up" if self.confirmed_k is None else "confirmed lane"
+        bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked(), timeframe="5Min", feed="sip",
+                                         start=_z(bvc.bucket_start(bk.date, k_lo)),
+                                         end=_z(bvc.bucket_start(bk.date, k_hi) - 1), adjustment="split",
+                                         gate=self._bars("catchup" if self.confirmed_k is None else "confirmed"),
+                                         note=self.budget.note_headers)
+        if bk is not self.book:
+            return True                                      # (the book changed meanwhile)
+        for s in bad:
+            self.quarantine[s] = bk.date.isoformat()
+        if failed:
+            for s in failed:
+                i = self.sym_index.get(s)
+                if i is not None:
+                    for k in range(k_lo, k_hi):
+                        bk.unknown(i, k)
+            self._err("confirmed lane", RuntimeError(f"{len(failed)} symbols failed"))
+        else:
+            if k_hi - k_lo > 12:                             # a catch-up (up to 192 buckets x 1,500 stocks: ~1 s of
+                await asyncio.to_thread(self._apply_sip, bars, k_lo, k_hi)    # CPU) off the event loop (the map's tick)
+            else:
+                self._apply_sip(bars, k_lo, k_hi)
+            self.confirmed_k = k_hi
+        # the next: when the next bucket has ended 16 min 20 s ago
+        self.next_confirmed = bvc.bucket_start(bk.date, k_hi + 1) + CONFIRMED_LAG_S
+        self.budget.note_ok()
+        self.bump()
+        return True
+
+    def _iex_hours(self, now: float) -> bool:
+        d = clock.at(now, clock.NY)
+        hm = d.hour * 60 + d.minute
+        return clock.is_us_trading_day(d.date()) and 8 * 60 <= hm < 17 * 60
+
+    def iex_share(self, i: int) -> float:
+        """A stock's IEX share: its matched dollars shrunk toward the market's (itself toward the 2.5% prior),
+        clamped to [0.3%, 20%]."""
+        ta, tb = sum(self.iex_a), sum(self.iex_b)
+        kappa_m = 1e9
+        s_mkt = (ta + kappa_m * IEX_PRIOR) / (tb + kappa_m)
+        kappa = max(1.0, ((self.info.get(self.symbols[i]) or {}).get("adv20") or 0.0) / 390.0 * 30.0)
+        s = (self.iex_a[i] + kappa * s_mkt) / (self.iex_b[i] + kappa)
+        return min(0.20, max(0.003, s))
+
+    async def _job_live(self, now: float) -> bool:
+        if now < self.next_live or not self._iex_hours(now):
+            return False
+        bk = self.book
+        last_min = int(now // 60) - 1                           # the last complete minute
+        self.detail = "live lane"
+        bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked(), timeframe="1Min", feed="iex",
+                                         start=_z((last_min - 1) * 60), gate=self._bars("live"),
+                                         note=self.budget.note_headers)
+        if bk is not self.book:
+            return True
+        m0 = self._m0(bk)
+        touched = set()
+        for sym, bs in bars.items():
+            i = self.sym_index.get(sym)
+            if i is None:
+                continue
+            for b in bs:
+                m = int(clock.parse_iso(b["t"]) // 60)
+                k = (m - m0) // 5
+                if 0 <= k < bvc.DAY_BUCKETS:
+                    self.tail.setdefault((i, k), {})[m] = [b["o"], b["c"], b["v"] * b["vw"]]
+                    touched.add((i, k))
+        for i, k in touched:
+            mins = sorted((self.tail.get((i, k)) or {}).items())
+            if not mins:
+                continue
+            o, c = mins[0][1][0], mins[-1][1][1]
+            iex = sum(v[2] for _, v in mins)
+            est = iex / self.iex_share(i)
+            bk.apply(i, k, o, c, est, "live", _sigma5_of(self.s5, self.u, i, k, c, bk.date))
+        self.live_through = (last_min + 1) * 60
+        self.next_live = (last_min + 2) * 60 + 5               # the next minute's bars, at :05
+        self.bump()
+        return True
+
+    async def _job_closeout(self, now: float) -> bool:
+        bk = self.book
+        if bk.date in self.closed_out:
+            return False
+        end = bvc.bucket_start(bk.date, bvc.late_end_k(bk.date)) + 20 * 60
+        if now < end or self.confirmed_k is None or self.confirmed_k < bvc.late_end_k(bk.date):
+            return False                                    # (the confirmed lane has the whole day first)
+        await asyncio.to_thread(self._write_day, bk, list(self.symbols))
+        self._tables_stale = True
+        self.bump()
+        return True
+
+    # ── the pinned last session ──────────────────────────────────────────────────────────────────
+    def _past_date(self, now: float) -> dt.date | None:
+        """The trade date the regular session's windows show when it is not the book's: before today's open, the
+        last session's (pinned)."""
+        if self.book is None:
+            return None
+        td = sessions.today_window(now, "reg").trade_date
+        return td if td != self.book.date else None
+
+    async def _job_past(self, now: float) -> bool:
+        """The pinned last session's book from its day file (history fetches it first: newest first)."""
+        td = self._past_date(now)
+        if td is None:
+            if self.past is not None:
+                self.past, self._past_key = None, None
+            return False
+        path = store.day_path(self.base, td)
+        try:
+            m = path.stat().st_mtime_ns
+        except OSError:
+            return False
+        key = (td, m, self._tree_gen)
+        if self.past is not None and self._past_key == key:
+            return False
+        tree, sym_index, n = self.tree, dict(self.sym_index), len(self.symbols)
+
+        def load():
+            head, cols = store.read_day(path)
+            bk = B.TodayBook(td, tree, n)
+            _load_day_into(bk, head, cols, sym_index)
+            return bk
+        try:
+            bk = await asyncio.to_thread(load)
+        except store.Corrupt as e:
+            self._err("day file", e)
+            return False
+        if key[2] != self._tree_gen:
+            return True
+        self.past, self._past_key = bk, key
+        self.bump()
+        return True
+
+    # ── reads ────────────────────────────────────────────────────────────────────────────────────
+    def ready(self) -> bool:
+        return self.tree is not None and self.book is not None
+
+    def _window(self, tf: str, session: str, now: float) -> sessions.Window:
+        return sessions.today_window(now, session) if tf == "today" else sessions.hour_window(now, session)
+
+    def _ctx(self, w: sessions.Window):
+        """(book, previous closes, tables) for a window: today's book, or the pinned last session's, whose anchor is
+        the session before it and whose baselines leave it out."""
+        bk = self.book
+        if bk is not None and w.trade_date == bk.date:
+            want = sessions.trading_date_on_or_before(w.trade_date - dt.timedelta(days=1))
+            prev = self.prev_close if self.anchor_date == want else [NAN] * len(self.symbols)
+            return bk, prev, self.tables
+        p = self.past
+        if p is None or p.date != w.trade_date:
+            raise NotReady(f"loading the last session ({w.trade_date.isoformat()})")
+        days = self.tables.days if self.tables is not None else []
+        agg = next((a for a in days if a.date == w.trade_date), None)
+        prev = [agg.stock_prev.get(s, NAN) for s in self.symbols] if agg is not None else [NAN] * len(self.symbols)
+        return p, prev, tables.Tables(self.tree, [a for a in days if a.date < w.trade_date])
+
+    def _keep(self, w: sessions.Window):
+        if w.session == "reg":
+            return None
+        return lambda k: sessions.in_set(w.session, w.trade_date, k)
+
+    def _rows_for(self, level: str, parent: str) -> list[int]:
+        t = self.tree
+        p = t.index.get(parent)
+        if p is None:
+            raise KeyError(parent)
+        if level == "stock":
+            return list(t.members[p])
+        out = []
+        for g in range(len(t)):
+            if t.level[g] != level:
+                continue
+            a = g
+            while a is not None and a != p:
+                a = t.parent[a]
+            if a == p:
+                out.append(g)
+        return out
+
+    def _group(self, g: int, w, lane: str, market_gross: float, ctx) -> dict:
+        bk, prev, tbl = ctx
+        r = reads.group_read(bk, g, w.k0, w.k1, prev, self.weights, self.symbols, market_gross,
+                             keep=self._keep(w), lane=lane)
+        base = {}
+        if tbl is not None and len(tbl) and w.session == "reg":
+            ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
+            base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret)
+        r.update({k: base.get(k) for k in ("rvol", "share_usual", "flow_z", "flow_sigma_method", "sigma_pct", "z")})
+        r["baseline_sessions"] = base.get("baseline_sessions", 0) if base else 0
+        r["delta_share"] = (r["share"] - r["share_usual"]) if (r.get("share") is not None and r.get("share_usual") is not None) else None
+        fz = r.get("flow_z")
+        r["direction"] = None if fz is None else ("inflow" if fz >= 0.5 else "outflow" if fz <= -0.5 else "neutral")
+        r["approx_members"] = sum(1 for i in self.tree.members[g] if (self.cls.get(self.symbols[i]) or {}).get("approx"))
+        r["status"] = ("final" if w.pinned else "live_estimate" if r["est_usd"] > 0 else "confirmed")
+        return r
+
+    def _stock_row(self, i: int, w, lane: str, ctx) -> dict:
+        bk, prev, tbl = ctx
+        sw = bk.stock_window(i, w.k0, w.k1, self._keep(w))
+        g, n, e = reads.lane_sums(sw, lane)
+        ret = reads.stock_return(bk, i, w.k0, w.k1, prev[i])
+        sym = self.symbols[i]
+        base = (tbl.stock_read(sym, w.k0, w.k1, g, ret) if (tbl is not None and len(tbl) and w.session == "reg")
+                else {})
+        c = self.cls.get(sym) or {}
+        return {"id": f"us:stk:{sym}", "symbol": sym, "name": (self.info.get(sym) or {}).get("name", sym),
+                "gross_usd": g, "net_usd": n, "phi": B.phi(n, g), "est_usd": e,
+                "ret_pct": None if ret is None else ret * 100.0, "rvol": base.get("rvol"), "z": base.get("z"),
+                "path": [self.tree.ids[a] for a in self.tree.anc[i][1:]], "class_source": c.get("class_source"),
+                "approx": bool(c.get("approx")), "unknown_buckets": sw["unknown"]}
+
+    def _market_gross(self, w, lane: str, ctx) -> float:
+        return reads.lane_sums(ctx[0].window(w.k0, w.k1, 0, self._keep(w)), lane)[0]
+
+    def _window_out(self, w, now: float) -> dict:
+        nxt = clock.next_us_regular_open(now) if w.pinned else None
+        return {"basis": "us_trade_date", "trade_date": w.trade_date.isoformat(), "start": _iso(w.start),
+                "end": _iso(w.end), "pinned": w.pinned, "label": w.label, "next_regular_open": _iso(nxt)}
+
+    def _warmup(self, tbl) -> dict:
+        b = self.backfill
+        return {"baseline_sessions": len(tbl) if tbl is not None else 0, "history": {"done": b["done"], "of": b["of"],
+                "state": b["state"]}, "rvol_at": tables.MIN_RVOL_DAYS, "z_at": tables.MIN_Z_DAYS}
+
+    def snapshot(self, tf: str = "today", level: str = "sector", parent: str = T.MARKET, session: str = "reg",
+                 lane: str | None = None, sort: str | None = None, limit: int | None = None) -> dict:
+        lane = lane or self.s["api_default_lane"]
+        key = (self.gen, "snapshot", tf, level, parent, session, lane, sort, limit)
+        if key in self._frames:
+            self._frames.move_to_end(key)
+            return self._frames[key]
+        now = self.host.now()
+        w = self._window(tf, session, now)
+        ctx = self._ctx(w)
+        if parent not in self.tree.index:
+            raise KeyError(parent)
+        mg = self._market_gross(w, lane, ctx)
+        mkt = self._group(0, w, lane, mg, ctx)
+        p = self.tree.index[parent]
+        pg = mkt if p == 0 else self._group(p, w, lane, mg, ctx)           # the group drilled into (its own read)
+        path, a = [], p                                                     # ...and its ancestors (the breadcrumb)
+        while a is not None:
+            path.append({"id": self.tree.ids[a], "name": self.tree.name[a]})
+            a = self.tree.parent[a]
+        if level == "stock":
+            rows = [self._stock_row(i, w, lane, ctx) for i in self._rows_for("stock", parent)]
+        else:
+            rows = [self._group(g, w, lane, mg, ctx) for g in self._rows_for(level, parent)]
+        key_fn = {"net": lambda r: -abs(r.get("net_usd") or 0), "flow_z": lambda r: -abs(r.get("flow_z") or 0),
+                  "rvol": lambda r: -(r.get("rvol") or 0), "z": lambda r: -abs(r.get("z") or 0)}.get(sort or "",
+                                                                                                    lambda r: -(r.get("gross_usd") or 0))
+        rows.sort(key=key_fn)
+        if limit:
+            rows = rows[:limit]
+        out = {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "level": level,
+               "parent": parent, "session": session, "lane": lane, "window": self._window_out(w, now),
+               "freshness": self.freshness(), "warmup": self._warmup(ctx[2]),
+               "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of"),
+                            "unclassified_share": self._unclassified_share(w, lane, mg, ctx)},
+               "market": {k: mkt.get(k) for k in ("gross_usd", "net_usd", "phi", "flow_z", "rvol", "ret_pct", "z",
+                                                   "breadth", "est_share", "members", "traded", "baseline_sessions")},
+               "parent_group": {k: pg.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",
+                                                       "rvol", "ret_pct", "z", "breadth", "est_share", "members",
+                                                       "traded", "share", "baseline_sessions")},
+               "path": path[::-1],
+               ("stocks" if level == "stock" else "groups"): rows,
+               "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
+                          "live": "IEX 1-min bars ÷ each stock's learned IEX share; the newest 16-21 min only"},
+               "notices": NOTICES}
+        self._frames[key] = out
+        while len(self._frames) > 64:
+            self._frames.popitem(last=False)
+        return out
+
+    def _unclassified_share(self, w, lane, mg, ctx) -> float | None:
+        g = self.tree.index.get(T.UNCLASSIFIED)
+        if g is None or not mg:
+            return 0.0 if g is None else None
+        gross, _, _ = reads.lane_sums(ctx[0].window(w.k0, w.k1, g, self._keep(w)), lane)
+        return gross / mg
+
+    def group(self, gid: str, tf: str = "today", session: str = "reg", lane: str | None = None) -> dict:
+        lane = lane or self.s["api_default_lane"]
+        now = self.host.now()
+        w = self._window(tf, session, now)
+        g = self.tree.index.get(gid)
+        if g is None:
+            raise KeyError(gid)
+        ctx = self._ctx(w)
+        mg = self._market_gross(w, lane, ctx)
+        r = self._group(g, w, lane, mg, ctx)
+        r["children"] = [self._group(c, w, lane, mg, ctx) for c in self.tree.children[g]]
+        return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
+                "lane": lane, "window": self._window_out(w, now), "group": r, "notices": NOTICES}
+
+    def stock(self, sym: str, tf: str = "today", session: str = "reg", lane: str | None = None) -> dict:
+        lane = lane or self.s["api_default_lane"]
+        i = self.sym_index.get(sym.upper())
+        if i is None:
+            raise KeyError(sym)
+        now = self.host.now()
+        w = self._window(tf, session, now)
+        return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
+                "lane": lane, "window": self._window_out(w, now), "stock": self._stock_row(i, w, lane, self._ctx(w)),
+                "notices": NOTICES}
+
+    def taxonomy_view(self, depth: int = 4) -> dict:
+        t = self.tree
+        lv = ("market",) + T.LEVELS[:max(0, min(4, depth))]
+        groups = [{"id": t.ids[g], "name": t.name[g], "level": t.level[g],
+                   "parent": None if t.parent[g] is None else t.ids[t.parent[g]], "members": len(t.members[g])}
+                  for g in range(len(t)) if t.level[g] in lv]
+        return {"schema": CONTRACT_ID, "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of")},
+                "groups": groups, "notices": NOTICES}
+
+    def freshness(self) -> dict:
+        bk = self.book
+        ck = None if (bk is None or self.confirmed_k is None) else _iso(bvc.bucket_start(bk.date, self.confirmed_k))
+        err = sorted(self.nowcast_err)
+        return {"status": self.state, "confirmed_through": ck, "live_through": _iso(self.live_through),
+                "lanes": {"live": "on" if self.hot() else "off", "confirmed": "on" if self.active else "off",
+                          "night": "off"},
+                "nowcast_median_err_pct": (err[len(err) // 2] * 100.0) if err else None}
+
+    def status(self) -> dict:
+        return {"schema": CONTRACT_ID, "state": self.state, "detail": self.detail, "active": self.active,
+                "enabled": True, "universe": {"stocks": len(self.symbols), "as_of": (self.universe or {}).get("as_of"),
+                                              "candidates": (self.universe or {}).get("candidates")},
+                "taxonomy": {"as_of": (self.taxonomy or {}).get("as_of"), "quality": (self.taxonomy or {}).get("quality")},
+                "history_sessions": len(self.tables or []), "backfill": dict(self.backfill),
+                "warmup": self._warmup(self.tables), "freshness": self.freshness() if self.book else None,
+                "budget": self.budget.status(), "quarantined": sorted(self.quarantine), "errors": list(self.errors),
+                "requests": self.counters["requests"]}

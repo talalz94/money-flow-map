@@ -365,7 +365,7 @@
     ctx.drawImage(S.staticCanvas, 0, 0);
   }
   function loop(ts) {
-    if (!S.motion || S.hidden) return;
+    if (!S.motion || S.hidden || S.paused) return;
     requestAnimationFrame(loop);
     if (ts && ts - S.lastFrame < 33) return;                       // <= 30 fps
     S.lastFrame = ts || performance.now();
@@ -627,6 +627,41 @@
   let resizeTimer = null;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { layout(); drawStatic(); buildParticles(); blit(); }, 120); });
   layout();
+  // ── the US stocks view (its own tab, when the service has it on): loaded on its first visit; the map's
+  // stream and animation pause while it shows and resume when the map is back ──────────────────────────
+  function mapStop() {
+    if (S.paused) return;
+    S.paused = true; stopPolling();
+    if (ws) { const w = ws; ws = null; w.onclose = null; try { w.close(); } catch { /* closed */ } }
+  }
+  function mapStart() {
+    if (!S.paused) return;
+    S.paused = false; connect(); window.dispatchEvent(new Event("resize"));
+    if (S.motion) requestAnimationFrame(loop);
+  }
+  window.MF = { map: { start: mapStart, stop: mapStop }, util: { esc, fmtUsd, fmtPct, fmtZ, fmtAge, cls, store } };
+  const usTok = new URLSearchParams(location.search).get("token");
+  let usLoading = null;
+  function loadUs() {
+    if (window.MFUS) return Promise.resolve();
+    if (!usLoading) usLoading = new Promise((ok, fail) => {
+      const l = document.createElement("link"); l.rel = "stylesheet"; l.href = "/static/us.css"; document.head.appendChild(l);
+      const s = document.createElement("script"); s.src = "/static/us.js"; s.onload = ok; s.onerror = fail; document.body.appendChild(s);
+    });
+    return usLoading;
+  }
+  async function route() {
+    const us = location.hash.startsWith("#/us") && !$("viewSwitch").hidden;
+    $("mapMain").hidden = us; $("usView").hidden = !us;
+    document.querySelectorAll("#viewSwitch [data-view]").forEach((b) => b.setAttribute("aria-selected", String((b.dataset.view === "us") === us)));
+    if (us) { mapStop(); try { await loadUs(); window.MFUS.show(location.hash); } catch (e) { console.error(e); } }
+    else { if (window.MFUS) window.MFUS.hide(); mapStart(); }
+  }
+  document.querySelectorAll("#viewSwitch [data-view]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view === "us" ? "#/us" : "#/map"; }));
+  window.addEventListener("hashchange", route);
+  fetch("/api/v1/us" + (usTok ? "?token=" + encodeURIComponent(usTok) : ""), { cache: "no-store" })
+    .then((r) => { if (r.ok) { $("viewSwitch").hidden = false; if (location.hash.startsWith("#/us")) route(); } }).catch(() => { /* off */ });
+
   connect();
   if (S.motion) requestAnimationFrame(loop);
 })();

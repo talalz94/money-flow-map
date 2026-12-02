@@ -1,0 +1,40 @@
+/* The US stocks view (loaded on its first visit): the map's tokens (style.css), nothing new. */
+.usview { padding: 0 16px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.usview [hidden] { display: none !important; }      /* (a class's display beat [hidden]: the empty state overlay
+                                                       stayed over the treemap, dimming it and taking its clicks) */
+.usview .titlebar { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; padding-top: 12px; }
+.usview .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.views { display: inline-flex; border: 1px solid var(--line2); border-radius: 6px; overflow: hidden; }
+.views button { background: transparent; color: var(--muted); border: 0; padding: 6px 10px; font: 600 11px var(--wide); letter-spacing: .06em; cursor: pointer; }
+.views button[aria-selected="true"] { background: var(--panel); color: var(--text); }
+.us-fresh { color: var(--muted); font: 12px var(--sans); }
+.us-crumbs { font: 13px var(--sans); color: var(--muted); }
+.us-crumbs a { color: var(--blue); text-decoration: none; }
+.us-crumbs b { color: var(--text); }
+.us-body { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 10px; min-height: 0; }
+.us-mapwrap { position: relative; height: min(62vh, 640px); min-height: 280px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.us-mapwrap canvas { display: block; width: 100%; height: 100%; cursor: pointer; }
+.us-state { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center;
+  color: var(--muted); font: 14px var(--sans); background: rgba(7, 9, 12, .72); }
+.us-side { padding: 12px; }
+.us-side h3 { margin: 0 0 8px; font: 600 13px var(--wide); }
+.us-side .row, .tip .row { display: flex; justify-content: space-between; gap: 10px; font: 12px var(--sans); padding: 3px 0; }
+.us-side .note { margin-top: 10px; font: 11px var(--sans); line-height: 1.45; }
+.us-tablewrap { overflow-x: auto; padding: 6px; }
+.us-table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+.us-table th { text-align: left; color: var(--muted); font: 600 11px var(--sans); padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.us-table th.sortable { cursor: pointer; }
+.us-table td { padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.us-table tr.drill { cursor: pointer; }
+.us-table tr.drill:hover td { background: var(--panel); }
+.us-table .up { color: var(--in); }
+.us-table .down { color: var(--out); }
+.us-notices { font: 11px var(--sans); line-height: 1.5; }
+@media (max-width: 900px) {
+  .us-body { grid-template-columns: minmax(0, 1fr); }
+  .us-mapwrap { height: 56vh; }
+}
+@media (max-width: 640px) {
+  .usview { padding: 0 10px 12px; }
+  .us-mapwrap { height: 70vw; min-height: 240px; }
+}

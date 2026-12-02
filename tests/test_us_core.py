@@ -1,0 +1,306 @@
+"""The US view's pure core: buckets and buying pressure (BVC), the classification tree, and today's book. Synthetic
+codes (T1, T11, T111, T1111 style: 2/4/6/8-digit codes made up here) and synthetic prices only: no GICS or
+provider data in the repo."""
+import datetime as dt
+import math
+import random
+
+import pytest
+
+from moneyflow.usmarket import book as B, bvc, tree as T
+
+D = dt.date(2026, 12, 8)                    # a Tuesday
+EARLY = dt.date(2026, 12, 24)               # Christmas Eve: an early close
+
+
+# ── buckets and BVC ──────────────────────────────────────────────────────────────────────────────
+def test_the_day_sessions_buckets():
+    assert bvc.bucket_of(bvc.day_start(D), D) == 0 and bvc.bucket_of(bvc.day_start(D) + 16 * 3600 - 1, D) == 191
+    assert bvc.bucket_of(bvc.day_start(D) - 1, D) is None
+    assert [bvc.segment(D, k) for k in (0, 65, 66, 143, 144, 191)] == ["pre", "pre", "regular", "regular", "post", "post"]
+    assert bvc.is_auction(D, 144) and not bvc.is_auction(D, 143)
+    assert bvc.regular_close_k(EARLY) == 108 and bvc.is_auction(EARLY, 108)
+    assert bvc.segment(EARLY, 155) == "post" and bvc.segment(EARLY, 156) is None    # the late session ends at 17:00
+
+
+def test_bvc_bounds_symmetry_and_zero():
+    s = 0.002
+    up, down = bvc.net_flow(1e6, 0.003, s), bvc.net_flow(1e6, -0.003, s)
+    assert 0 < up < 1e6 and down == pytest.approx(-up)
+    assert bvc.net_flow(1e6, 0.0, s) == 0.0 and bvc.net_flow(0.0, 0.01, s) == 0.0
+    assert bvc.net_flow(1e6, 1.0, s) == pytest.approx(1e6) and bvc.net_flow(1e6, -1.0, s) == pytest.approx(-1e6)
+    assert bvc.net_flow(1e6, 0.01, s, auction=True) == 0.0                         # the closing auction: no pressure
+    assert bvc.net_flow(1e6, 0.002, s) == pytest.approx(1e6 * (2 * 0.5 * (1 + math.erf(1 / math.sqrt(2))) - 1))
+
+
+def test_the_gap_rule():
+    assert bvc.bucket_return(10.0, 10.5, 10.0, 5, 6, True) == pytest.approx(math.log(1.05))
+    assert bvc.bucket_return(10.4, 10.5, 10.0, 0, 7, True) == pytest.approx(math.log(10.5 / 10.4))   # 35 min old
+    assert bvc.bucket_return(10.4, 10.5, 10.0, 65, 66, False) == pytest.approx(math.log(10.5 / 10.4))  # a new segment
+
+
+def test_sigma5_floor_and_partial_bucket():
+    assert bvc.sigma5(0.001, 1.0, 100.0) == pytest.approx(0.001)
+    assert bvc.sigma5(0.0, 1.0, 100.0) == pytest.approx(0.5 * 0.01 / 100.0)          # half a tick
+    assert bvc.sigma5(0.001, 1.0, 100.0, partial=0.25) == pytest.approx(0.0005)
+    u = bvc.generic_u()
+    assert len(u) == 78 and math.sqrt(sum(v * v for v in u) / 78) == pytest.approx(1.0) and u[0] > u[40]
+
+
+# ── the tree ─────────────────────────────────────────────────────────────────────────────────────
+NAMES = {"us:sec:10": "S10", "us:igp:1010": "G1010", "us:ind:101010": "I101010", "us:sub:10101010": "U10101010",
+         "us:sub:10101020": "U10101020", "us:sec:20": "S20", "us:igp:2010": "G2010"}
+
+
+def test_paths_and_pseudo_groups():
+    assert T.path_for("10101010") == ("us:sec:10", "us:igp:1010", "us:ind:101010", "us:sub:10101010")
+    assert T.path_for("2010") == ("us:sec:20", "us:igp:2010", "us:ind:2010x", "us:sub:2010x")
+    assert T.path_for(None) == ("us:sec:00", "us:igp:00x", "us:ind:00x", "us:sub:00x")
+    t = T.Tree(NAMES, ["10101010", "10101020", "2010", None])
+    assert t.name[t.index["us:sub:2010x"]] == "G2010 · other (approx.)" and t.name[t.index["us:sec:00"]] == "Unclassified"
+    assert t.parent[t.index["us:ind:2010x"]] == t.index["us:igp:2010"] and t.parent[t.index["us:sec:10"]] == 0
+    assert sorted(t.members[t.index["us:ind:101010"]]) == [0, 1] and t.members[0] == [0, 1, 2, 3]
+
+
+def test_children_add_up_to_their_parent():
+    rnd = random.Random(7)
+    codes = [rnd.choice(["10101010", "10101020", "2010", "20", None]) for _ in range(60)]
+    t = T.Tree(NAMES, codes)
+    s = T.Sums(t, ("gross",))
+    for _ in range(500):
+        s.add(rnd.randrange(60), gross=rnd.uniform(-5, 10))
+    for g in range(len(t)):
+        if t.children[g]:
+            assert sum(s.get("gross", c) for c in t.children[g]) == pytest.approx(s.get("gross", g))
+
+
+# ── today's book ─────────────────────────────────────────────────────────────────────────────────
+def _book(codes=("10101010", "10101020", None)):
+    t = T.Tree(NAMES, list(codes))
+    return t, B.TodayBook(D, t, len(codes))
+
+
+def test_sip_replaces_an_estimate_and_leaves_nothing_of_it():
+    t, bk = _book()
+    k = 70
+    assert bk.apply(0, k, 100.0, 100.3, 5e5, "live", 0.002)
+    w = bk.window(k, k + 1, 0)
+    assert w["est"] == 5e5 and w["gross"] == 5e5 and w["net"] > 0
+    assert bk.apply(0, k, 100.0, 100.1, 7e5, "sip", 0.002)
+    w = bk.window(k, k + 1, 0)
+    assert w["est"] == 0.0 and w["gross"] == 7e5 and bk.state[k][0] == B.SIP
+    assert not bk.apply(0, k, 100.0, 90.0, 9e9, "live", 0.002)            # an estimate never overwrites SIP
+    assert bk.window(k, k + 1, 0)["gross"] == 7e5
+
+
+def test_no_trade_is_zero_a_failed_fetch_is_unknown():
+    t, bk = _book()
+    bk.zero(1, 80)
+    bk.unknown(2, 80)
+    assert bk.state[80][1] == B.SIP_ZERO and bk.state[80][2] == B.UNKNOWN
+    assert bk.stock_window(2, 80, 81)["unknown"] and not bk.stock_window(1, 80, 81)["unknown"]
+
+
+def test_the_closing_auction_counts_as_traded_not_as_pressure():
+    t, bk = _book()
+    bk.apply(0, 143, 100.0, 100.2, 1e6, "sip", 0.002)
+    bk.apply(0, 144, 100.2, 101.0, 4e6, "sip", 0.002)                    # 16:00-16:05: the closing cross
+    w = bk.window(144, 145, 0)
+    assert w["gross"] == 4e6 and w["net"] == 0.0 and w["auction"] == 4e6
+
+
+def test_a_group_is_the_sum_of_its_members_after_any_sequence():
+    rnd = random.Random(3)
+    codes = [rnd.choice(["10101010", "10101020", "2010", None]) for _ in range(30)]
+    t, bk = _book(codes)
+    for _ in range(400):
+        i, k = rnd.randrange(30), rnd.randrange(60, 150)
+        lane = rnd.choice(["live", "sip", "zero"])
+        if lane == "zero":
+            bk.zero(i, k)
+        else:
+            p = 100 * (1 + rnd.uniform(-0.01, 0.01))
+            bk.apply(i, k, p, p * (1 + rnd.uniform(-0.003, 0.003)), rnd.uniform(0, 1e6), lane, 0.002)
+    for g in range(len(t)):
+        w = bk.window(0, 192, g)
+        members = [bk.stock_window(i, 0, 192) for i in t.members[g]]
+        assert w["gross"] == pytest.approx(sum(m["gross"] for m in members))
+        assert w["net"] == pytest.approx(sum(m["net"] for m in members), abs=1e-6)
+        assert w["est"] == pytest.approx(sum(m["est"] for m in members))
+
+
+# ── a window's group figures ─────────────────────────────────────────────────────────────────────
+def test_a_groups_read_breadth_concentration_and_return():
+    from moneyflow.usmarket import reads
+    codes = ["10101010"] * 4 + ["2010"]
+    t, bk = _book(codes)
+    prev = [100.0] * 5
+    w = [4.0, 3.0, 2.0, 1.0, 1.0]
+    for i, (end, dollars) in enumerate([(101.0, 8e6), (100.5, 1e6), (99.0, 1e6), (100.0, 0.0), (102.0, 1e6)]):
+        bk.apply(i, 66, 100.0, 100.0, dollars / 2 if dollars else 0.0, "sip", 0.002)
+        if dollars:
+            bk.apply(i, 67, 100.0, end, dollars / 2, "sip", 0.002)
+    g = t.index["us:sub:10101010"]
+    mkt = bk.window(66, 68, 0)["gross"]
+    r = reads.group_read(bk, g, 66, 68, prev, w, ["A", "B", "C", "D", "E"], mkt)
+    assert r["members"] == 4 and r["traded"] == 3 and r["gross_usd"] == 1e7
+    assert r["share"] == pytest.approx(1e7 / 1.1e7)
+    assert (r["breadth"]["adv"], r["breadth"]["dec"], r["breadth"]["unch"]) == (2, 1, 1)
+    assert r["ret_pct"] == pytest.approx((4 * 1.0 + 3 * 0.5 + 2 * -1.0 + 1 * 0.0) / 10)
+    assert r["ret_ew_pct"] == pytest.approx((1.0 + 0.5 - 1.0 + 0.0) / 4)
+    assert r["top"][0]["symbol"] == "A" and r["dominance"]["dominated"] and r["dominance"]["top1_gross_share"] == 0.8
+    assert r["dominance"]["ex_top"]["net_usd"] == pytest.approx(r["net_usd"] - bk.stock_window(0, 66, 68)["net"])
+    assert r["thin"] is True and r["phi"] == pytest.approx(r["net_usd"] / r["gross_usd"])
+
+
+# ── windows ──────────────────────────────────────────────────────────────────────────────────────
+def test_today_follows_the_trade_date_and_pins_the_last_session():
+    from conftest import ny_ts
+    from moneyflow.usmarket import sessions as S
+    w = S.today_window(ny_ts(2026, 12, 8, 11, 0))
+    assert (w.trade_date, w.k0, w.k1, w.pinned) == (D, 66, 85, False) and "since 09:30" in w.label
+    w = S.today_window(ny_ts(2026, 12, 8, 8, 0))                         # pre-market: Monday's session, final
+    assert (w.trade_date, w.k0, w.k1, w.pinned) == (dt.date(2026, 12, 7), 66, 145, True)
+    assert w.label == "LAST SESSION · Mon 7 Dec · regular · final"
+    w = S.today_window(ny_ts(2026, 12, 8, 16, 10))                        # live until the auction is confirmed
+    assert (w.k1, w.pinned) == (145, False)
+    w = S.today_window(ny_ts(2026, 12, 8, 16, 30))
+    assert (w.trade_date, w.k1, w.pinned) == (D, 145, True)
+    w = S.today_window(ny_ts(2026, 12, 12, 12, 0))                        # Saturday: Friday's session
+    assert (w.trade_date, w.pinned) == (dt.date(2026, 12, 11), True)
+    w = S.today_window(ny_ts(2026, 12, 24, 14, 0))                        # an early close (13:00)
+    assert (w.trade_date, w.k1, w.pinned) == (EARLY, 109, True)
+    w = S.today_window(ny_ts(2026, 12, 8, 8, 0), "ext")
+    assert (w.trade_date, w.k0, w.k1, w.pinned) == (D, 0, 49, False)
+    assert S.in_set("ext", D, 10) and not S.in_set("ext", D, 100) and S.in_set("ext", D, 150) and not S.in_set("ext", D, 144)
+    assert S.in_set("reg", D, 144) and not S.in_set("reg", D, 145)
+
+
+def test_the_hour_window():
+    from conftest import ny_ts
+    from moneyflow.usmarket import sessions as S
+    w = S.hour_window(ny_ts(2026, 12, 8, 11, 0))
+    assert (w.k0, w.k1, w.pinned) == (73, 85, False)
+    w = S.hour_window(ny_ts(2026, 12, 9, 2, 0))                           # the night: the session's last hour
+    assert (w.trade_date, w.k0, w.k1, w.pinned) == (D, 133, 145, True)
+    w = S.hour_window(ny_ts(2026, 12, 9, 7, 0))                           # pre-market: the last session's, as TODAY
+    assert (w.trade_date, w.k0, w.k1, w.pinned) == (D, 133, 145, True)
+    w = S.hour_window(ny_ts(2026, 12, 9, 7, 0), "ext")                    # ...EXT: today's last hour
+    assert (w.trade_date, w.k0, w.k1, w.pinned) == (dt.date(2026, 12, 9), 25, 37, False)
+
+
+# ── the store and the history tables ─────────────────────────────────────────────────────────────
+def _day_cols(n, close_fn, gross_fn, net_fn, K=192):
+    from array import array
+    return {"close": [array("f", [close_fn(i, k) for i in range(n)]) for k in range(K)],
+            "gross": [array("f", [gross_fn(i, k) for i in range(n)]) for k in range(K)],
+            "net": [array("f", [net_fn(i, k) for i in range(n)]) for k in range(K)]}
+
+
+def test_day_files_round_trip_and_a_corrupt_one_is_set_aside(tmp_path):
+    from moneyflow.usmarket import store
+    base = store.us_dir(tmp_path)
+    nan = float("nan")
+    cols = _day_cols(3, lambda i, k: 100.0 + i if 66 <= k < 145 else nan, lambda i, k: 1e5 * (i + 1), lambda i, k: 1e3)
+    p = store.write_day(base, D, ["AA", "BB", "CC"], cols)
+    head, got = store.read_day(p)
+    assert head["symbols"] == ["AA", "BB", "CC"] and got["gross"][70][2] == pytest.approx(3e5)
+    assert math.isnan(got["close"][10][0]) and got["close"][70][1] == pytest.approx(101.0)
+    raw = bytearray(p.read_bytes())
+    raw[-1] ^= 0xFF                                                       # one flipped byte
+    p.write_bytes(bytes(raw))
+    with pytest.raises(store.Corrupt):
+        store.read_day(p)
+    assert not p.exists() and p.with_suffix(".bad").exists() and store.days_on_disk(base) == []
+
+
+def test_baselines_rvol_flow_z_and_price_z():
+    from moneyflow.usmarket import tables
+    t = T.Tree(NAMES, ["10101010", "10101010"])
+    days, prev = [], {"AA": 100.0, "BB": 50.0}
+    rnd = random.Random(11)
+    for d in range(10):
+        moves = [rnd.choice([-1, 1]) * (0.001 + 0.0005 * d % 3 * 0.001) for _ in range(2)]
+        head = {"date": (D - dt.timedelta(days=14 - d)).isoformat(), "buckets": 192, "symbols": ["AA", "BB"]}
+        cols = _day_cols(2, lambda i, k: (prev["AA" if i == 0 else "BB"] * (1 + moves[i])) if 66 <= k < 145 else float("nan"),
+                         lambda i, k: 1e6 if 66 <= k < 145 else 0.0,
+                         lambda i, k: (2e5 if d % 2 else -2e5) if 66 <= k < 145 else 0.0)
+        days.append(tables.aggregate(head, cols, t, {"AA": 0, "BB": 1}, [1.0, 1.0], dict(prev)))
+    tb = tables.Tables(t, days)
+    g = t.index["us:sub:10101010"]
+    b = tb.baselines(g, 66, 78)                                          # the first hour
+    assert len(b["gross"]) == 10 and b["gross"][0] == pytest.approx(2 * 12 * 1e6)
+    assert all(p == pytest.approx(0.2) or p == pytest.approx(-0.2) for p in b["phi"])
+    r = tb.read(g, 66, 78, gross_today=4.8e7, net_today=4.8e6, ret_today=0.004)
+    assert r["rvol"] == pytest.approx(2.0) and r["flow_z"] == pytest.approx(0.1 / 0.2) and r["share_usual"] == 1.0
+    assert r["sigma_pct"] is not None and r["z"] == pytest.approx(0.004 / (r["sigma_pct"] / 100))
+    assert tables.Tables(t, days[:5]).read(g, 66, 78, 4.8e7, 4.8e6, 0.004)["flow_z"] is None    # warming up (<8)
+
+
+# ── fixes found by the live run ──────────────────────────────────────────────────────────────────
+def test_a_regular_windows_return_is_from_the_previous_close_never_a_pre_market_print():
+    """TODAY's REG return (and its z) is against the previous regular close, as the history tables' index is: a
+    stock up 2% pre-market and flat since read +2%, not 0% (and a 1H window starts at its own first bucket)."""
+    from moneyflow.usmarket import reads
+    t, bk = _book(("10101010",))
+    bk.apply(0, 30, 100.0, 102.0, 1e5, "sip", 0.002)                    # 06:30: up 2% pre-market
+    bk.apply(0, 70, 102.0, 102.0, 1e6, "sip", 0.002)                    # 09:50: unchanged since
+    assert reads.stock_return(bk, 0, 66, 71, 100.0) == pytest.approx(0.02)
+    assert reads.stock_return(bk, 0, 0, 71, 100.0) == pytest.approx(0.02)
+    assert reads.stock_return(bk, 0, 68, 71, 100.0) == pytest.approx(0.0)
+    assert reads.stock_return(bk, 0, 66, 71, float("nan")) is None
+
+
+def test_a_new_classification_regroups_the_book_without_a_fetch():
+    """The same stocks under a new tree keep their buckets; the group sums are rebuilt (no catch-up again)."""
+    t, bk = _book(("10101010", "10101020", None))
+    bk.apply(0, 70, 100.0, 100.4, 1e6, "sip", 0.002)
+    bk.apply(1, 70, 50.0, 49.8, 5e5, "live", 0.002)
+    bk.apply(2, 144, 20.0, 20.1, 2e5, "sip", 0.002)
+    t2 = T.Tree(NAMES, ["2010", "10101010", "10101020"])
+    nb = bk.regroup(t2)
+    for g in range(len(t2)):
+        w = nb.window(0, 192, g)
+        members = [nb.stock_window(i, 0, 192) for i in t2.members[g]]
+        assert w["gross"] == pytest.approx(sum(m["gross"] for m in members))
+        assert w["est"] == pytest.approx(sum(m["est"] for m in members))
+    assert nb.window(0, 192, t2.index["us:sec:20"])["gross"] == pytest.approx(1e6)
+    assert nb.window(144, 145, 0)["auction"] == pytest.approx(2e5) and nb.window(0, 192, 0)["est"] == pytest.approx(5e5)
+    hist = B.TodayBook(D, t, 3, sums=False)                              # (a history session: no group sums)
+    hist.apply(0, 70, 100.0, 100.4, 1e6, "sip", 0.002)
+    assert hist.groups is None and hist.gross[70][0] == 1e6
+
+
+def test_the_budget_serves_the_lanes_before_history():
+    """History beside the lanes: with a lane's request waiting, a history request waits for it, though it asked
+    first (the live lane is never held up behind a session of ~55 history requests)."""
+    import asyncio
+    from moneyflow.usmarket.budget import Budget
+    clock_ = [0.0]
+
+    async def go():
+        async def sleep(s):
+            await asyncio.sleep(0)                                    # (the test moves the clock)
+
+        async def spin(n=10):
+            for _ in range(n):
+                await asyncio.sleep(0)
+        b = Budget(per_min=60, burst=1, now=lambda: clock_[0], sleep=sleep)
+        order = []
+
+        async def ask(lane, tag):
+            await b.acquire(lane)
+            order.append(tag)
+        await ask("backfill", "h0")                                   # the burst's one token
+        tasks = [asyncio.create_task(ask("backfill", "h1")), asyncio.create_task(ask("backfill", "h2"))]
+        await spin()                                                  # both waiting for a token
+        tasks.append(asyncio.create_task(ask("live", "L")))
+        await spin()
+        clock_[0] += 1.0                                              # one token: the live lane's
+        await spin(20)
+        assert order == ["h0", "L"]
+        for _ in range(5):
+            clock_[0] += 1.0
+            await spin()
+        assert all(t.done() for t in tasks) and sorted(order[2:]) == ["h1", "h2"] and b.waiting == [0] * 5
+    asyncio.run(go())

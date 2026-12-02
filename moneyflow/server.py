@@ -258,6 +258,8 @@ def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
                           "/api/fed": "next FOMC decision", "/api/events": "scheduled high-impact releases",
                           "/api/sources": "connector health and latency", "/api/health": "process health",
                           "/api/schema": "JSON Schema of the snapshot",
+                          **({"/api/v1/us": "the US stocks view (sectors, industries, stocks)"}
+                             if getattr(engine, "us", None) is not None else {}),
                           "/ws": "WebSocket stream (send {\"tf\":\"1h\"} to filter)", "/sse?tf=": "Server-Sent Events",
                       }})
 
@@ -432,6 +434,13 @@ def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
     app.router.add_get("/api/schema", schema)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/sse", sse_handler)
+    us = getattr(engine, "us", None)
+    if us is not None:                          # the US stocks view's API (/api/v1/us/...), when it is on
+        try:
+            from .usmarket import api as us_api
+            us_api.add_routes(app, us, idle, cors)
+        except Exception as e:  # noqa: BLE001 - the map's API runs without it
+            log.warning("US stocks view's API not added: %s", e)
     app.router.add_route("OPTIONS", "/api/{tail:.*}", index_api)
 
     if dashboard:

@@ -1,0 +1,424 @@
+"""The US view, Phase 1, end to end on a synthetic market (tests/us_fake.py: made-up symbols, codes and prices; no
+provider data or GICS assignments in the repo): first use, the taxonomy, the universe, history, the tables,
+today's catch-up, the confirmed and live lanes, the reads, the API and its isolation from the map."""
+import asyncio
+import json
+from pathlib import Path
+
+import jsonschema
+import pytest
+
+from conftest import ny_ts
+from moneyflow import config as cfgmod
+from moneyflow.usmarket import service as svcmod, taxonomy as tx
+from moneyflow.usmarket.budget import Budget
+
+import us_fake
+
+US_SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "moneyflow" / "schema" / "us.schema.json").read_text())
+
+
+class StubHost:
+    def __init__(self, now, data_dir, keys):
+        self.t = now
+        self.data_dir = Path(data_dir)
+        self.keys = keys
+        self.session = us_fake.FakeSession(self.now)
+        self.ready = True
+        self.flags = {}
+
+    def now(self):
+        return self.t
+
+    def map_ready(self):
+        return self.ready
+
+    def alpaca_flags(self):
+        return self.flags
+
+
+class _FastBudget(Budget):
+    async def acquire(self, lane="confirmed"):
+        self._count(lane)
+
+
+@pytest.fixture
+def small(monkeypatch):
+    monkeypatch.setattr(tx, "MIN_ROWS", {"sp500": 10, "sp400": 5, "sp600": 5})
+
+
+def make_service(tmp_path, keys, now, **cfg):
+    host = StubHost(now, tmp_path, keys)
+    svc = svcmod.UsMarketService(host, {"us_market": {"enabled": True, "history_sessions": 8, **cfg}})
+    svc.budget = _FastBudget()
+    return host, svc
+
+
+def run_until_ready(svc, rounds=60):
+    """Rounds until the view is ready and history is all in (the back-fill task awaited after each round)."""
+    async def go():
+        idle = 0
+        for _ in range(rounds):
+            worked = await svc.round()
+            t = svc._backfill_task
+            if t is not None and not t.done():
+                await t
+                worked = True
+            idle = 0 if worked else idle + 1
+            if svc.state == "ready" and idle >= 2:
+                return
+        raise AssertionError(f"not ready: {svc.state} {svc.detail} {list(svc.errors)}")
+    asyncio.run(go())
+
+
+def test_nothing_runs_before_first_use(tmp_path, keys, small):
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    assert asyncio.run(svc.round()) is False and host.session.calls == [] and svc.state == "idle"
+    svc.activate()
+    host.ready = False                                   # the map's history not in yet: still nothing
+    assert asyncio.run(svc.round()) is False and host.session.calls == []
+
+
+def test_end_to_end_on_a_synthetic_market(tmp_path, keys, small):
+    now = ny_ts(2026, 12, 8, 11, 0)                      # a Tuesday, 11:00 New York
+    host, svc = make_service(tmp_path, keys, now)
+    svc.activate("live")
+    run_until_ready(svc)
+    assert len(svc.symbols) == 40 and len(svc.tables) == 9            # 8 sessions of history (+1: the oldest's anchor)
+    assert len(list((tmp_path / "cache" / "us" / "days").glob("*.bin"))) == 9
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "live")
+    jsonschema.validate(snap, US_SCHEMA)
+    assert not snap["window"]["pinned"] and snap["window"]["trade_date"] == "2026-12-08"
+    secs = snap["groups"]
+    assert len(secs) == 12 and "us:sec:00" in {g["id"] for g in secs}    # 11 sectors and Unclassified (4 stocks)
+    assert abs(sum(g["gross_usd"] for g in secs) - snap["market"]["gross_usd"]) < 1e-3 * snap["market"]["gross_usd"]
+    assert snap["taxonomy"]["unclassified_share"] > 0
+    assert all(g["rvol"] is not None and g["flow_z"] is not None and g["z"] is not None for g in secs)   # 8 sessions
+    assert snap["market"]["est_share"] > 0                                # the live lane's newest minutes
+    conf = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    assert conf["market"]["gross_usd"] == pytest.approx(snap["market"]["gross_usd"] * (1 - snap["market"]["est_share"]), rel=1e-6)
+    # drill down to the stocks of a sub-industry
+    sub_snap = svc.snapshot("today", "sub_industry", secs[0]["id"], "reg", "live")
+    pg = sub_snap["parent_group"]                                          # the sector drilled into: its own read
+    assert pg["id"] == secs[0]["id"] and pg["gross_usd"] == pytest.approx(secs[0]["gross_usd"])
+    assert pg["gross_usd"] == pytest.approx(sum(g["gross_usd"] for g in sub_snap["groups"]))
+    assert snap["parent_group"]["gross_usd"] == snap["market"]["gross_usd"]
+    assert [x["id"] for x in sub_snap["path"]] == ["us:mkt", secs[0]["id"]] and sub_snap["path"][0]["name"] == "US market"
+    sub = sub_snap["groups"][0]
+    stocks = svc.snapshot("today", "stock", sub["id"], "reg", "live")["stocks"]
+    assert stocks and sum(s["gross_usd"] for s in stocks) == pytest.approx(sub["gross_usd"])
+    jsonschema.validate(svc.snapshot("1h", "industry", "us:mkt", "ext", "live"), US_SCHEMA)
+    st = svc.status()
+    assert st["state"] == "ready" and st["universe"]["stocks"] == 40 and st["history_sessions"] == 9
+
+
+def test_a_failed_chunk_is_unknown_never_zero(tmp_path, keys, small):
+    from moneyflow.usmarket import book as B
+    now = ny_ts(2026, 12, 8, 11, 0)
+    host, svc = make_service(tmp_path, keys, now)
+    svc.activate()
+    run_until_ready(svc)
+    k = svc.confirmed_k
+    svc.next_confirmed = 0.0
+    host.t = now + 600
+    real = host.session._bars
+    host.session._bars = lambda q: us_fake._Resp(500, "{}")
+    asyncio.run(svc.round())
+    host.session._bars = real
+    assert any(svc.book.state[kk][0] == B.UNKNOWN for kk in range(k, k + 2))
+
+
+def test_the_maps_refused_keys_stand_the_view_by(tmp_path, keys, small):
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    host.flags = {"rest_refused": True}
+    assert asyncio.run(svc.round()) is False and svc.state == "failed" and host.session.calls == []
+
+
+def test_the_api(tmp_path, keys, small):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api
+
+    class Idle:
+        n = 0
+
+        def stream_opened(self):
+            Idle.n += 1
+
+        def stream_closed(self):
+            Idle.n -= 1
+
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, Idle())
+        async with TestClient(TestServer(app)) as c:
+            assert (await c.get("/api/v1/us")).status == 200 and not svc.active      # the index is no use
+            r = await c.get("/api/v1/us/snapshot")
+            assert r.status == 503 and (await r.json())["error"]["code"] == "us_market_unavailable" and svc.active
+            for _ in range(60):
+                await svc.round()
+                if svc.state == "ready":
+                    break
+            r = await c.get("/api/v1/us/snapshot?tf=today&level=industry&lane=live")
+            assert r.status == 200
+            body = await r.json()
+            jsonschema.validate(body, US_SCHEMA)
+            tag = r.headers["ETag"]
+            assert (await c.get("/api/v1/us/snapshot?tf=today&level=industry&lane=live", headers={"If-None-Match": tag})).status == 304
+            r = await c.get("/api/v1/us/snapshot?tf=5m")
+            assert r.status == 400 and "today" in (await r.json())["error"]["message"]
+            assert (await c.get("/api/v1/us/groups/us:sec:99")).status == 404
+            gid = body["groups"][0]["id"]
+            g = await (await c.get(f"/api/v1/us/groups/{gid}")).json()
+            assert g["group"]["id"] == gid and "children" in g["group"]
+            st = await (await c.get(f"/api/v1/us/groups/{gid}/stocks?sort=net&limit=3")).json()
+            assert 0 < len(st["stocks"]) <= 3
+            one = await (await c.get(f"/api/v1/us/stocks/{st['stocks'][0]['symbol']}")).json()
+            assert one["stock"]["symbol"] == st["stocks"][0]["symbol"]
+            assert (await c.get("/api/v1/us/schema")).status == 200
+            tx_ = await (await c.get("/api/v1/us/taxonomy?depth=1")).json()
+            assert {gr["level"] for gr in tx_["groups"]} == {"market", "sector"}
+            r = await c.get("/api/v1/us/sse?tf=today&level=sector")
+            first = (await r.content.readuntil(b"\n\n")).decode()
+            assert first.startswith("event: snapshot") and Idle.n == 1
+            r.close()
+    asyncio.run(go())
+
+
+def test_the_map_runs_when_the_view_fails_to_start(cfg, keys, monkeypatch):
+    from moneyflow import usmarket
+    from moneyflow.engine import Engine
+    from moneyflow.server import make_app
+    c = cfgmod.deep_merge(cfg, {"us_market": {"enabled": True}})
+
+    def boom(engine):
+        raise RuntimeError("synthetic failure")
+    monkeypatch.setattr(usmarket, "create", boom)
+    eng = Engine(c, keys)
+    assert eng.us is None
+    make_app(eng, c)                                     # the map's app builds without the view
+    monkeypatch.undo()
+    eng2 = Engine(c, keys)
+    assert eng2.us is not None and not eng2.us.active
+    app = make_app(eng2, c)
+    assert any(r.resource.canonical == "/api/v1/us/snapshot" for r in app.router.routes() if r.resource is not None)
+    eng3 = Engine(cfg, keys)                             # off by default: no view, no routes
+    assert eng3.us is None
+
+
+def test_a_first_run_on_a_weekend_shows_the_last_session_final(tmp_path, keys, small):
+    import datetime as dt
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 12, 12, 0))     # Saturday: Friday's session
+    svc.activate()
+    run_until_ready(svc)
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    assert snap["window"]["pinned"] and snap["window"]["trade_date"] == "2026-12-11"
+    assert snap["window"]["label"].startswith("LAST SESSION") and snap["market"]["gross_usd"] > 0
+    assert dt.date(2026, 12, 11) in svc.closed_out and snap["market"]["est_share"] == 0.0
+    ext = svc.snapshot("today", "sector", "us:mkt", "ext", "confirmed")
+    assert ext["window"]["pinned"] and 0 < ext["market"]["gross_usd"] < snap["market"]["gross_usd"]
+
+
+def test_a_refused_reference_fetch_waits_and_the_view_goes_on(tmp_path, keys, small):
+    """Wikipedia refusing the request (its robot policy: 403): asked again each round, a refusal was asked ~1,000
+    times in a minute. Once, then again 10 minutes later; meanwhile the view runs with its stocks Unclassified."""
+    now = ny_ts(2026, 12, 8, 11, 0)
+    host, svc = make_service(tmp_path, keys, now)
+    real, wiki = host.session.get, []
+
+    def refusing(url, params=None, headers=None, timeout=None):
+        if "wikipedia" in url:
+            wiki.append(headers)
+            return us_fake._Resp(403, "Please respect our robot policy")
+        return real(url, params, headers, timeout)
+    host.session.get = refusing
+    svc.activate()
+    run_until_ready(svc)
+    assert len(wiki) == 1 and "moneyflow/" in wiki[0]["User-Agent"] and "aiohttp/" in wiki[0]["User-Agent"]
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    assert [g["id"] for g in snap["groups"]] == ["us:sec:00"] and snap["market"]["gross_usd"] > 0
+    assert any("contact" in e["error"] for e in svc.status()["errors"])
+    for _ in range(3):
+        asyncio.run(svc.round())
+    assert len(wiki) == 1
+    host.t = now + 601
+    asyncio.run(svc.round())
+    assert len(wiki) == 2
+
+
+def test_a_symbol_alpaca_refuses_is_found_once_and_left_out(tmp_path, keys, small):
+    """One invalid symbol fails a whole chunk (400, by design): bisected down to it, quarantined, and not asked again
+    (found again in every session's request, it cost ~2 log2(chunk) requests each time); its buckets unknown."""
+    from moneyflow.usmarket import book as B
+    now = ny_ts(2026, 12, 8, 11, 0)
+    host, svc = make_service(tmp_path, keys, now)
+    real, refused = host.session._bars, []
+
+    def refusing(q):
+        if "S005" in q["symbols"].split(",") and q["timeframe"] != "1Day":
+            refused.append(q["symbols"])
+            return us_fake._Resp(400, '{"message":"invalid symbol: S005"}')
+        return real(q)
+    host.session._bars = refusing
+    svc.activate()
+    run_until_ready(svc)
+    assert "S005" in svc.quarantine
+    singles = [r for r in refused if r == "S005"]
+    assert len(singles) == 1                                   # found once, never asked again
+    i = svc.sym_index["S005"]
+    assert svc.book.state[70][i] == B.UNKNOWN and svc.snapshot("today", "stock", "us:mkt")["stocks"]
+
+
+# ── fixes found by the live run ──────────────────────────────────────────────────────────────────
+def test_todays_catch_up_comes_before_history(tmp_path, keys, small):
+    """The design's priorities: the lanes (today's catch-up first), then history beside them. A first run used to
+    fetch all of history first (~55 requests a session at 1,500 stocks: ~30 minutes) before today's first bar."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    five = [c for c in host.session.calls if "timeframe=5Min" in c]
+    assert "start=2026-12-08T09:00:00Z" in five[0]                       # 04:00 New York: today's catch-up
+    assert svc.status()["backfill"]["state"] == "done" and svc.status()["warmup"]["baseline_sessions"] == 9
+
+
+def test_before_the_open_the_regular_view_is_the_last_session(tmp_path, keys, small):
+    """04:00-09:30 on a trading day: REG (and its 1H) show the last session, pinned, read from its day file (they
+    read today's empty book: "LAST SESSION · Tue 1 Dec · final" with $0 and 1,500 stocks unchanged); EXT and ALL
+    show today's pre-market so far."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 6, 0))   # Tuesday 06:00 New York
+    svc.activate()
+    run_until_ready(svc)
+    reg = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    jsonschema.validate(reg, US_SCHEMA)
+    assert reg["window"]["pinned"] and reg["window"]["trade_date"] == "2026-12-07"
+    assert reg["window"]["next_regular_open"].startswith("2026-12-08T14:30")
+    m = reg["market"]
+    assert m["gross_usd"] > 0 and m["ret_pct"] is not None and m["breadth"]["unch"] < m["members"]
+    assert m["rvol"] is not None and reg["warmup"]["baseline_sessions"] == 8   # (its own session left out)
+    hr = svc.snapshot("1h", "sector", "us:mkt", "reg", "confirmed")
+    assert hr["window"]["pinned"] and hr["window"]["trade_date"] == "2026-12-07"
+    assert 0 < hr["market"]["gross_usd"] < m["gross_usd"]
+    ext = svc.snapshot("today", "sector", "us:mkt", "ext", "confirmed")
+    assert not ext["window"]["pinned"] and ext["window"]["trade_date"] == "2026-12-08" and ext["market"]["gross_usd"] > 0
+    one = svc.stock("S001")["stock"]
+    assert one["gross_usd"] > 0 and one["ret_pct"] is not None
+
+
+def test_an_unfinished_day_is_never_written_when_the_trade_date_turns(tmp_path, keys, small):
+    """A run whose confirmed lane had not covered the day when the trade date turned (04:00): no day file of it
+    (an empty one stood for the session and kept history from fetching it); history fetches its regular session."""
+    import datetime as dt
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 3, 30))  # Tuesday 03:30: Monday's trade date
+    svc.activate()
+    run_until_ready(svc)
+    mon = dt.date(2026, 12, 7)
+    path = store.day_path(svc.base, mon)
+    assert svc.book.date == mon and path.exists()                        # (its whole day, closed out)
+    path.unlink()
+    svc.closed_out.discard(mon)
+    svc.confirmed_k = 100                                                # as if the lane had stopped at 12:20
+    host.t = ny_ts(2026, 12, 8, 4, 5)
+    asyncio.run(svc._ensure_book(dt.date(2026, 12, 8)))
+    assert not path.exists()
+    run_until_ready(svc)
+    head, cols = store.read_day(path)
+    assert sum(cols["gross"][70]) > 0 and sum(cols["gross"][20]) == 0     # its regular session (history's)
+
+
+def test_history_leaves_todays_live_estimate_alone(tmp_path, keys, small):
+    """A history session shares bucket numbers with today, not days: it once pruned today's IEX tail and fed the
+    nowcast's IEX share with a past day's bars."""
+    import datetime as dt
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate("live")
+    run_until_ready(svc)
+    tail, a, b = dict(svc.tail), list(svc.iex_a), list(svc.iex_b)
+    assert tail
+    snap = (svc.tree, list(svc.symbols), dict(svc.sym_index), list(svc.s5), list(svc.u), svc._tree_gen)
+    assert asyncio.run(svc._history_session(dt.date(2026, 11, 20), snap))
+    assert svc.tail == tail and svc.iex_a == a and svc.iex_b == b
+
+
+def test_the_tables_reuse_the_days_they_have(tmp_path, keys, small, monkeypatch):
+    """History arrives a session at a time: each rebuild aggregated every day again (~1 s each at 1,500 stocks,
+    over 20 rebuilds). A day is aggregated once per tree and anchor."""
+    import os
+    import time as _t
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    real, reads_ = store.read_day, []
+
+    def counting(path):
+        reads_.append(path.stem)
+        return real(path)
+    monkeypatch.setattr(store, "read_day", counting)
+    asyncio.run(svc._job_tables())
+    assert reads_ == [] and len(svc.tables) == 9
+    days = store.days_on_disk(svc.base)
+    p = store.day_path(svc.base, days[0])
+    head, cols = real(p)
+    store.write_day(svc.base, days[0], head["symbols"], cols)              # the oldest day written again
+    later = _t.time_ns() + 10 ** 9
+    os.utime(p, ns=(later, later))
+    asyncio.run(svc._job_tables())
+    assert reads_ == [days[0].isoformat(), days[1].isoformat()]           # that day and the one it anchors
+
+
+def test_a_new_classification_keeps_todays_book(tmp_path, keys, small):
+    """The weekly classification refresh (or the first one after a refused fetch) re-groups today's book: no
+    catch-up again."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    n0 = len([c for c in host.session.calls if "timeframe=5Min" in c])
+    gross0 = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")["market"]["gross_usd"]
+    svc.tree = None                                                      # (as after a new classification)
+    run_until_ready(svc)
+    assert len([c for c in host.session.calls if "timeframe=5Min" in c]) == n0
+    assert svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")["market"]["gross_usd"] == pytest.approx(gross0)
+
+
+def test_refused_keys_are_not_asked_again_every_round(tmp_path, keys, small):
+    """Alpaca refusing this module's own requests (401/403): standing by for 10 minutes (it was asked again every
+    2 seconds)."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    real = host.session._bars
+    host.session._bars = lambda q: us_fake._Resp(401, '{"message":"unauthorized"}')
+    svc.activate()
+    for _ in range(6):
+        asyncio.run(svc.round())
+    asked = len([c for c in host.session.calls if "/v2/stocks/bars" in c])
+    assert svc.state == "failed" and asked == 1 and svc.next_interval() >= 5.0
+    host.session._bars = real
+    host.t += 601
+    run_until_ready(svc)
+    assert svc.state == "ready"
+
+
+def test_the_weekly_refresh_waits_for_history(tmp_path, keys, small):
+    """The universe's re-rank asks the budget last: behind a running back-fill its requests would hold the round
+    (and the lanes) until history was in. It waits for history instead."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 12, 12, 0))      # Saturday: outside the day session
+    svc.activate()
+    run_until_ready(svc)
+    svc.universe["ranked_ts"] -= 8 * 86400                                     # a week and a day old
+    svc.universe["tried_ts"] = svc.universe["ranked_ts"]
+
+    def daily():
+        return len([c for c in host.session.calls if "timeframe=1Day" in c])
+
+    async def go():
+        svc._backfill_task = asyncio.get_running_loop().create_future()        # history still coming in
+        n = daily()
+        await svc.round()
+        assert daily() == n
+        svc._backfill_task.set_result(None)
+        await svc.round()
+        assert daily() > n
+    asyncio.run(go())

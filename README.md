@@ -19,6 +19,7 @@ read as a **local JSON API** (REST, WebSocket, SSE, webhooks) for other apps, pl
 1. [Quick start](#1-quick-start)
 2. [What it shows](#2-what-it-shows)
 3. [How the flows are computed](#3-how-the-flows-are-computed)
+    - [The US stocks view](#310-the-us-stocks-view)
 4. [Sources, measured latency, terms](#4-sources-measured-latency-terms)
 5. [Keys and configuration](#5-keys-and-configuration)
 6. [Connecting other apps (API)](#6-connecting-other-apps-api)
@@ -421,6 +422,71 @@ source) it falls back to the last 30 days' roll-to-roll moves from the 5-minute 
 
 ---
 
+### 3.10 The US stocks view
+
+A tab of its own, **US STOCKS**, beside the map (and an API for other apps, section 6): where dollars
+traded in US stocks and which way they leaned, from the market down to 11 sectors, 25 industry groups,
+74 industries, 163 sub-industries and single stocks. **Off until you turn it on** (`[us_market] enabled
+= true`, section 5); once on, it runs only after its first use in a run (the tab, or an app asking it),
+then for the rest of that run. The map's stream, history and saves are untouched: the view has its own
+requests, budget and cache folder, and the map pauses its stream while the tab shows.
+
+- **What a box shows.** Size: dollars traded in the window. Colour: **flow z**, how unusual the window's
+  net buying pressure is against the same clock window of the previous sessions (green in, red out, grey
+  within ±0.5σ). Click to drill down (a level with a single group is skipped); the breadcrumb or Back goes
+  up. Beside it, the group's own figures and the market's; below, a table: the net dollars, flow z,
+  dollars traded and their ratio to usual (rvol), the change in its share of the market's dollars, the
+  return (weighted and equal), its z, advancers and decliners, and the stocks that carry the net.
+- **Net buying pressure is an estimate.** Every trade has a buyer and a seller: nothing here is cash
+  entering or leaving. Each stock's 5-minute buckets are split by bulk-volume classification: net =
+  dollars × (2Φ(r/σ5) − 1), r the bucket's return against the last close of the same session within 30
+  minutes (an overnight gap is never booked as flow), σ5 the stock's typical 5-minute move; the
+  closing-auction bucket (16:00-16:05) counts as traded, not as pressure.
+- **Windows.** TODAY follows the US trade date: REG (09:30 to the close, the auction included), EXT
+  (pre- and post-market) or ALL (04:00-20:00). Outside its hours a window shows its last session, marked
+  final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
+  19:30 your time"); before 09:30, REG shows the last regular session, read from its day file. TODAY's
+  return is from the previous regular close (never from a pre-market print). 1H: the last hour (with the
+  session shut, its last hour).
+- **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
+  *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
+  bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
+  *Live estimate* (while you watch): IEX 1-minute bars every minute, 08:00-17:00, scaled up by each
+  stock's own IEX share learned from the confirmed bars (shrunk to the market's, itself to 2.5%),
+  labelled **LIVE est.**, shaded, replaced bucket by bucket by the confirmed data. A failed request leaves
+  its buckets unknown, never zero.
+- **The universe**: the top 1,500 stocks by dollars traded (the median of their last 20 completed
+  sessions, from Nasdaq Trader's daily symbol directory: common stocks and ADRs) plus the S&P 500, checked
+  weekly outside the US day session (a stock leaves only after two checks below 1.25 × 1,500).
+- **Classification**: GICS from Wikipedia's S&P 500/400/600 lists and its GICS article's code tree
+  (fetched at runtime, a few calls a week, validated, kept in `data/cache/us/` only: never committed).
+  The rest is **Unclassified**, always shown with its share; `data/us/overrides.csv` (`symbol,code`) puts
+  any stock where you want. GICS® is a registered trademark of MSCI Inc. and S&P Global; Wikipedia's
+  text is CC BY-SA. Wikimedia asks automated clients for an identifying User-Agent with a contact: the
+  view sends one naming itself and its library, and `[us_market] contact` adds yours (never filled in
+  automatically). A refused fetch is tried again after 10 minutes (an hour once one has worked), the
+  stocks Unclassified meanwhile; a new classification re-groups today's figures without asking again.
+- **History and baselines**: the last 20 regular sessions of SIP 5-minute bars, newest first, fetched
+  **behind** today's data (the budget serves the live lane, then the confirmed one, then history), one
+  file a session in `data/cache/us/days/` (3.5 MB each), re-grouped with the current classification. rvol
+  and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming up" and the
+  status line counts the sessions in. A day the view did not follow to its end is never written as a
+  session: history fetches its regular session instead.
+- **Budget**: its own, 40 Alpaca requests a minute at most (of the key's 200), nothing before the map's
+  history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
+  you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
+  one.
+- **Measured live** (2 Dec 2026, the keys' Basic plan, a first run before the open): the symbol directory
+  gave 5,868 common stocks and ADRs; the 1,500 chosen trade a median $160M a day (the smallest $42.8M);
+  ranking them took 19 requests. **Alpaca's pages hold 10,000 one-minute bars**, so a 5-minute request
+  returns about 2,100 bars a page: a regular session of 1,500 stocks is 54-55 requests (30 on an early
+  close), about 80 s at 40 a minute, and its day file 3.5 MB. History fills behind today's data: rvol after
+  about 4 minutes, z after about 12, all 20 sessions in about 30 minutes on a first run (a session a day
+  after that). Before the open the view was ready in 100 s: today's pre-market (2 requests) and the last
+  session (54). Tue 1 Dec: $680B traded by the 1,500 (net +$9.95B, φ +0.015, rvol 0.93; 859 up, 635
+  down); the closing-auction bucket held 17-20% of a session's dollars (37% on 30 Nov, a month-end index
+  rebalance) and the last hour 36-39%, which is why the auction counts as traded, not as pressure.
+
 ## 4. Sources, measured latency, terms
 
 ### 4.1 What feeds each node
@@ -597,6 +663,9 @@ Run `python -m moneyflow check --seconds 120` to measure again. It writes a JSON
 - **CoinGecko public API:** 5-30 calls/min. Uses 1 per 5 min. Attribution: "Data provided by CoinGecko".
 - **DefiLlama:** free, no key. Uses 1 call per hour, plus history twice a day.
 - **FRED:** 120 calls/min per key. Uses 3 calls per 6 h.
+- **The US stocks view (when on):** Alpaca REST only, at most 40 requests a minute (its own budget, of the
+  key's 200); Wikipedia's MediaWiki API a few calls a week (revision ids first); Nasdaq Trader's symbol
+  directory (two files) weekly. Derived figures only are served: no raw bars or trades.
 - **Cboe delayed quotes and Yahoo:** delayed data for personal use. Yahoo's API is unofficial, so it is used sparingly: VIX once a minute while VIX is calculated, DXY history at start, the FX pairs' 1-minute quotes over a gap in the dollar's legs (at most every 5 minutes while Finnhub is down) and, with a Finnhub key, once for the pairs it has not quoted 15 s after the start's download, 1M's daily closes once a day (4 symbols, or 10 without an Alpaca key or while Alpaca's REST refuses the keys) and, in those two cases, two history requests per ETF at start; with REST refused, the same two over a gap in the ETFs' minutes too (their stream down or stalled), at most every 5 minutes (and at a reconnect of the stream, which asks REST again once). `[connectors.yahoo] enabled = false` stops every one of them.
 - **federalreserve.gov:** public domain. Polled once a day, also across restarts and wakes (within a
   day of the last fetch the cache is used; it was fetched at every start and after every wake).
@@ -622,6 +691,10 @@ Put them in a git-ignored `.env` (copy `.env.example`), **or** point the config 
 # moneyflow.local.toml (git-ignored)
 [keys]
 env_files = [".env", "../my-other-project/.env"]
+
+[us_market]                       # the US stocks view (section 3.10): off by default
+enabled = true
+contact = ""                      # optional: your contact for Wikimedia's User-Agent (never filled in for you)
 
 [general]
 local_timezone = "Asia/Karachi"   # the second clock; "" (the default) = this PC's own zone
@@ -762,6 +835,25 @@ the schema stays `moneyflow.snapshot/1`.
 targets = [{ url = "http://127.0.0.1:9000/hook", events = ["regime_change", "extreme_move"] }]
 min_interval_s = 60
 ```
+
+**The US stocks view's API** (when it is on; `moneyflow.us/1`, schema at `/api/v1/us/schema`; GET only,
+so the token, the Host allow-list and CORS apply as above):
+
+| Endpoint | What |
+|---|---|
+| `GET /api/v1/us` | the index and capabilities (not a use: it does not turn the view on) |
+| `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
+| `GET /api/v1/us/snapshot?tf=today\|1h&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` |
+| `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks · one stock |
+| `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
+| `GET /api/v1/us/sse?topic=snapshot&…` | the snapshot as Server-Sent Events, when it changes, at most every 5 s |
+
+Ids are opaque: `us:mkt`, `us:sec:<code>` (`us:sec:00` Unclassified), `us:igp:`, `us:ind:`, `us:sub:`,
+"other" pseudo-groups ending in `x`, `us:stk:<SYM>`. The API answers **confirmed** data unless asked
+`lane=live`. Answers carry an ETag (`If-None-Match` gives 304); 400 lists the allowed values, 404 an
+unknown id, 503 `us_market_unavailable` while it warms up (or loads the last session) or when it failed.
+Every payload carries its notices (estimate wording, the GICS® and Wikipedia attribution, Alpaca's
+personal-use terms).
 
 **Sharing on your LAN** is off by default. It needs both `server.host = "0.0.0.0"` and a
 `server.token`; the config refuses one without the other. Requests whose Host header is not
@@ -1321,7 +1413,12 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
   - narrative rules (including the reference screenshot's read);
   - Fed calendar parsing;
   - RSS/Atom and news de-duplication;
-  - config merging and validation.
+  - config merging and validation;
+  - the US stocks view (`tests/test_us_*.py`) on a synthetic market (made-up symbols, codes and prices: no
+    provider data or GICS assignments): buckets and BVC, the gap and auction rules, the tree and its sums,
+    the book's states, a window's reads and baselines, its windows on the calendar (the last session
+    before the open), the lanes' order and the budget's priorities, history and its day files, the API, and
+    the map running when the view fails.
 - **API:** REST endpoints validated against the JSON Schema, WebSocket and SSE streams, the Host
   guard and token, headless mode, and no keys in any response.
 - **Offline replay:** `tests/data/replay_sample.jsonl.gz` holds real frames recorded on 24 Nov 2026
@@ -1336,7 +1433,7 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
   - `tools/measure_resources.py`: CPU and RAM report.
   - `tools/replay_flows.py`: replays the flow map over the cached history (offline) and reports how often each asset had an arrow in each window, and when it had none, which rule left it out.
   - `python -m moneyflow.usmarket probe`: checks once what the Alpaca keys' plan gives the US stocks
-    view (`[us_market]`, off until it is built and measured) and saves it to
+    view (`[us_market]`, section 3.10) and saves it to
     `data/cache/us/capabilities.json`. It is read-only and REST only (never a websocket: the key allows
     one stream connection, the map's), about a dozen requests, and prints no key. On 2 Dec 2026 (Basic
     plan): the symbol directory gave 5,868 common stocks and ADRs; one request of 760 symbols' 1-minute
@@ -2217,6 +2314,26 @@ review:
   prints at 21:00, Form U).
 - **Tests: 435 pass** (and 1 skipped on a clean copy).
 
+**The US stocks view, Phase 1 (2 Dec 2026).** Section 3.10, behind `[us_market] enabled` (off). Run live
+on the keys (REST only, Wikipedia left out after the first run's refusals) and on a synthetic market in
+the tab itself, which found seven things the tests had not:
+
+| | Before | Now |
+|---|---|---|
+| **Before 09:30, the REG view** | read today's empty book under the last session's label: "LAST SESSION · Tue 1 Dec · final", $0, 1,500 stocks unchanged | the last session from its day file: $680B, net +$9.95B, 859 up, 635 down; its 1H the session's last hour |
+| **A first run** | all of history first (54-55 requests a session: ~30 minutes at 20 sessions), today's data after it | today first (ready in 100 s before the open), history behind it, the lanes before it at every request |
+| **The trade date turning on a day the lane had not finished** | written as that session's day file, empty, so history never fetched it | not written; history fetches its regular session |
+| **History beside a watched live lane** | each session cleared today's IEX minutes and taught the nowcast a past day's bars | today's alone |
+| **Wikipedia refusing** (403) | asked again every round, ~1,000 times a minute, until the run was stopped | once, then again after 10 minutes; a User-Agent naming the view, and your contact if set |
+| **The tab** | the empty state overlay stayed over the treemap (a style's display beat `hidden`): dimmed, every click taken; the map stayed above the view | both hidden for real |
+| **Its side panel and breadcrumb** | the market's figures under a sector's name; a deep link's crumb an id | the group's own figures, the market's beside them; the path from the server |
+
+- Also: keys refused to the view's own requests were asked again every 2 seconds (now after 10 minutes);
+  TODAY's REG return was measured from a pre-market print where one existed (now the previous regular
+  close, as the baselines are); a new classification re-groups today's figures (no catch-up again); the
+  history tables aggregate a day once per classification (each rebuild did all of them again).
+- **Tests: 472 pass** (and 1 skipped on a clean copy).
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -2317,6 +2434,13 @@ tools/            record.py, check_latency.py, measure_resources.py
 examples/         client.py, webhook_receiver.py
 start.ps1 / start.bat
 ```
+
+US stocks view: `moneyflow/usmarket/` (its own package: `bvc.py` buckets and buying pressure, `tree.py`
+the classification tree, `book.py` a trade date's buckets, `reads.py` and `tables.py` a window's figures
+and their baselines, `sessions.py` its windows on the shared calendar, `taxonomy.py`, `universe.py`,
+`store.py` its files, `budget.py`, `sources/` its own Alpaca client and the reference data, `service.py`,
+`connector.py`, `host.py`, `api.py`, `probe.py`), `moneyflow/schema/us.schema.json`,
+`moneyflow/static/us.js` and `us.css` (loaded on the tab's first visit).
 
 ## 13. License
 

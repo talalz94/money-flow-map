@@ -13,3 +13,13 @@ CONTRACT_ID = "moneyflow.us/1"
 def enabled(cfg: dict) -> bool:
     """The kill switch: `[us_market] enabled` (off by default)."""
     return bool((cfg.get("us_market") or {}).get("enabled", False))
+
+
+def create(engine):
+    """The service, with its connector, for the map's engine (no I/O: nothing runs before first use)."""
+    from .connector import UsMarketConnector
+    from .host import EngineHost
+    from .service import UsMarketService
+    svc = UsMarketService(EngineHost(engine), engine.cfg)
+    svc.connector = UsMarketConnector(engine.ctx, svc)
+    return svc

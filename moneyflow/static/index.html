@@ -13,7 +13,7 @@
   <div class="wire-track" id="wireTrack"><div class="wire-inner" id="wireInner"><span class="muted">waiting for headlines…</span></div></div>
 </header>
 
-<main class="layout">
+<main class="layout" id="mapMain">
   <section class="mapcol">
     <div class="titlebar">
       <div>
@@ -21,6 +21,7 @@
         <div class="subtitle">WHERE THE WORLD'S MONEY IS MOVING · SPECULATIVE READ</div>
       </div>
       <div class="controls">
+        <div class="views" id="viewSwitch" role="tablist" aria-label="View" hidden><button data-view="map" role="tab" aria-selected="true">MONEY FLOW MAP</button><button data-view="us" role="tab" title="Sectors, industries and stocks: net buying pressure (est.)">US STOCKS</button></div>
         <div class="tfs" role="tablist" aria-label="Timeframe">
           <button data-tf="1h" role="tab">1H</button>
           <button data-tf="today" role="tab">TODAY</button>
@@ -79,6 +80,8 @@
     </div>
   </aside>
 </main>
+
+<main class="usview" id="usView" hidden></main>
 
 <footer class="foot" id="foot">
   <span id="footClock"></span>

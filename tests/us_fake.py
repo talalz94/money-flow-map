@@ -1,0 +1,152 @@
+"""A synthetic US market for the US view's tests (no provider data, no GICS assignments: made-up symbols, codes and
+names). A fake HTTP session answering the module's requests: Nasdaq Trader's directory, Wikipedia's MediaWiki API
+(the S&P lists and a GICS code tree with synthetic codes) and Alpaca's bars (1Day, SIP 5Min, IEX 1Min), every
+price and volume a deterministic function of the symbol and the time."""
+from __future__ import annotations
+
+import json
+import math
+import urllib.parse
+
+from moneyflow import clock
+
+SYMBOLS = [f"S{i:03d}" for i in range(40)]
+SECTORS = [f"{c:02d}" for c in (10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60)]
+
+
+def code_tree() -> dict[str, str]:
+    tree = {}
+    for sec in SECTORS:
+        tree[sec] = f"Sector {sec}"
+        ig = sec + "10"
+        tree[ig] = f"Group {ig}"
+        ind = ig + "10"
+        tree[ind] = f"Industry {ind}"
+        for sub in range(10):
+            tree[ind + f"{10 + sub:02d}"] = f"Sub {ind}{10 + sub:02d}"
+    return tree
+
+
+def stock_code(i: int) -> str:
+    sec = SECTORS[i % 11]
+    return f"{sec}1010{10 + (i // 11) % 10:02d}"
+
+
+def _table(head: list[str], rows: list[list[str]]) -> str:
+    h = "".join(f"<th>{c}</th>" for c in head)
+    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f"<table class='wikitable'><tr>{h}</tr>{body}</table>"
+
+
+def wiki_html(key: str) -> str:
+    tree = code_tree()
+    if key == "gics":
+        rows = []
+        for c8 in sorted(c for c in tree if len(c) == 8):
+            rows.append([c8[:2], tree[c8[:2]], c8[:4], tree[c8[:4]], c8[:6], tree[c8[:6]], c8, tree[c8]])
+        return _table(["Sector", "Sector", "Industry Group", "Industry Group", "Industry", "Industry", "Sub-Industry",
+                       "Sub-Industry"], rows)
+    idx = {"sp500": range(0, 20), "sp400": range(20, 30), "sp600": range(30, 36)}[key]
+    rows = [[SYMBOLS[i], f"Synthetic {SYMBOLS[i]} Inc.", tree[stock_code(i)[:2]], tree[stock_code(i)]] for i in idx]
+    return _table(["Symbol", "Security", "GICS Sector", "GICS Sub-Industry"], rows)
+
+
+def price(sym: str, t: float) -> float:
+    i = SYMBOLS.index(sym) if sym in SYMBOLS else 7
+    m = t / 300.0
+    return 50.0 + i + 2.0 * math.sin(m / 37.0 + i) + 0.4 * math.sin(m / 3.1 + 2 * i)
+
+
+def dollars(sym: str, t: float, step: float) -> float:
+    i = SYMBOLS.index(sym) if sym in SYMBOLS else 7
+    return (1.0 + i / 10.0) * 2e5 * (step / 300.0)
+
+
+class _Resp:
+    def __init__(self, status, payload, headers=None):
+        self.status = status
+        self._text = payload if isinstance(payload, str) else json.dumps(payload)
+        self.headers = headers or {"X-RateLimit-Limit": "200", "X-RateLimit-Remaining": "190", "X-RateLimit-Reset": "0"}
+
+    async def text(self):
+        return self._text
+
+    async def json(self, content_type=None):
+        return json.loads(self._text)
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise OSError(f"HTTP {self.status}")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class FakeSession:
+    """Answers the module's GETs. `now()`: the synthetic clock (the SIP embargo and IEX's newest minute)."""
+    def __init__(self, now):
+        self.now = now
+        self.calls: list[str] = []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        if params:
+            url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        self.calls.append(url)
+        if "nasdaqtrader" in url:
+            if url.endswith("nasdaqlisted.txt"):
+                rows = "".join(f"{s}|Synthetic {s} Inc. - Common Stock|Q|N|N|100|N|N\n" for s in SYMBOLS)
+                return _Resp(200, "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+                             + rows + "File Creation Time: x|||||||\n")
+            return _Resp(200, "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+                         "File Creation Time: x|||||||\n")
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        if "wikipedia.org" in url:
+            if q.get("action") == "query":
+                return _Resp(200, {"query": {"pages": [{"title": t, "revisions": [{"revid": 1}]} for t in
+                                                       ("List of S&P 500 companies", "List of S&P 400 companies",
+                                                        "List of S&P 600 companies", "Global Industry Classification Standard")]}})
+            key = {"List of S&P 500 companies": "sp500", "List of S&P 400 companies": "sp400",
+                   "List of S&P 600 companies": "sp600", "Global Industry Classification Standard": "gics"}[q["page"]]
+            return _Resp(200, {"parse": {"text": wiki_html(key), "revid": 1}})
+        if "/v2/stocks/bars" in url:
+            return self._bars(q)
+        return _Resp(404, "{}")
+
+    def _bars(self, q):
+        syms = q["symbols"].split(",")
+        tf, feed = q["timeframe"], q["feed"]
+        start = clock.parse_iso(q["start"])
+        explicit = bool(q.get("end"))
+        end = clock.parse_iso(q["end"]) if explicit else self.now() - (15 * 60 if feed == "sip" else 0)
+        if feed == "sip" and end > self.now() - 15 * 60:
+            return _Resp(403, '{"message":"subscription does not permit querying recent SIP data"}')
+        step = {"1Day": 86400, "5Min": 300, "1Min": 60}[tf]
+        out = {}
+        for s in syms:
+            if s not in SYMBOLS:
+                continue
+            bars = []
+            t = (int(start // step) + (0 if start % step == 0 else 1)) * step if tf != "1Day" else start
+            last = end if explicit else end - step          # (bars by their start; no end: closed bars only)
+            while t <= last + 1e-6:
+                if tf == "1Day":
+                    d = clock.at(t, clock.NY).date()
+                    if clock.is_us_trading_day(d):
+                        bars.append({"t": clock.iso(t), "o": price(s, t), "h": price(s, t) * 1.01, "l": price(s, t) * 0.99,
+                                     "c": price(s, t + 3600), "v": 1e6, "vw": price(s, t), "n": 1000})
+                    t += 86400
+                    continue
+                sess = clock.us_equity_session(t)
+                ok = sess == "regular" or (sess in ("pre", "post") and (feed == "sip" or 8 <= clock.at(t, clock.NY).hour < 17))
+                if ok:
+                    p0, p1 = price(s, t), price(s, t + step)
+                    dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (0.025 if feed == "iex" else 1.0)
+                    bars.append({"t": clock.iso(t), "o": p0, "h": max(p0, p1) * 1.001, "l": min(p0, p1) * 0.999,
+                                 "c": p1, "v": dv / ((p0 + p1) / 2), "vw": (p0 + p1) / 2, "n": 10})
+                t += step
+            if bars:
+                out[s] = bars
+        return _Resp(200, {"bars": out, "next_page_token": None})
