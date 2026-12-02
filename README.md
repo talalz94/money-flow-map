@@ -2123,6 +2123,24 @@ reproductions (the real engine on a virtual clock, every provider stubbed), 297e
   start. The start's test timed out at first on a loaded machine (the start's cache save outlasted its
   5 s wait): it stubs the save now and waits on conditions.
 
+**Twenty-second round (2 Dec 2026): four leftovers.** On the review's reproduction (the real engine on
+a virtual clock, every provider stubbed), a76a33d and now:
+
+| | Before | Now |
+|---|---|---|
+| **The Alpaca stream stalled (connected, nothing sent) 10:40-11:05, REST accepting the keys** | 25 of 25 stalled minutes wrong, all flagged live (each the trade of the minute before); 22 REST requests from 10:30; 1H at 12:00 wrong | 1 wrong: the stall's first minute, which ends before a minute's silence is noticed; 71 requests (about 3 a minute while asking, none while the stream delivers); 1H right |
+| **The same, REST refusing the keys** (the control) | 0 wrong | the same |
+| **The stream refused (406) 10:30-11:00, REST accepting the keys** (the control) | 30 of 30 right, 89 REST requests | the same |
+
+- Two tests made timing-proof. Housekeeping's waits for its 3 rounds (5 s at most) instead of counting
+  those of a fixed 0.3 s. The start test's refused case waited for the legs' requests by the clock
+  against a 60 s grace (2000 waits of 10 ms: 31 s and more on Windows' 15.6 ms timer, 57-60 s with 8
+  runs at once), so on a loaded PC a copy that waits through the grace while refused could pass, as
+  the review saw. It now wants them within 100 turns of the event loop, no time passing: that copy
+  fails every time (4 of 4 with 8 runs at once).
+- Section 4.4's list of Yahoo's uses completed (while Alpaca's REST refuses the keys).
+- **Tests: 380 pass** (and 1 skipped on a clean copy: the replay test needs local recordings).
+
 ---
 
 ## 11. Limits: what is real-time and what is not
