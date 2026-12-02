@@ -1335,6 +1335,16 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
   - `tools/check_latency.py` (= `python -m moneyflow check`): latency and freshness report.
   - `tools/measure_resources.py`: CPU and RAM report.
   - `tools/replay_flows.py`: replays the flow map over the cached history (offline) and reports how often each asset had an arrow in each window, and when it had none, which rule left it out.
+  - `python -m moneyflow.usmarket probe`: checks once what the Alpaca keys' plan gives the US stocks
+    view (`[us_market]`, off until it is built and measured) and saves it to
+    `data/cache/us/capabilities.json`. It is read-only and REST only (never a websocket: the key allows
+    one stream connection, the map's), about a dozen requests, and prints no key. On 2 Dec 2026 (Basic
+    plan): the symbol directory gave 5,868 common stocks and ADRs; one request of 760 symbols' 1-minute
+    bars is a 3,622-character URL, answered with the rate-limit headers (200 a minute); SIP data ending
+    14 minutes ago is refused (403, "recent SIP data") and 16 minutes ago answered; most-actives,
+    delayed-SIP snapshots and corporate actions answer on this plan; a stock's closing auction lands in
+    its 16:00 1-minute bar (AAPL: 79% of 15:55-16:10). After 7 Dec it also checks the night session's
+    data (SIP, BOATS, overnight quotes) and whether a daily bar's volume covers the night.
 
 **What `tools/selftest.py` checks:**
 - every endpoint and error code, and the JSON Schema for every window;

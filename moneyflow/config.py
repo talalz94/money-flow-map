@@ -144,6 +144,9 @@ def validate(cfg: dict) -> None:
             raise ConfigError(f"general.local_timezone {zone!r} is not a time zone: use an IANA name such as "
                               f"\"Asia/Karachi\", or \"\" for this PC's own") from None
     us_23x5_first_trade_date(cfg)                   # (raises on a malformed date)
+    from .usmarket.config import check as us_market_check
+    if (msg := us_market_check(cfg)) is not None:
+        raise ConfigError(msg)
     tf = cfg.get("general", {}).get("default_timeframe", "today")
     if tf not in ("1h", "today", "1w", "1m"):
         raise ConfigError(f"general.default_timeframe {tf!r} must be 1h, today, 1w or 1m")

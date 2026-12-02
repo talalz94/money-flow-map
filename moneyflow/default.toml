@@ -15,6 +15,12 @@ us_23x5_first_trade_date = "2026-12-07"   # the US exchanges' night session (21:
                                   # map reads ETFs on their regular session either way
 log_level = "INFO"
 
+[us_market]
+# The US stock-market view (sector, industry and sub-industry flows and volumes, its own tab and API): off
+# until it is built and measured. Alpaca REST only, with its own request budget and cache folder; the map's
+# stream is never touched. `python -m moneyflow.usmarket probe` checks once what the keys' plan gives it.
+enabled = false
+
 [server]
 host = "127.0.0.1"                # localhost only; set "0.0.0.0" AND a token to share on your LAN
 port = 8765

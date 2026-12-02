@@ -1,0 +1,15 @@
+"""The US stock-market money-flow view: where dollars traded in US stocks and which way they leaned, from
+the market down to sectors, industry groups, industries, sub-industries and single stocks (its own tab and
+API). A module of its own beside the map: its own Alpaca REST lanes, request budget and cache folder; the
+map's stream, REST helpers, Hub, tick and saves are not touched. Off unless `[us_market] enabled`.
+
+Phase 0: the shared session calendar (moneyflow.clock: the US sessions, the night from 23/5's launch, the
+20:00 trade date) and a read-only probe of what the keys' plan gives (python -m moneyflow.usmarket probe)."""
+from __future__ import annotations
+
+CONTRACT_ID = "moneyflow.us/1"
+
+
+def enabled(cfg: dict) -> bool:
+    """The kill switch: `[us_market] enabled` (off by default)."""
+    return bool((cfg.get("us_market") or {}).get("enabled", False))

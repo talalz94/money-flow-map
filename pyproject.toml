@@ -21,7 +21,7 @@ test = ["pytest>=8", "jsonschema>=4"]
 moneyflow = "moneyflow.cli:main"
 
 [tool.setuptools]
-packages = ["moneyflow", "moneyflow.connectors"]
+packages = ["moneyflow", "moneyflow.connectors", "moneyflow.usmarket", "moneyflow.usmarket.sources"]
 
 [tool.setuptools.package-data]
 moneyflow = ["default.toml", "static/*", "schema/*.json"]
