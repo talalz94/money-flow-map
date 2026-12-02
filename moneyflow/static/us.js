@@ -19,19 +19,22 @@
   root.innerHTML = `
   <div class="titlebar">
     <div><h1>US STOCKS</h1><div class="subtitle">NET BUYING PRESSURE (EST.) · SECTORS → INDUSTRIES → STOCKS</div></div>
+    <div class="us-searchwrap"><input id="usSearch" type="search" placeholder="Search a stock or an industry  ( / )" autocomplete="off" aria-label="Search"><div id="usResults" class="us-results" role="listbox" hidden></div></div>
     <div class="controls">
       <div class="views" role="tablist" aria-label="View"><button data-view="map" role="tab">MONEY FLOW MAP</button><button data-view="us" role="tab" aria-selected="true">US STOCKS</button></div>
       <div class="tfs" id="usTf" role="tablist" aria-label="Window"><button data-v="1h" role="tab">1H</button><button data-v="today" role="tab">TODAY</button><button data-v="1w" role="tab" title="The regular sessions of the last 7 days">1W</button><button data-v="1m" role="tab" title="The regular sessions of the last 30 days">1M</button></div>
-      <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button></div>
+      <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button><button data-v="night" role="tab" disabled title="The night session (21:00-04:00): off until the probe has shown this plan's data covers it">NIGHT</button></div>
       <div class="tfs" id="usLane" role="tablist" aria-label="Data"><button data-v="live" role="tab" title="The newest 16-21 minutes estimated from IEX, shaded">LIVE est.</button><button data-v="confirmed" role="tab" title="SIP (every venue) only: 16-21 minutes late">CONFIRMED</button></div>
+      <button class="ghost" id="usTheme" title="Light or dark (both views)">THEME</button>
     </div>
   </div>
   <div class="us-fresh" id="usFresh" aria-live="polite"></div>
   <div class="us-crumbs" id="usCrumbs"></div>
   <div class="us-body">
     <div class="us-mapwrap" id="usMapWrap"><canvas id="usMap" aria-label="US stocks treemap: size = dollars traded, colour = flow z"></canvas><div id="usTip" class="tip" hidden></div><div class="us-state" id="usState" hidden></div></div>
-    <div class="us-side panel" id="usMarket"></div>
+    <div class="us-side panel"><div id="usMarket"></div><div id="usSpark" class="us-spark"></div></div>
   </div>
+  <div class="us-sheet" id="usSheet" hidden><div class="us-sheet-body" id="usSheetBody"></div><div class="us-sheet-bar"><button class="ghost" id="usSheetDrill" hidden>OPEN</button><button class="ghost" id="usSheetClose">CLOSE</button></div></div>
   <div class="panel us-tablewrap"><table class="us-table" id="usTable"></table></div>
   <div class="panel us-tablewrap" id="usEtf" hidden></div>
   <div class="us-notices muted" id="usNotices"></div>`;
@@ -52,6 +55,7 @@
   document.querySelectorAll("#usSess button").forEach((b) => { b.dataset.title = b.title || ""; });
   function syncSess() {
     document.querySelectorAll("#usSess button").forEach((b) => {
+      if (b.dataset.v === "night") { b.disabled = true; return; }          // (the night lane: until the probe's check)
       const off = !!SPAN[S.tf] && b.dataset.v !== "reg";
       b.disabled = off;
       b.title = off ? "1W and 1M read whole regular sessions" : b.dataset.title;
@@ -75,6 +79,11 @@
     checkStatus();
   }
   function close() { if (es) { es.close(); es = null; } clearTimeout(statusTimer); }
+  fetch(`/api/v1/us?${q({})}`, { cache: "no-store" }).then((r) => r.json()).then((ix) => {
+    const n = ((ix.capabilities || {}).night) || "unverified", b = document.querySelector('#usSess [data-v="night"]');
+    if (b) b.title = n === "verified" ? "The night session (21:00-04:00)" : n === "off" ? "The night session: switched off ([us_market] night = off)"
+      : "The night session (21:00-04:00, from 7 Dec): off until the probe has shown this plan's data covers it";
+  }).catch(() => {});
   async function checkStatus() {
     clearTimeout(statusTimer);
     if (!S.visible || (S.data && S.data.parent === S.parent)) return;
@@ -102,10 +111,18 @@
   function hideState() { $("usState").hidden = true; }
 
   // ── drawing ────────────────────────────────────────────────────────────────────────────
-  const css = getComputedStyle(document.documentElement);
-  const COL = { in: css.getPropertyValue("--in").trim() || "#22d38a", out: css.getPropertyValue("--out").trim() || "#ff4d6d",
-    neu: css.getPropertyValue("--neu").trim() || "#8b97a8", panel: css.getPropertyValue("--panel").trim() || "#0f141a",
-    text: css.getPropertyValue("--text").trim() || "#e8edf3", line: css.getPropertyValue("--line").trim() || "#1f2731" };
+  let css = getComputedStyle(document.documentElement), COL = {}, LIGHT = false;
+  function readCol() {
+    css = getComputedStyle(document.documentElement);
+    LIGHT = document.documentElement.dataset.theme === "light";
+    COL = { in: css.getPropertyValue("--in").trim() || "#22d38a", out: css.getPropertyValue("--out").trim() || "#ff4d6d",
+      neu: css.getPropertyValue("--neu").trim() || "#8b97a8", panel: css.getPropertyValue("--panel").trim() || "#0f141a",
+      text: css.getPropertyValue("--text").trim() || "#e8edf3", line: css.getPropertyValue("--line").trim() || "#1f2731" };
+  }
+  readCol();
+  const ink = (a) => (LIGHT ? `rgba(22,32,43,${a})` : `rgba(232,237,243,${a})`);
+  window.addEventListener("themechange", () => { readCol(); if (S.data && S.visible) render(); });
+  $("usTheme").addEventListener("click", () => { const b = document.getElementById("themeBtn"); if (b) b.click(); });
   const hex = (h) => { h = h.replace("#", ""); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); };
   const mix = (a, b, t) => { const x = hex(a), y = hex(b); return `rgb(${x.map((v, i) => Math.round(v + (y[i] - v) * t)).join(",")})`; };
   function colour(r) {
@@ -145,16 +162,18 @@
     for (const t of S.rects) {
       const r = t.r; ctx.fillStyle = colour(r); ctx.fillRect(t.x + 1, t.y + 1, t.w - 2, t.h - 2);
       if ((r.est_share || 0) > 0.5) {                      // mostly estimated: hatched
-        ctx.save(); ctx.beginPath(); ctx.rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2); ctx.clip(); ctx.strokeStyle = "rgba(255,255,255,.12)";
+        ctx.save(); ctx.beginPath(); ctx.rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2); ctx.clip(); ctx.strokeStyle = ink(0.12);
         for (let d = -t.h; d < t.w; d += 7) { ctx.beginPath(); ctx.moveTo(t.x + d, t.y + t.h); ctx.lineTo(t.x + d + t.h, t.y); ctx.stroke(); } ctx.restore();
       }
       if (t.w >= 60 && t.h >= 28) {  // (labels; the rotation arrows are drawn over the boxes below)
         ctx.fillStyle = COL.text; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
         ctx.fillText(((r.est_share || 0) > 0.1 ? "≈ " : "") + name, t.x + 5, t.y + 4);
-        if (t.h >= 44) { ctx.fillStyle = "rgba(232,237,243,.75)"; ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
+        if (t.h >= 44) { ctx.fillStyle = ink(0.75); ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
       }
     }
     drawEdges();
+    const sel = S.rects[S.sel];
+    if (sel) { ctx.save(); ctx.strokeStyle = COL.text; ctx.lineWidth = 2.5; ctx.strokeRect(sel.x + 2, sel.y + 2, sel.w - 4, sel.h - 4); ctx.restore(); }
   }
   function drawEdges() {                                   // rotation: solid = net buying pressure agrees
     const E = (S.data && S.data.edges) || [], at = {};
@@ -164,7 +183,7 @@
       if (!a || !b) continue;
       const x1 = a[0] + (b[0] - a[0]) * 0.18, y1 = a[1] + (b[1] - a[1]) * 0.18;
       const x2 = a[0] + (b[0] - a[0]) * 0.82, y2 = a[1] + (b[1] - a[1]) * 0.82, ang = Math.atan2(y2 - y1, x2 - x1);
-      ctx.save(); ctx.strokeStyle = ctx.fillStyle = "rgba(232,237,243,.9)"; ctx.lineWidth = 1.5 + 3 * (e.share || 0);
+      ctx.save(); ctx.strokeStyle = ctx.fillStyle = ink(0.9); ctx.lineWidth = 1.5 + 3 * (e.share || 0);
       if (!e.flow_confirmed) ctx.setLineDash([7, 5]);
       ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.setLineDash([]);
       ctx.beginPath(); ctx.moveTo(x2, y2); ctx.lineTo(x2 - 11 * Math.cos(ang - 0.45), y2 - 11 * Math.sin(ang - 0.45));
@@ -194,6 +213,8 @@
       `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(pg.net_usd)}">${fmtUsd(pg.net_usd)}${pg.flow_z != null ? ` (${fmtZ(pg.flow_z)})` : ""}</span></div>` +
       `<div class="row"><span>Return</span><span class="${cls(pg.ret_pct)}">${fmtPct(pg.ret_pct)}${pg.z != null ? ` (${fmtZ(pg.z)})` : ""}</span></div>` +
       (pg.breadth ? `<div class="row"><span>Advancers / decliners</span><span>${pg.breadth.adv} / ${pg.breadth.dec}${pg.breadth.up_volume_pct != null ? ` · ${pg.breadth.up_volume_pct.toFixed(0)}% up-volume` : ""}</span></div>` : "") +
+      (pg.breadth_daily ? `<div class="row"><span>52-week highs / lows</span><span>${pg.breadth_daily.new_highs} / ${pg.breadth_daily.new_lows}</span></div>` +
+        `<div class="row"><span>Above 50- / 200-day average</span><span>${pg.breadth_daily.above_50dma_pct == null ? "—" : pg.breadth_daily.above_50dma_pct.toFixed(0) + "%"} / ${pg.breadth_daily.above_200dma_pct == null ? "—" : pg.breadth_daily.above_200dma_pct.toFixed(0) + "%"}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
       taxHtml(d) + edgesHtml(d, rows) +
       `<div class="note muted">Size: dollars traded. Colour: flow z, how unusual the window's net buying pressure is (green in, red out; grey within ±0.5σ). ≈ estimated; hatched: mostly estimated.</div>`;
@@ -205,7 +226,7 @@
         : S.sort === "z" ? Math.abs(b.z || 0) - Math.abs(a.z || 0) : (b.gross_usd || 0) - (a.gross_usd || 0));
     $("usTable").innerHTML = `<thead><tr>${head.map((h) => `<th${keyOf[h] ? ` data-sort="${keyOf[h]}" class="sortable"` : ""}>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
       sorted.map((r) => stock
-        ? `<tr><td>${esc(r.symbol)}${r.approx ? ' <span class="muted" title="Placed by Finnhub (peers or its industry), not by an S&amp;P list">approx.</span>' : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
+        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${esc(r.symbol)}${r.approx ? ' <span class="muted" title="Placed by Finnhub (peers or its industry), not by an S&amp;P list">approx.</span>' : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
           `<td>${r.phi == null ? "—" : r.phi.toFixed(3)}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
         : `<tr data-id="${esc(r.id)}" class="drill"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.name)}${r.thin ? ' <span class="muted">thin</span>' : ""}${r.dominance && r.dominance.dominated ? ` <span class="muted">◐ ${esc((r.top[0] || {}).symbol || "")}</span>` : ""}</td>` +
           `<td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
@@ -223,8 +244,38 @@
     }
     $("usNotices").innerHTML = (d.notices || []).map(esc).join(" · ");
     draw();
+    spark();
+    if (S.focus) { const tr = document.querySelector(`#usTable tr[data-sym="${CSS.escape(S.focus)}"]`); if (tr) { tr.classList.add("focus"); tr.scrollIntoView({ block: "nearest" }); } S.focus = null; }
   }
 
+  let sparkAt = {};
+  async function spark() {
+    const box = $("usSpark"), d = S.data;
+    if (!d || d.tf !== "today" || d.session !== "reg" || d.stocks) { box.innerHTML = ""; return; }
+    const id = d.parent, now = Date.now();
+    if (sparkAt.id === id && sparkAt.gen === d.gen) return;
+    if (sparkAt.id === id && now - sparkAt.t < 60000 && sparkAt.html) { box.innerHTML = sparkAt.html; return; }
+    try {
+      const h = await (await fetch(`/api/v1/us/history/${encodeURIComponent(id)}?${q({ res: "5m", lane: S.lane })}`, { cache: "no-store" })).json();
+      const P = h.points || [];
+      if (P.length < 2) { box.innerHTML = ""; return; }
+      const W = 276, H = 78, vals = P.flatMap((p) => [p[1], p[5], p[6]]).filter((v) => v != null);
+      const lo = Math.min(...vals), hi = Math.max(...vals), span = (hi - lo) || 1, n = 79;
+      const x = (i) => (i / (n - 1)) * W, y = (v) => H - ((v - lo) / span) * (H - 6) - 3;
+      const band = P.filter((p) => p[5] != null && p[6] != null);
+      const poly = band.length > 1 ? band.map((p) => `${x(P.indexOf(p)).toFixed(1)},${y(p[6]).toFixed(1)}`).join(" ") + " " +
+        band.slice().reverse().map((p) => `${x(P.indexOf(p)).toFixed(1)},${y(p[5]).toFixed(1)}`).join(" ") : "";
+      const line = P.map((p, i) => `${x(i).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
+      const cells = P.map((p, i) => { const ph = p[2] > 0 ? p[3] / p[2] : 0, a = Math.min(0.9, Math.abs(ph) * 8);
+        return `<rect x="${x(i).toFixed(1)}" y="0" width="${(W / n + 0.5).toFixed(1)}" height="12" fill="${ph >= 0 ? COL.in : COL.out}" fill-opacity="${a.toFixed(2)}"${p[4] ? "" : ' stroke-dasharray="2 2"'}/>`; }).join("");
+      const html = `<div class="note muted">Today against the usual range (the same clock, p10-p90 of the past sessions), and net buying pressure by 5 minutes</div>` +
+        `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" aria-label="today's index and its usual range">${poly ? `<polygon points="${poly}" fill="${COL.neu}" fill-opacity="0.18"/>` : ""}` +
+        `<polyline points="${line}" fill="none" stroke="${COL.text}" stroke-width="1.6"/></svg>` +
+        `<svg viewBox="0 0 ${W} 12" width="100%" height="12" aria-label="net buying pressure by 5 minutes">${cells}</svg>`;
+      sparkAt = { id, gen: d.gen, t: now, html };
+      if (S.data && S.data.parent === id) box.innerHTML = html;
+    } catch { box.innerHTML = ""; }
+  }
   function taxHtml(d) {                                   // how much of the dollars is placed approximately
     const t = d.taxonomy || {}, bits = [];
     if (t.approx_share) bits.push(`${(t.approx_share * 100).toFixed(1)}% of the dollars in stocks placed approximately (Finnhub)`);
@@ -250,17 +301,83 @@
   function up(i) { S.crumbs = S.crumbs.slice(0, i + 1); S.parent = S.crumbs[i].id; writeHash(); refresh(); }
   function writeHash() { const h = `#/us/${S.parent}`; if (location.hash !== h) history.pushState(null, "", h); }
   $("usCrumbs").addEventListener("click", (e) => { const a = e.target.closest("a[data-i]"); if (!a) return; e.preventDefault(); up(+a.dataset.i); });
+  const PHONE = window.matchMedia("(max-width: 640px)");
   $("usTable").addEventListener("click", (e) => {
     const th = e.target.closest("th[data-sort]"); if (th) { S.sort = th.dataset.sort; return render(); }
-    const tr = e.target.closest("tr[data-id]"); if (tr) { const r = (S.data.groups || []).find((g) => g.id === tr.dataset.id); if (r) drill(r.id, r.name); }
+    const tr = e.target.closest("tr[data-id]");
+    if (tr) { const r = (S.data.groups || []).find((g) => g.id === tr.dataset.id); if (r) { if (PHONE.matches) sheet(r); else drill(r.id, r.name); } return; }
+    const ts = e.target.closest("tr[data-sym]");
+    if (ts && PHONE.matches) { const r = (S.data.stocks || []).find((x) => x.symbol === ts.dataset.sym); if (r) sheet(r); }
   });
+  function sheet(r) {                                      // phones: a row's figures in a sheet from the bottom
+    $("usSheetBody").innerHTML = tipHtml(r);
+    const drillBtn = $("usSheetDrill"); drillBtn.hidden = !!r.symbol;
+    drillBtn.onclick = () => { $("usSheet").hidden = true; drill(r.id, r.name); };
+    $("usSheet").hidden = false;
+  }
+  $("usSheetClose").addEventListener("click", () => { $("usSheet").hidden = true; });
+  // keys: "/" search, Escape up, arrows move between the boxes, Enter opens one
+  document.addEventListener("keydown", (e) => {
+    if (!S.visible || e.ctrlKey || e.metaKey || e.altKey) return;
+    const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA");
+    if (e.key === "/" && !typing) { e.preventDefault(); $("usSearch").focus(); return; }
+    if (typing) return;
+    if (e.key === "Escape") { if (!$("usSheet").hidden) { $("usSheet").hidden = true; return; } if (S.crumbs.length > 1) up(S.crumbs.length - 2); return; }
+    if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && S.rects.length) {
+      e.preventDefault(); S.sel = ((S.sel == null ? -1 : S.sel) + (e.key === "ArrowRight" ? 1 : -1) + S.rects.length) % S.rects.length; draw(); return;
+    }
+    if (e.key === "Enter" && S.sel != null && S.rects[S.sel] && !S.rects[S.sel].r.symbol) { const r = S.rects[S.sel].r; S.sel = null; drill(r.id, r.name); }
+  });
+  let searchTimer = null, results = [];
+  $("usSearch").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(search, 200); });
+  $("usSearch").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && results.length) { e.preventDefault(); go(results[0]); }
+    if (e.key === "Escape") { $("usSearch").value = ""; $("usResults").hidden = true; $("usSearch").blur(); }
+  });
+  async function search() {
+    const v = $("usSearch").value.trim();
+    if (!v) { $("usResults").hidden = true; return; }
+    try {
+      const j = await (await fetch(`/api/v1/us/search?${q({ q: v, limit: 12 })}`, { cache: "no-store" })).json();
+      results = j.results || [];
+      $("usResults").innerHTML = results.length ? results.map((x, i) => `<div class="us-result" role="option" data-i="${i}">${x.kind === "stock"
+        ? `<b>${esc(x.symbol)}</b> ${esc(x.name)}${x.approx ? ' <span class="muted">approx.</span>' : ""}` : `${esc(x.name)} <span class="muted">${esc(x.level.replace("_", " "))}</span>`}</div>`).join("")
+        : `<div class="us-result muted">Nothing matches</div>`;
+      $("usResults").hidden = false;
+    } catch { $("usResults").hidden = true; }
+  }
+  $("usResults").addEventListener("click", (e) => { const el = e.target.closest("[data-i]"); if (el) go(results[+el.dataset.i]); });
+  function go(x) {                                         // a group: drill to it; a stock: to its sub-industry, marked
+    $("usResults").hidden = true; $("usSearch").value = ""; $("usSearch").blur();
+    if (x.kind === "stock") { S.focus = x.symbol; location.hash = "#/us/" + x.path[x.path.length - 1]; }
+    else location.hash = "#/us/" + x.id;
+  }
+  const prefetched = new Set();                            // hovering a box warms its next level (the server's cache)
+  function prefetch(r) {
+    if (!r || r.symbol || !S.data) return;
+    const k = `${S.data.gen}|${r.id}|${S.tf}|${S.lane}`;
+    if (prefetched.has(k)) return;
+    if (prefetched.size > 500) prefetched.clear();           // (a tab left open for days: bounded)
+    prefetched.add(k);
+    fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level: NEXT[LEVEL_OF(r.id)] || "stock", parent: r.id, session: sessOf(), lane: S.lane, fields: "core" })}`).catch(() => {});
+  }
   const hit = (x, y) => S.rects.find((t) => x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h);
-  canvas.addEventListener("click", (e) => { const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top); if (t && !t.r.symbol) drill(t.r.id, t.r.name); });
+  canvas.addEventListener("click", (e) => {
+    const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top);
+    if (!t) return;
+    if (PHONE.matches) sheet(t.r); else if (!t.r.symbol) drill(t.r.id, t.r.name);
+  });
   canvas.addEventListener("mousemove", (e) => {
     const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top);
     if (!t) { tip.hidden = true; return; }
     const r = t.r;
-    tip.innerHTML = `<b>${esc(r.symbol || r.name)}</b>${r.symbol ? ` <span class="muted">${esc(r.name || "")}</span>` : ` <span class="muted">${r.traded}/${r.members} traded</span>`}` +
+    prefetch(r);
+    tip.innerHTML = tipHtml(r);
+    tip.hidden = false; const w = canvas.parentElement.getBoundingClientRect();
+    tip.style.left = Math.min(e.clientX - w.left + 14, w.width - 320) + "px"; tip.style.top = Math.min(e.clientY - w.top + 14, w.height - 120) + "px";
+  });
+  function tipHtml(r) {
+    return `<b>${esc(r.symbol || r.name)}</b>${r.symbol ? ` <span class="muted">${esc(r.name || "")}</span>` : ` <span class="muted">${r.traded}/${r.members} traded</span>`}` +
       `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)} · φ ${r.phi == null ? "—" : r.phi.toFixed(3)}</span></div>` +
       `<div class="row"><span>Flow z</span><span>${fmtZ(r.flow_z)}${r.flow_sigma_method ? ` <span class="muted">(${esc(r.flow_sigma_method)})</span>` : ""}</span></div>` +
       `<div class="row"><span>Dollars traded</span><span>${fmtUsd(r.gross_usd).replace("+", "")}${r.rvol != null ? ` · ${r.rvol.toFixed(2)}× usual` : ""}${r.share != null ? ` · ${(r.share * 100).toFixed(1)}% of the market` : ""}</span></div>` +
@@ -269,9 +386,7 @@
       ((r.est_share || 0) > 0 ? `<div class="note muted">${(r.est_share * 100).toFixed(0)}% of its dollars are the live estimate (IEX), replaced by full-market data 16-21 min later.</div>` : "") +
       (r.rel_z != null ? `<div class="row"><span>Against ${esc((S.data.parent_group || {}).name || "its parent")}</span><span>${fmtZ(r.rel_z)}</span></div>` : "") +
       (S.data.no_edge && S.data.no_edge[r.id] ? `<div class="note muted">${esc(S.data.no_edge[r.id].text)}</div>` : "");
-    tip.hidden = false; const w = canvas.parentElement.getBoundingClientRect();
-    tip.style.left = Math.min(e.clientX - w.left + 14, w.width - 320) + "px"; tip.style.top = Math.min(e.clientY - w.top + 14, w.height - 120) + "px";
-  });
+  }
   canvas.addEventListener("mouseleave", () => { tip.hidden = true; });
   let rt = null;
   window.addEventListener("resize", () => { if (!S.visible) return; clearTimeout(rt); rt = setTimeout(draw, 120); });

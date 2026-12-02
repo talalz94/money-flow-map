@@ -471,3 +471,111 @@ def test_cap_weights_adrs_and_share_classes():
     w, real = LB.weights(caps, [5e9, 3e9, 2e9, 10e9])
     assert real == [True, True, False, True] and w[2] == pytest.approx(2e9 * company / 8e9)
     assert not LB.own_listing("TSM", prof["TSM"]) and LB.own_listing("BRK.B", {"ticker": "BRK-B", "currency": "USD"})
+
+
+def test_a_year_of_daily_bars_gives_52_week_and_moving_average_breadth(tmp_path):
+    """As of the last session: a member at a 52-week high or low, and above or below its 50- and 200-day averages."""
+    from array import array
+    from moneyflow.usmarket import daily as DY, store
+    t = T.Tree(NAMES, ["10101010", "10101010", "10101010"])
+    K = 260
+    dates = [(D - dt.timedelta(days=K - d)).isoformat() for d in range(K)]
+    up = [100.0 * 1.002 ** d for d in range(K)]                       # a new high, above both averages
+    down = [100.0 * 0.998 ** d for d in range(K)]                     # a new low, below both
+    flat = [50.0 + 2 * (d % 2) for d in range(K - 1)] + [50.5]        # neither: inside its year, under its averages (51)
+    close = [array("f", [up[d], down[d], flat[d]]) for d in range(K)]
+    dollars = [array("f", [1e6, 1e6, 1e6]) for _ in range(K)]
+    store.write_table(DY.path(tmp_path), ["UP", "DN", "FL"], {"close": close, "dollars": dollars}, dates=dates)
+    tbl = DY.load(tmp_path, t, {"UP": 0, "DN": 1, "FL": 2}, [1.0, 1.0, 1.0])
+    b = tbl.breadth_of(t.index["us:sub:10101010"])
+    assert b["as_of"] == dates[-1] and b["priced"] == 3 and b["new_highs"] == 1 and b["new_lows"] == 1
+    assert b["above_50dma_pct"] == pytest.approx(100 / 3) and b["above_200dma_pct"] == pytest.approx(100 / 3)
+
+
+def test_the_flow_validation_tool_on_a_synthetic_recording(tmp_path, capsys):
+    """tools/us_validate_flow.py: BVC against the tick rule on a recording's trades (synthetic here: a symbol
+    rising in its odd buckets and falling in its even ones, every trade a tick in the bucket's direction)."""
+    import gzip
+    import importlib.util
+    import json as _json
+    from pathlib import Path as _P
+    rec = tmp_path / "rec.jsonl.gz"
+    t0 = 1796310000.0                                                    # (a bucket's start)
+    with gzip.open(rec, "wt", encoding="utf-8") as fh:
+        p = 100.0
+        for b in range(12):
+            up = b % 2 == 1
+            for j in range(20):
+                p *= 1.0005 if up else 0.9995
+                msg = [{"T": "t", "S": "SPY", "p": round(p, 4), "s": 100, "t": _iso_ts(t0 + b * 300 + j * 10)},
+                       {"T": "q", "S": "SPY", "bp": p, "ap": p}]
+                fh.write(_json.dumps({"c": "alpaca", "t": t0, "d": _json.dumps(msg)}) + "\n")
+            fh.write(_json.dumps({"c": "binance_spot", "t": t0, "d": "{}"}) + "\n")
+    spec = importlib.util.spec_from_file_location("vf", _P(__file__).resolve().parents[1] / "tools" / "us_validate_flow.py")
+    vf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vf)
+    tr = vf.trades(rec)
+    assert list(tr) == ["SPY"] and len(tr["SPY"]) == 240
+    c = vf.compare(vf.buckets(tr["SPY"]))
+    assert c["buckets"] == 12 and c["sign_agreement"] == 1.0 and c["corr"] > 0.9
+    assert vf.main([str(rec)]) == 0 and "SPY" in capsys.readouterr().out
+    assert vf.main([str(tmp_path / "none.jsonl.gz")]) == 2
+
+
+def _iso_ts(t):
+    from moneyflow import clock
+    return clock.iso(t)
+
+
+
+def test_sic_codes_map_to_sectors():
+    from moneyflow.usmarket import sec
+    assert [sec.sector_of_sic(c) for c in (2834, 3674, 6798, 6021, 4911, 1311, 7372, 5411, 3711)] == \
+        ["35", "45", "60", "40", "55", "10", "45", "30", "25"]
+    assert sec.sector_of_sic(9999) is None and sec.sector_of_sic(None) is None and sec.sector_of_sic("x") is None
+    assert sec.ciks_of({"0": {"cik_str": 1067983, "ticker": "BRK-B"}, "1": {"bad": 1}}) == {"BRK.B": 1067983}
+
+
+
+def test_nowcast_error_is_the_true_median():
+    """The estimate's error in the status line: the median of the buckets measured (two buckets: their mean)."""
+    from collections import deque
+    from types import SimpleNamespace
+    from moneyflow.usmarket.service import UsMarketService
+    fake = SimpleNamespace(book=None, confirmed_k=None, state="ready", live_through=None, active=True,
+                           nowcast_err=deque([0.02, 0.04]), nowcast_err_sec=deque([0.10, 0.30, 0.20]),
+                           hot=lambda: False)
+    f = UsMarketService.freshness(fake)
+    assert abs(f["nowcast_median_err_pct"] - 3.0) < 1e-9 and abs(f["nowcast_sector_median_err_pct"] - 20.0) < 1e-9
+    assert f["nowcast_buckets"] == 2
+
+
+
+def test_selftest_never_starts_the_us_view_unasked(monkeypatch):
+    """tools/selftest.py reads a US view already running; one not started in this run is left alone (starting it
+    would begin a first run's downloads) unless --us asks for it."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location("selftest_mod", Path(__file__).resolve().parents[1] / "tools" / "selftest.py")
+    st = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(st)
+    asked = []
+
+    def jget(url, *a, **k):
+        asked.append(url)
+        if url.endswith("/api/v1/us"):
+            return 200, {}, {"schema": "moneyflow.us/1", "active": False, "state": "idle"}
+        return 503, {}, {"error": {"code": "us_market_unavailable"}}
+
+    monkeypatch.setattr(st, "jget", jget)
+    clock = iter(range(0, 10 ** 6, 200))                       # (the warm-up wait: over at its first look)
+    monkeypatch.setattr(st, "time", SimpleNamespace(time=lambda: next(clock), sleep=lambda s: None))
+    st.RESULTS.clear()
+    st.us_checks("http://127.0.0.1:1")
+    assert asked == ["http://127.0.0.1:1/api/v1/us"]
+    assert [r[0] for r in st.RESULTS] == ["PASS", "PASS"] and "not started" in st.RESULTS[-1][1]
+    st.RESULTS.clear()
+    st.us_checks("http://127.0.0.1:1", start=True)
+    assert any("/api/v1/us/snapshot" in u for u in asked)
+    assert any(r[0] == "FAIL" and "snapshot answers" in r[1] for r in st.RESULTS)    # (still warming: said so)

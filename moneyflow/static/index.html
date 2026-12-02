@@ -29,6 +29,7 @@
           <button data-tf="1m" role="tab" title="The last 30 days">1M</button>
         </div>
         <button id="motionBtn" class="ghost" title="Animate the flows (pauses automatically when this tab is hidden)">MOTION ON</button>
+        <button id="themeBtn" class="ghost" title="Light or dark (both views; remembered)">DARK</button>
       </div>
     </div>
     <div class="mapwrap" id="mapwrap">
@@ -60,6 +61,11 @@
       <div class="tile" id="tileDxy"></div>
       <div class="tile" id="tile10y"></div>
       <div class="tile" id="tileLev"></div>
+    </div>
+
+    <div class="card" id="usCard" hidden>
+      <div class="card-h">US STOCKS <span class="hint">net buying pressure (est.)</span></div>
+      <div id="usCardBody" class="muted"></div>
     </div>
 
     <div class="card">

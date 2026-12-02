@@ -454,6 +454,19 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   RMS ÷ √sessions: an iid approximation, which persistent flow makes understate σ (it says so). rvol
   compares the earlier blocks of as many sessions, each cut at the same clock time on its last (1M: a year
   of daily bars, completed sessions); z divides by the daily returns' RMS × √sessions (1M: a year's).
+- **Beside the treemap**: the group's own figures with the market's, its members at a 52-week high and low
+  and the share above their 50- and 200-day averages (as of the last session, from the daily bars), and on
+  TODAY a strip of today's 5-minute net buying pressure under today's line against its usual range (the
+  same clock's p10-p90 over the past sessions).
+- **Finding your way**: `/` searches stocks and groups by symbol or name (a stock opens its sub-industry, its
+  row marked); Escape goes up a level; the arrow keys move between the boxes and Enter opens one. Hovering a
+  box fetches its next level ahead. A light theme for both views (THEME; the map's own drawing keeps its dark
+  card). On a phone, a shorter treemap above the table, and a tap opens a box's figures in a sheet from the
+  bottom (no sideways scrolling at 375 px). The map's side column has a US STOCKS card: the view's figures
+  while it runs (reading it would start it), else a link.
+- **The night session** (from 7 Dec): its NIGHT chip stays off, and the API says `unverified`, until the
+  probe has shown that this plan's data carries the night's prints (after the first nights: Alpaca's pages
+  disagree); the night is never marked live from a feed that does not cover it.
 - **Sector ETF activity (trading, not fund flow)**, below the market's sectors (TODAY and 1H): XLK, XLF, XLV,
   XLE, XLP, XLI, XLY, XLU, XLC, XLB, XLRE, SMH, KRE, XBI, IGV, XOP, XRT and GDX read as the stocks are (dollars,
   net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
@@ -495,6 +508,10 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   it is placed by its industry only. Its own budget (30 calls a minute of Finnhub's 60, the key in a header,
   never in a URL), after history: about 2,100 calls on a first run (about 70 minutes, beside the rest), then
   a month's cache (new stocks weekly). Data provided by Finnhub; runtime only (`data/cache/us/finnhub.json`).
+- **SEC industry codes** (off; an option): with `[us_market] sec_user_agent` set (your contact, sent to
+  sec.gov as its fair-access policy asks) and `"sec_sic"` added to `classification`, the stocks no other rung
+  places get a sector from their filings' SIC code (a committed SIC to sector table; marked approx.; 5
+  requests a second, a month's cache).
 - **Cap weights**: a group's return weighs its members by market cap (Finnhub's shares × the previous close)
   where the profile is the stock's own US listing in USD (two classes of one company share its cap by dollars
   traded); others by dollars traded × the median cap per dollar. Each group says which (`weights`) and how
@@ -744,6 +761,8 @@ env_files = [".env", "../my-other-project/.env"]
 [us_market]                       # the US stocks view (section 3.10): off by default
 enabled = true
 contact = ""                      # optional: your contact for Wikimedia's User-Agent (never filled in for you)
+history_ext_hours = true          # the newest 10 sessions' pre- and post-market (EXT and ALL baselines)
+# sec_user_agent = "Name email"   # the SEC option (with "sec_sic" in classification): sent to sec.gov
 
 [general]
 local_timezone = "Asia/Karachi"   # the second clock; "" (the default) = this PC's own zone
@@ -884,6 +903,11 @@ the schema stays `moneyflow.snapshot/1`.
 targets = [{ url = "http://127.0.0.1:9000/hook", events = ["regime_change", "extreme_move"] }]
 min_interval_s = 60
 ```
+The US stocks view adds three events, sent only to targets that list them (confirmed data only; envelope
+`moneyflow.webhook/1` with `data_schema: moneyflow.us/1`): `us_rotation_change` (the strongest flow-confirmed
+sector arrow of weight 1 or more changes; at most every 15 minutes), `us_extreme_flow` (a sector or industry at
+|flow z| 3 or more with rvol 2 or more; once a group a day) and `us_session_summary` (16:25 New York: the
+market, the three strongest in and out, the arrows).
 
 **The US stocks view's API** (when it is on; `moneyflow.us/1`, schema at `/api/v1/us/schema`, frozen: v1
 changes are additive only; GET and a WebSocket, so the token, the Host allow-list and CORS apply as above):
@@ -898,6 +922,7 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
 | `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]` |
 | `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds) |
+| `GET /api/v1/us/search?q=&limit=` | stocks (by symbol and name) and groups (by name), each with its path |
 | `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s |
 | `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s; at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
 
@@ -1493,6 +1518,12 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
   - `tools/check_latency.py` (= `python -m moneyflow check`): latency and freshness report.
   - `tools/measure_resources.py`: CPU and RAM report.
   - `tools/replay_flows.py`: replays the flow map over the cached history (offline) and reports how often each asset had an arrow in each window, and when it had none, which rule left it out.
+  - `python -m moneyflow.usmarket serve [--port 8766]` (an option): the US view on its own, in its own
+    process and page (`/us.html`), behind the map's request guard (factored out, unchanged). Run one or the
+    other: each asks Alpaca for its own, and the key's 200 requests a minute are shared.
+  - `tools/us_validate_flow.py <recording>`: the view's BVC against the tick rule, bucket by bucket, on the IEX
+    trades of a recording made with `tools/record.py` (the map's ETFs): the two nets' correlation and how
+    often their signs agree. Offline.
   - `python -m moneyflow.usmarket probe`: checks once what the Alpaca keys' plan gives the US stocks
     view (`[us_market]`, section 3.10) and saves it to
     `data/cache/us/capabilities.json`. It is read-only and REST only (never a websocket: the key allows
@@ -1506,6 +1537,9 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
 
 **What `tools/selftest.py` checks:**
 - every endpoint and error code, and the JSON Schema for every window;
+- the US stocks view, when it is running (or with `--us`, which starts it: a first run's history downloads for
+  about half an hour): each window's snapshot against its schema, the sectors adding up to the market, the
+  rotation arrows joining real groups (every other group with its reason), its status and errors;
 - each asset's status, data age, z and σ;
 - that every edge runs from an outflow to an inflow;
 - the risk range, the Fed date, news de-duplication, and that connectors are up;
@@ -2447,6 +2481,23 @@ its own work now.
   69-408 ms.
 - **Tests: 495 pass** (and 1 skipped on a clean copy).
 
+**The US stocks view, Phases 3 and 4 (2 Dec 2026).** Phase 3: the webhooks, the light theme, the phone layout
+and its sheet, search and the keys, prefetch, the heat strip and the usual-range band, 52-week highs and lows and
+moving-average breadth, the map's US card, the night chip (off until the probe's check). Phase 4's options,
+each off unless set up: the standalone server, the SEC rung, the validation tool; 3,000 stocks are a setting
+(`universe_size`, history about twice the requests). Not built: the ETF stream tap (it would share the map's
+one Alpaca stream: only with your explicit OK) and SSGA's holdings labels (optional; Finnhub's cover the same
+stocks); the most-actives calibration either: it ranks by shares or trades, so its top names are low-priced
+ones, few among the 1,500 by dollars (checked live). Found in the tab: the US chips never showed which was selected, and the night chip came back
+enabled; both fixed.
+- **Checked**: in the browser pane, on a synthetic market served by a scratch server: drilling down and back,
+  the tooltip and the side panel, the arrows, 1W and 1M, search and the keys, both themes, the heat strip and
+  its band, a phone's 375 px (no sideways scrolling) and its sheet, the map's US card; the self-test's US checks
+  passed, 16 of 16, against it. Live, the 35-minute run in the 2f note had this phase's code in, with no error;
+  at about 12:10 New York its arrows ran from Information Technology (-1.6%) to Health Care (+2.0%),
+  Utilities, Industrials and Financials, all flow-confirmed.
+- **Tests: 504 pass** (and 1 skipped on a clean copy).
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -2460,6 +2511,11 @@ its own work now.
 | Alpaca news stream | | Open interest: polled each minute; ETF flows: not available for free (see 4.3) |
 
 More caveats:
+- **The US stocks view** (section 3.10): its **confirmed** figures (SIP, every venue) are 16-21 minutes late
+  (the free plan's embargo); the newest minutes are a **LIVE est.** from IEX's ~2.5% (a minute old, scaled by
+  each stock's own IEX share, shaded, replaced when SIP arrives; its error is in the status line); net buying
+  pressure is always an estimate (bulk-volume classification: every trade has a buyer and a seller). Its
+  pre- and post-market are indicative only, and the night is off until it is verified.
 - **IEX is one exchange.** Its prices are real-time, but its volume is a sample.
 - **Outside US hours** the HYG/IEF credit component drops out of the risk meter.
 - **After a restart, the dollar needs a first tick from all six FX pairs.** Usually that takes
@@ -2552,8 +2608,11 @@ US stocks view: `moneyflow/usmarket/` (its own package: `bvc.py` buckets and buy
 the classification tree, `book.py` a trade date's buckets, `reads.py` and `tables.py` a window's figures
 and their baselines, `sessions.py` its windows on the shared calendar, `taxonomy.py`, `universe.py`,
 `store.py` its files, `budget.py`, `sources/` its own Alpaca client and the reference data, `service.py`,
-`connector.py`, `host.py`, `api.py`, `probe.py`), `moneyflow/schema/us.schema.json`,
-`moneyflow/static/us.js` and `us.css` (loaded on the tab's first visit).
+`connector.py`, `host.py`, `api.py`, `probe.py`; then `daily.py` a year of daily bars, `rotation.py` the
+arrows, `labels.py` Finnhub's labels and caps, `etf.py` the sector funds, `sec.py` the SEC option,
+`standalone.py` the view on its own), `moneyflow/schema/us.schema.json`, `moneyflow/static/us.js` and `us.css`
+(loaded on the tab's first visit), `moneyflow/static/us.html` (the standalone page), `examples/us_client.py`,
+`tools/us_validate_flow.py`.
 
 ## 13. License
 

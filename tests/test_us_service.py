@@ -61,7 +61,7 @@ def run_until_ready(svc, rounds=60):
         idle = 0
         for _ in range(rounds):
             worked = await svc.round()
-            for t in (svc._backfill_task, svc._labels_task):
+            for t in (svc._backfill_task, svc._labels_task, svc._sec_task):
                 if t is not None and not t.done():
                     await t
                     worked = True
@@ -812,6 +812,81 @@ def test_the_live_estimate_reconciles_with_sip(tmp_path, keys, small):
     assert f["nowcast_sector_median_err_pct"] < 25
 
 
+# ── webhooks (opt-in on the map's targets) ───────────────────────────────────────────────────────
+class _Hooks:
+    def __init__(self, events):
+        self.events, self.sent = set(events), []
+
+    def wants(self, e):
+        return e in self.events
+
+    def send_event(self, event, data, key=None, min_interval=None, data_schema=None, now=None):
+        self.sent.append((event, key, data))
+        return 1
+
+
+def _snap(edges, groups, pinned=False):
+    return {"generated_at": "x", "window": {"pinned": pinned}, "market": {}, "edges": edges, "groups": groups,
+            "notices": []}
+
+
+def test_the_us_webhook_events(tmp_path, keys, small, monkeypatch):
+    """us_rotation_change when the strongest flow-confirmed sector arrow (weight 1 or more) changes; us_extreme_flow
+    once a group a day (|flow z| >= 3 and rvol >= 2); us_session_summary once at 16:25 New York."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    hooks = svc.webhooks = _Hooks(["us_rotation_change", "us_extreme_flow", "us_session_summary"])
+    g = [{"id": "us:sec:10", "name": "A", "flow_z": 3.4, "rvol": 2.2, "net_usd": 1.0, "level": "sector"},
+         {"id": "us:sec:45", "name": "B", "flow_z": -0.5, "rvol": 1.0, "net_usd": -1.0, "level": "sector"}]
+    e1 = [{"from": "us:sec:45", "to": "us:sec:10", "weight": 1.2, "flow_confirmed": True}]
+    e2 = [{"from": "us:sec:10", "to": "us:sec:45", "weight": 1.1, "flow_confirmed": True}]
+    snaps = {"sector": _snap(e1, g), "industry": _snap([], [])}
+    monkeypatch.setattr(svc, "snapshot", lambda tf, level, *a, **k: snaps[level])
+    svc._webhook_events(host.t)
+    assert [s[0] for s in hooks.sent] == ["us_extreme_flow"]                 # (the first arrow: a baseline)
+    snaps["sector"] = _snap(e2, g)
+    svc._webhook_events(host.t + 60)
+    assert [s[0] for s in hooks.sent] == ["us_extreme_flow", "us_rotation_change"]
+    assert hooks.sent[1][2]["from"]["id"] == "us:sec:10" and hooks.sent[1][2]["previous"]["from"] == "us:sec:45"
+    snaps["sector"] = _snap([{**e2[0], "flow_confirmed": False}], g)             # price only: no event
+    svc._webhook_events(host.t + 120)
+    assert len(hooks.sent) == 2
+    host.t = ny_ts(2026, 12, 8, 16, 30)
+    svc._webhook_events(host.t)
+    svc._webhook_events(host.t + 60)
+    assert [s[0] for s in hooks.sent].count("us_session_summary") == 1
+
+
+def test_the_maps_webhooks_send_other_events_only_to_targets_that_name_them():
+    """Webhooks.send_event: additive (check() unchanged), the envelope moneyflow.webhook/1, a rate limit per target,
+    event and key; a target without the event in its list never gets it."""
+    from moneyflow.server import Webhooks
+
+    class Eng:
+        seed_state = {"state": "done"}
+
+    async def go():
+        wh = Webhooks(Eng(), {"targets": [{"url": "http://a.test/h", "events": ["us_rotation_change"]},
+                                          {"url": "http://b.test/h"}]})
+        posted = []
+
+        async def post(target, body):
+            posted.append((target["url"], body))
+        wh._post = post
+        assert wh.wants("us_rotation_change") and not wh.wants("us_extreme_flow")
+        assert wh.send_event("us_rotation_change", {"generated_at": "t", "x": 1}, key="sectors", min_interval=900,
+                             data_schema="moneyflow.us/1", now=1000.0) == 1
+        assert wh.send_event("us_rotation_change", {"generated_at": "t"}, key="sectors", min_interval=900, now=1500.0) == 0
+        assert wh.send_event("us_rotation_change", {"generated_at": "t"}, key="sectors", min_interval=900, now=1901.0) == 1
+        await asyncio.sleep(0)
+        assert [u for u, _ in posted] == ["http://a.test/h", "http://a.test/h"]
+        body = posted[0][1]
+        assert body["schema"] == "moneyflow.webhook/1" and body["event"] == "us_rotation_change"
+        assert body["data_schema"] == "moneyflow.us/1" and body["data"]["x"] == 1
+    asyncio.run(go())
+
+
 def test_the_later_history_stages_come_even_when_the_stocks_is_complete(tmp_path, keys, small):
     """An install whose stocks' history is complete (an upgrade, a restart) still fetches the funds' sessions, the
     extended hours and the IEX priors: the back-fill's later stages start on their own work."""
@@ -831,3 +906,59 @@ def test_the_later_history_stages_come_even_when_the_stocks_is_complete(tmp_path
     run_until_ready(svc2)
     assert len(store.days_on_disk(svc2.etf.base)) == 9 and (svc2.base / "iex_priors.json").exists()
     assert store.read_head(store.day_path(svc2.base, d))["ext"] and svc2.backfill["state"] == "done"
+
+
+# ── the standalone server (Phase 4 option) ───────────────────────────────────────────────────────
+def test_the_standalone_server_has_the_maps_guard_and_its_own_page(tmp_path, keys, small):
+    """python -m moneyflow.usmarket serve: the map's guard (factored out unchanged) in front of the same API, a page
+    of the view alone; its own round loop (a kick wakes it)."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import standalone
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+
+    async def go():
+        app = standalone.make_app(svc, {"server": {"token": "t0k3n"}})
+        async with TestClient(TestServer(app)) as c:
+            assert (await c.get("/api/v1/us/snapshot")).status == 401
+            r = await c.get("/api/v1/us/snapshot?token=t0k3n")
+            assert r.status == 200 and (await r.json())["schema"] == "moneyflow.us/1"
+            assert r.headers["Access-Control-Allow-Origin"] == "*"
+            r = await c.get("/", allow_redirects=False)
+            assert r.status == 302 and r.headers["Location"].startswith("/us.html")
+            page = await (await c.get("/us.html")).text()
+            assert "/static/us.js" in page and "window.MF" in page
+            assert (await c.get("/static/us.js")).status == 200
+            assert (await c.get("/api/v1/us?token=t0k3n", headers={"Host": "evil.example"})).status == 403
+        svc.connector = standalone._Kick()
+        stop = asyncio.Event()
+        task = asyncio.get_running_loop().create_task(standalone.rounds(svc, stop))
+        await asyncio.sleep(0.2)
+        stop.set()
+        svc.connector.kick()
+        await asyncio.wait_for(task, 10)
+    asyncio.run(go())
+    h = standalone.StandaloneHost(None, keys, tmp_path)
+    assert h.map_ready() and h.alpaca_flags() == {} and h.data_dir == tmp_path
+
+
+
+def test_sec_industry_codes_only_when_set_up(tmp_path, keys, small):
+    """The SEC rung (a Phase 4 option): off by default (not one request to sec.gov); with the user's own
+    User-Agent and "sec_sic" listed, the stocks no other rung places get a sector from their SIC code (approx.)."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    assert not [u for u in host.session.calls if "sec.gov" in u] and svc.cls["S036"]["code"] is None
+    ua = "Example Research example@example.com"
+    host2, svc2 = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 5), sec_user_agent=ua,
+                               classification=["overrides", "gics_wikipedia", "sec_sic"])
+    svc2.activate()
+    run_until_ready(svc2)
+    c = svc2.cls
+    assert c["S036"] == {"code": "35", "class_source": "sec_sic", "class_depth": 1, "approx": True}
+    assert (c["S037"]["code"], c["S038"]["code"], c["S039"]["code"]) == ("45", "60", "55")
+    assert host2.session.sec_agents and set(host2.session.sec_agents) == {ua}
+    assert c["S000"]["class_source"] == "gics_wikipedia"                     # (labelled stocks: untouched)

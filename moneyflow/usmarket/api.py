@@ -11,6 +11,7 @@ v1 are additive. Any request but the index and the schema is a use (it turns the
   /api/v1/us/stocks/{symbol}?tf=&session=&lane=
   /api/v1/us/movers?tf=&by=&level=&n=&session=&lane=&fields=&format=   the extremes of a level on both sides
   /api/v1/us/history/{id}?res=1d|5m                                     a derived series of a group
+  /api/v1/us/search?q=&limit=                                            stocks and groups by name or symbol
   /api/v1/us/export/{date}?format=json|csv|jsonl                         a session's group summary
   /api/v1/us/schema                the JSON Schema
   /api/v1/us/sse?topic=snapshot|group|movers|status&...   Server-Sent Events (event = the topic), on change, >= 5 s apart
@@ -189,7 +190,8 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             "schema": CONTRACT_ID, "state": service.state, "active": service.active,
             "capabilities": {"tf": list(ALLOWED["tf"]), "sessions": list(ALLOWED["session"]), "lanes": list(ALLOWED["lane"]),
                              "levels": list(ALLOWED["level"]), "default_lane": service.s["api_default_lane"],
-                             "topics": list(ALLOWED["topic"]), "edges": list(ALLOWED["edges"]), "night": "off"},
+                             "topics": list(ALLOWED["topic"]), "edges": list(ALLOWED["edges"]),
+                             "night": service.night_state()["state"]},
             "endpoints": {"/api/v1/us/status": "lanes, freshness, budget, warm-up", "/api/v1/us/taxonomy?depth=": "the tree",
                           "/api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=&edges=&fields=&format=":
                               "groups (or stocks) of a level, rotation arrows",
@@ -197,6 +199,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                           "/api/v1/us/stocks/{symbol}": "one stock", "/api/v1/us/schema": "the JSON Schema",
                           "/api/v1/us/movers?tf=&by=&level=&n=": "the extremes of a level on both sides",
                           "/api/v1/us/history/{id}?res=1d|5m": "a derived series of a group",
+                          "/api/v1/us/search?q=": "stocks and groups by name or symbol",
                           "/api/v1/us/export/{date}?format=csv|jsonl": "a session's group summary",
                           "/api/v1/us/sse?topic=...": "Server-Sent Events, on change",
                           "/api/v1/us/ws": "WebSocket: subscribe to topics"}}),
@@ -232,6 +235,12 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             rows = [{"side": "top", **r} for r in obj.get("top") or []] + [{"side": "bottom", **r} for r in obj.get("bottom") or []]
             return web.Response(text=to_csv(rows), content_type="text/csv", headers={"ETag": resp.headers.get("ETag", "")})
         return resp
+
+    async def search(request):
+        q = request.query.get("q", "")
+        if not q.strip():
+            return _err("bad_param", "q: a symbol or a name to look for", 400)
+        return await serve(request, lambda p: service.search(q, p.get("limit", 20)))
 
     async def history(request):
         return await serve(request, lambda p: service.history(request.match_info["id"], p.get("res", "1d"), p.get("lane")))
@@ -403,6 +412,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     r.add_get("/api/v1/us/stocks/{symbol}", stock)
     r.add_get("/api/v1/us/movers", movers)
     r.add_get("/api/v1/us/history/{id}", history)
+    r.add_get("/api/v1/us/search", search)
     r.add_get("/api/v1/us/export/{date}", export)
     r.add_get("/api/v1/us/schema", schema)
     r.add_get("/api/v1/us/sse", sse)

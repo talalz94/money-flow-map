@@ -18,6 +18,22 @@
   --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
   --wide: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
 }
+:root[data-theme="light"] {              /* the light theme (both views): the map's drawing keeps a dark card */
+  --bg: #f4f6f9; --bg2: #ffffff; --panel: #ffffff; --line: #e1e6ed; --line2: #cdd5df; --text: #16202b;
+  --muted: #5b6878; --dim: #8693a3; --in: #0d9c5f; --in-soft: rgba(13, 156, 95, .14); --out: #d3324e;
+  --out-soft: rgba(211, 50, 78, .14); --neu: #77838f; --amber: #a87708; --blue: #1d6fd0;
+}
+:root[data-theme="light"] body { background: var(--bg); }
+:root[data-theme="light"] .tfs button, :root[data-theme="light"] .ghost { background: var(--panel); color: var(--muted); }
+:root[data-theme="light"] .tfs button.on, :root[data-theme="light"] .tfs button[aria-selected="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+:root[data-theme="light"] .card, :root[data-theme="light"] .tile { background: var(--panel); }
+:root[data-theme="light"] .card-h { color: var(--text); }
+:root[data-theme="light"] .wire { background: var(--bg2); }
+:root[data-theme="light"] .tip .tfrow div, :root[data-theme="light"] .tipspark { background: var(--bg2); }
+:root[data-theme="light"] .mapwrap {
+  --bg: #07090c; --bg2: #0d1116; --panel: #0f141a; --line: #1f2731; --text: #e8edf3; --muted: #8592a3; --dim: #5b6777;
+  background: radial-gradient(900px 520px at 40% 45%, #0e151d 0%, #07090c 70%); border-radius: 10px; color: var(--text);
+}
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body {

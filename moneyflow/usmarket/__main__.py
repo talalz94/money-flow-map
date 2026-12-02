@@ -1,4 +1,7 @@
-"""python -m moneyflow.usmarket probe [--config FILE]: the US view's tools (Phase 0: the probe)."""
+"""python -m moneyflow.usmarket probe|serve [--config FILE]: the US view's tools.
+
+  probe   check once what the Alpaca keys' plan gives the view (read-only, REST only; capabilities.json)
+  serve   the view on its own, in its own process (--port 8766): an option, never started by the map"""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +19,10 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("probe", help="check once what the Alpaca keys' plan gives the US view (read-only, REST only)")
     pr.add_argument("--config", action="append", dest="config_sub", help="(as --config, after the command)")
+    sv = sub.add_parser("serve", help="the US view on its own: its own process, port and page (/us.html)")
+    sv.add_argument("--config", action="append", dest="config_sub", help="(as --config, after the command)")
+    sv.add_argument("--host", default="127.0.0.1", help="the address to listen on (default 127.0.0.1)")
+    sv.add_argument("--port", type=int, default=8766, help="the port (default 8766; the map's is 8765)")
     args = p.parse_args(argv)
     args.config = (args.config or []) + (getattr(args, "config_sub", None) or [])
     for stream in (sys.stdout, sys.stderr):
@@ -37,6 +44,19 @@ def main(argv=None) -> int:
         print("the probe needs the Alpaca keys (ALPACA_KEY_ID and ALPACA_SECRET in the configured .env files)",
               file=sys.stderr)
         return 2
+    if args.cmd == "serve":
+        from . import config as uscfg, standalone
+        if uscfg.settings(cfg).get("activate") == "off":
+            print("us_market.activate = off: nothing to serve", file=sys.stderr)
+            return 2
+        try:
+            asyncio.run(standalone.serve(cfg, keys, cfgmod.data_dir(cfg), args.host, args.port))
+        except KeyboardInterrupt:
+            print("stopped")
+        except OSError as e:
+            print(f"could not serve on {args.host}:{args.port}: {e}", file=sys.stderr)
+            return 1
+        return 0
     out = cfgmod.data_dir(cfg) / "cache" / "us"
     print("US view probe: the Alpaca plan's REST data (read-only; no key is printed)")
     asyncio.run(probe.run(cfg, keys, out_dir=out))

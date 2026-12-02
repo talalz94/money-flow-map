@@ -627,6 +627,40 @@
   let resizeTimer = null;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { layout(); drawStatic(); buildParticles(); blit(); }, 120); });
   layout();
+  // ── the theme (both views): dark by default, light on request, remembered ───────────────────────────────
+  const themeBtn = $("themeBtn");
+  function applyTheme(t) {
+    document.documentElement.dataset.theme = t;
+    if (themeBtn) themeBtn.textContent = t === "light" ? "LIGHT" : "DARK";
+    window.dispatchEvent(new Event("themechange"));
+  }
+  applyTheme(store.get("theme", "dark"));
+  if (themeBtn) themeBtn.addEventListener("click", () => {
+    const t = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    store.set("theme", t); applyTheme(t);
+  });
+
+  // ── the map's US card: the view's figures only while it runs (reading it would start it), else a link ──────
+  let usCardTimer = null;
+  async function usCard() {
+    clearTimeout(usCardTimer);
+    const tq = usTok ? "token=" + encodeURIComponent(usTok) : "";
+    try {
+      const ix = await (await fetch("/api/v1/us" + (tq ? "?" + tq : ""), { cache: "no-store" })).json();
+      const body = $("usCardBody");
+      if (!ix.active || S.paused) {
+        body.innerHTML = `Sectors, industries and stocks: <a href="#/us">open the US stocks view →</a>`;
+      } else {
+        const sn = await (await fetch(`/api/v1/us/snapshot?level=sector&fields=core${tq ? "&" + tq : ""}`, { cache: "no-store" })).json();
+        const m = sn.market || {}, e = (sn.edges || [])[0], nm = Object.fromEntries((sn.groups || []).map((g) => [g.id, g.name]));
+        body.innerHTML = `${esc(sn.window.label)}<br>$${(m.gross_usd / 1e9).toFixed(1)}B traded, net <span class="${cls(m.net_usd)}">${fmtUsd(m.net_usd)}</span>` +
+          (e ? `<br>Strongest rotation: ${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}${e.flow_confirmed ? "" : " (price only)"}` : "") +
+          `<br><a href="#/us">Open the US stocks view →</a>`;
+      }
+    } catch { /* the view's API is off */ }
+    usCardTimer = setTimeout(usCard, 60000);
+  }
+
   // ── the US stocks view (its own tab, when the service has it on): loaded on its first visit; the map's
   // stream and animation pause while it shows and resume when the map is back ──────────────────────────
   function mapStop() {
@@ -660,7 +694,7 @@
   document.querySelectorAll("#viewSwitch [data-view]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view === "us" ? "#/us" : "#/map"; }));
   window.addEventListener("hashchange", route);
   fetch("/api/v1/us" + (usTok ? "?token=" + encodeURIComponent(usTok) : ""), { cache: "no-store" })
-    .then((r) => { if (r.ok) { $("viewSwitch").hidden = false; if (location.hash.startsWith("#/us")) route(); } }).catch(() => { /* off */ });
+    .then((r) => { if (r.ok) { $("viewSwitch").hidden = false; $("usCard").hidden = false; usCard(); if (location.hash.startsWith("#/us")) route(); } }).catch(() => { /* off */ });
 
   connect();
   if (S.motion) requestAnimationFrame(loop);

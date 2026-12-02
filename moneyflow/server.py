@@ -170,6 +170,32 @@ class Webhooks:
                     body["snapshot"] = one_tf(snap, tf)
                 asyncio.ensure_future(self._post(t, body))
 
+    def wants(self, event: str) -> bool:
+        """Does a target list this event? (The US view's events go only to targets that name them.)"""
+        return any(event in (t.get("events") or ()) for t in self.targets)
+
+    def send_event(self, event: str, data: dict, key: str | None = None, min_interval: float | None = None,
+                   data_schema: str | None = None, now: float | None = None) -> int:
+        """An event from another part of the service (the US view's): to each target that names it, once per
+        `min_interval` per (target, event, key); the envelope moneyflow.webhook/1. Returns how many were sent.
+        (check() and the map's own events are unchanged.)"""
+        import time as _time
+        now = _time.time() if now is None else now
+        gap = self.min_interval if min_interval is None else float(min_interval)
+        n = 0
+        for t in self.targets:
+            if event not in (t.get("events") or ()):
+                continue
+            k = (t["url"], event, key)
+            if now - self.last_sent.get(k, -1e18) < gap:
+                continue
+            self.last_sent[k] = now
+            body = {"schema": "moneyflow.webhook/1", "event": event, "generated_at": data.get("generated_at"),
+                    **({"data_schema": data_schema} if data_schema else {}), "data": data}
+            asyncio.ensure_future(self._post(t, body))
+            n += 1
+        return n
+
     async def _post(self, target: dict, body: dict) -> None:
         sess = self.engine.ctx.session
         for attempt in range(3):
@@ -202,10 +228,9 @@ def _json(data, status: int = 200) -> web.Response:
     return web.Response(text=jsonutil.dumps(data), status=status, content_type="application/json")
 
 
-def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
-    scfg = cfg.get("server", {})
-    # auto-stop when unused (see idle.py); the CLI runs the watcher that acts on it
-    idle = IdleGuard(float(scfg.get("idle_shutdown_minutes", 5)) * 60)
+def make_guard(scfg: dict, idle: IdleGuard):
+    """The request guard (the Host allow-list against DNS rebinding, the token on the API and the streams, the idle
+    touch, CORS on the API, no-store): the map's server and the US view's standalone one share it."""
     token = scfg.get("token") or ""
     allowed = {"localhost", "127.0.0.1", "[::1]", "::1"} | {h.lower() for h in scfg.get("allowed_hosts", [])}
     if scfg.get("host") not in (None, "127.0.0.1", "localhost", "::1"):
@@ -235,7 +260,14 @@ def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
         if not resp.prepared:
             resp.headers.setdefault("Cache-Control", "no-store")
         return resp
+    return guard, cors
 
+
+def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
+    scfg = cfg.get("server", {})
+    # auto-stop when unused (see idle.py); the CLI runs the watcher that acts on it
+    idle = IdleGuard(float(scfg.get("idle_shutdown_minutes", 5)) * 60)
+    guard, cors = make_guard(scfg, idle)
     app = web.Application(middlewares=[guard])
     app[ENGINE_KEY] = engine
     hub = Hub(engine, float(scfg.get("push_interval_s", 1.0)), cfg.get("webhooks", {}))
@@ -439,6 +471,7 @@ def make_app(engine, cfg: dict, dashboard: bool = True) -> web.Application:
         try:
             from .usmarket import api as us_api
             us_api.add_routes(app, us, idle, cors)
+            us.webhooks = hub.webhooks              # (its events go to the targets that name them)
         except Exception as e:  # noqa: BLE001 - the map's API runs without it
             log.warning("US stocks view's API not added: %s", e)
     app.router.add_route("OPTIONS", "/api/{tail:.*}", index_api)

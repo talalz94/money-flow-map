@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>US Stocks · Money Flow Map</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/us.css">
+<style>.usview .views { display: none; }</style>
+</head>
+<body>
+<main class="usview" id="usView"></main>
+<button id="themeBtn" hidden>DARK</button>
+<script>
+// The US view on its own (python -m moneyflow.usmarket serve): the helpers the map's page gives it (app.js).
+(function () {
+  "use strict";
+  // (the same as app.js's, so the view reads the same on both pages)
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtUsd = (v) => { if (v == null) return "—"; const a = Math.abs(v), s = v < 0 ? "−" : "+";
+    return a >= 1e9 ? s + "$" + (a / 1e9).toFixed(2) + "B" : a >= 1e6 ? s + "$" + (a / 1e6).toFixed(1) + "M" : s + "$" + (a / 1e3).toFixed(0) + "K"; };
+  const fmtPct = (v, d = 2) => v == null ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d) + "%";
+  const fmtZ = (v) => v == null ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(1) + "σ";
+  const fmtAge = (s) => s == null ? "—" : s < 1 ? (s * 1000).toFixed(0) + "ms" : s < 90 ? s.toFixed(s < 10 ? 1 : 0) + "s" :
+    s < 5400 ? Math.round(s / 60) + "m" : s < 172800 ? (s / 3600).toFixed(1) + "h" : Math.round(s / 86400) + "d";
+  const cls = (v) => v == null ? "flat" : v > 0 ? "up" : v < 0 ? "down" : "flat";
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("mf." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem("mf." + k, JSON.stringify(v)); } catch { /* private mode */ } },
+  };
+  window.MF = { map: { start() {}, stop() {} }, util: { esc, fmtUsd, fmtPct, fmtZ, fmtAge, cls, store } };
+  const btn = document.getElementById("themeBtn");
+  function apply(t) { document.documentElement.dataset.theme = t; btn.textContent = t === "light" ? "LIGHT" : "DARK"; window.dispatchEvent(new Event("themechange")); }
+  apply(store.get("theme", "dark"));
+  btn.addEventListener("click", () => { const t = document.documentElement.dataset.theme === "light" ? "dark" : "light"; store.set("theme", t); apply(t); });
+  const s = document.createElement("script");
+  s.src = "/static/us.js";
+  s.onload = () => {
+    const show = () => window.MFUS.show(location.hash.startsWith("#/us") ? location.hash : "#/us");
+    window.addEventListener("hashchange", show);
+    show();
+  };
+  document.body.appendChild(s);
+})();
+</script>
+</body>
+</html>

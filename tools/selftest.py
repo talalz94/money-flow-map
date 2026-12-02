@@ -55,10 +55,64 @@ def external(url: str, headers=None):
         return None
 
 
+def us_checks(base: str, start: bool = False) -> None:
+    """The US stocks view, when it is on: its index, a snapshot of each window against its schema, the groups adding
+    up to the market, the arrows between real groups (every other group with a reason), its status. Only a view
+    already running is read (its index alone starts nothing); `start` (--us) starts one that is not, as any use of
+    it would: on a first run, its history downloads for about half an hour."""
+    st, _, ix = jget(base + "/api/v1/us")
+    if st == 404:
+        rec("PASS", "US stocks view off (its API absent)")
+        return
+    if not check(st == 200 and isinstance(ix, dict) and ix.get("schema") == "moneyflow.us/1", "US view: index answers"):
+        return
+    if not ix.get("active") and not start:
+        rec("PASS", "US view on but not started in this run (its first use starts it; --us starts and checks it)")
+        return
+    schema = None
+    try:
+        import jsonschema
+        st, _, schema = jget(base + "/api/v1/us/schema")
+    except ImportError:
+        jsonschema = None
+    deadline = time.time() + 120
+    while True:
+        st, _, sn = jget(base + "/api/v1/us/snapshot?tf=today&level=sector")
+        if st != 503 or time.time() > deadline:
+            break
+        time.sleep(5)                       # (warming up: its first use in this run)
+    if not check(st == 200, "US view: today's sector snapshot answers", f"HTTP {st}: {str(sn)[:160]}"):
+        return
+    m = sn["market"]
+    check(abs(sum(g["gross_usd"] for g in sn["groups"]) - m["gross_usd"]) <= 1e-6 * max(1.0, m["gross_usd"]),
+          "US view: the sectors add up to the market")
+    ids = {g["id"] for g in sn["groups"]}
+    linked = {e["from"] for e in sn.get("edges", [])} | {e["to"] for e in sn.get("edges", [])}
+    check(linked <= ids, "US view: the rotation arrows join real groups")
+    check(ids == linked | set(sn.get("no_edge", {})) or sn.get("edges_basis") == "none",
+          "US view: every group without an arrow has a reason")
+    for tf in ("today", "1h", "1w", "1m"):
+        st, _, s = jget(base + f"/api/v1/us/snapshot?tf={tf}&level=sector")
+        ok = check(st in (200, 503), f"US view: {tf} answers (or is warming up)", f"HTTP {st}")
+        if ok and st == 200 and schema and jsonschema is not None:
+            try:
+                jsonschema.validate(s, schema)
+                rec("PASS", f"US view: {tf} matches its schema")
+            except jsonschema.ValidationError as e:
+                rec("FAIL", f"US view: {tf} matches its schema", str(e.message)[:200])
+    st, _, us = jget(base + "/api/v1/us/status")
+    if check(st == 200, "US view: status answers"):
+        check(us.get("state") in ("ready", "warming"), "US view: running", f"state={us.get('state')}: {us.get('detail')}")
+        check(len(us.get("errors") or []) < 5, "US view: few errors", json.dumps((us.get("errors") or [])[-2:])[:300],
+              warn_only=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8765")
     ap.add_argument("--no-external", action="store_true", help="skip comparisons with outside sources")
+    ap.add_argument("--us", action="store_true",
+                    help="start the US stocks view if it is not running in this run, and check it")
     a = ap.parse_args()
     base = a.url.rstrip("/")
     try:
@@ -278,6 +332,8 @@ def main() -> int:
                         check(abs(spy["basis_pct"]) < 0.5, "S&P perp index within 0.5% of SPY", f"basis {spy['basis_pct']}%")
         except Exception as e:  # noqa: BLE001
             rec("WARN", "Alpaca comparison skipped", repr(e)[:120])
+
+    us_checks(base, a.us)
 
     fails = [r for r in RESULTS if r[0] == "FAIL"]
     warns = [r for r in RESULTS if r[0] == "WARN"]

@@ -21,6 +21,7 @@ import asyncio
 import datetime as dt
 import logging
 import math
+import statistics
 from collections import OrderedDict, deque
 from pathlib import Path
 
@@ -179,6 +180,9 @@ class UsMarketService:
         self.finnhub = store.read_json(self.base / "finnhub.json") or {}   # profiles, peers, the gate's scores
         self.fh_budget = Budget(per_min=30, burst=5)   # Finnhub's own (its free plan: 60 a minute, the map's too)
         self._labels_task: asyncio.Task | None = None
+        self.sec = store.read_json(self.base / "sec.json") or {}   # the SEC rung's cache (off unless set up)
+        self._sec_task: asyncio.Task | None = None
+        self._sec_after = 0.0
         self._labels_after = 0.0
         self.labels = {"state": "idle", "done": 0, "of": 0}
         self.cap_real: list[bool] = []
@@ -210,6 +214,8 @@ class UsMarketService:
         self.connector = None                   # (set by create(): its kick() starts a round now)
         self.counters = {"requests": 0}
         self.etf = ETF.EtfLayer(self.base)     # the sector funds' own book and history (never in the stock groups)
+        self.webhooks = None                    # the map's Webhooks (server.py), when it has targets
+        self._hook_state: dict = {"rotation": None, "extreme": set(), "summary": None, "day": None}
 
     # ── availability and activation ──────────────────────────────────────────────────────────────
     def available(self) -> tuple[bool, str]:
@@ -328,6 +334,7 @@ class UsMarketService:
                 self.state = "ready"
                 self.bump()
             self.detail = self._detail()
+            self._webhook_events(now)
             return False
         except A.AuthRefused as e:
             self._refused(e)
@@ -1042,14 +1049,21 @@ class UsMarketService:
     def _approx(self, symbols: list[str], overrides: dict) -> dict[str, dict]:
         fh = self.finnhub or {}
         cl = self.s["classification"]
-        if not fh.get("profiles") or not ({"peers", "finnhub_label"} & set(cl)):
-            return {}
-        scores = {int(k): v for k, v in (fh.get("loo") or {}).items()} if "peers" in cl else {}
-        peers = fh.get("peers") or {} if "peers" in cl else {}
-        prof = fh.get("profiles") or {}
-        if "finnhub_label" not in cl:
-            prof = {}
-        return LB.approx_labels(symbols, self._labelled(overrides), peers, prof, scores)
+        out = {}
+        if fh.get("profiles") and ({"peers", "finnhub_label"} & set(cl)):
+            scores = {int(k): v for k, v in (fh.get("loo") or {}).items()} if "peers" in cl else {}
+            peers = fh.get("peers") or {} if "peers" in cl else {}
+            prof = fh.get("profiles") or {} if "finnhub_label" in cl else {}
+            out = LB.approx_labels(symbols, self._labelled(overrides), peers, prof, scores)
+        if self._sec_enabled():                     # rung 5: SEC's SIC code, a sector only, for what is left
+            from . import sec
+            labelled = self._labelled(overrides)
+            for s in symbols:
+                if s not in out and not labelled.get(s):
+                    code = sec.sector_of_sic(((self.sec or {}).get("sic") or {}).get(s))
+                    if code:
+                        out[s] = {"code": code, "source": "sec_sic"}
+        return out
 
     def _approx_gross(self, w, lane: str, rd) -> float:
         idx = [i for i, s in enumerate(self.symbols) if (self.cls.get(s) or {}).get("approx")]
@@ -1074,7 +1088,50 @@ class UsMarketService:
         need_q = [s for s in outsiders + sample if now - qts.get(s, -1e18) > MONTH]
         return need_p, list(dict.fromkeys(need_q))
 
+    def _sec_enabled(self) -> bool:
+        return bool((self.s.get("sec_user_agent") or "").strip()) and "sec_sic" in self.s["classification"]
+
+    def _ensure_sec(self, now: float) -> None:
+        """The SEC rung's task: SIC codes for the stocks no other rung places (a month's cache)."""
+        t = self._sec_task
+        if not self._sec_enabled() or (t is not None and not t.done()) or now < self._sec_after:
+            return
+        ts = (self.sec or {}).get("ts") or {}
+        need = [s for s in self.symbols if not (self.cls.get(s) or {}).get("code") and now - ts.get(s, -1e18) > MONTH]
+        if need:
+            self._sec_task = asyncio.get_running_loop().create_task(self._sec_job(need), name="us_market sec")
+
+    async def _sec_job(self, need: list[str]) -> None:
+        from . import sec
+        ua = self.s["sec_user_agent"].strip()
+        data = {k: dict(v) if isinstance(v, dict) else v for k, v in (self.sec or {}).items()}
+        data.setdefault("sic", {})
+        data.setdefault("ts", {})
+        try:
+            if not data.get("ciks") or self.host.now() - (data.get("ciks_ts") or 0) > MONTH:
+                data["ciks"] = sec.ciks_of(await sec.get_json(self.host.session, sec.TICKERS, ua))
+                data["ciks_ts"] = self.host.now()
+            for n, s in enumerate(need):
+                cik = data["ciks"].get(s)
+                if cik is not None:
+                    j = await sec.get_json(self.host.session, sec.SUBMISSIONS.format(cik=cik), ua)
+                    data["sic"][s] = (j or {}).get("sic") or None
+                data["ts"][s] = self.host.now()
+                if (n + 1) % 50 == 0:
+                    await asyncio.to_thread(store.write_json, self.base / "sec.json", data)
+                await asyncio.sleep(sec.PACE_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - SEC refusing or the network: again an hour later
+            self._err("SEC industry codes", e)
+            self._sec_after = self.host.now() + LABELS_RETRY_S
+        await asyncio.to_thread(store.write_json, self.base / "sec.json", data)
+        self.sec = data
+        self.tree = None
+        self._kick()
+
     def _ensure_labels(self, now: float) -> None:
+        self._ensure_sec(now)
         t = self._labels_task
         if t is not None and not t.done():
             return
@@ -1141,6 +1198,70 @@ class UsMarketService:
             self.labels["state"] = "done"
         self.tree = None                                    # (re-grouped with the labels and the cap weights)
         self._kick()
+
+    # ── webhooks (Phase 3: opt-in on the map's [webhooks] targets) ────────────────────────────────
+    HOOK_ROTATION_S = 15 * 60
+    HOOK_SUMMARY_AT = (16, 25)                  # New York: the session's summary (the auction confirmed)
+
+    def _webhook_events(self, now: float) -> int:
+        """us_rotation_change (the strongest flow-confirmed sector arrow of weight 1 or more changes; at most every
+        15 minutes), us_extreme_flow (|flow z| >= 3 and rvol >= 2 at sector or industry level; once a group a day),
+        us_session_summary (16:25 New York on a trading day): confirmed data only, to the targets that name them."""
+        wh = self.webhooks
+        if wh is None or not self.ready():
+            return 0
+        want = [e for e in ("us_rotation_change", "us_extreme_flow", "us_session_summary") if wh.wants(e)]
+        if not want:
+            return 0
+        st, sent = self._hook_state, 0
+        td = sessions.current_trade_date(now)
+        if st["day"] != td:
+            st.update(day=td, extreme=set(), summary=None)
+        try:
+            snap = self.snapshot("today", "sector", T.MARKET, "reg", "confirmed")
+        except NotReady:
+            return 0
+        if snap["window"]["pinned"] and "us_session_summary" not in want:
+            return 0
+        if "us_rotation_change" in want:
+            best = next((e for e in snap["edges"] if e["flow_confirmed"] and e["weight"] >= 1.0), None)
+            pair = (best["from"], best["to"]) if best else None
+            if pair and st["rotation"] is not None and pair != st["rotation"]:
+                names = {g["id"]: g["name"] for g in snap["groups"]}
+                sent += wh.send_event("us_rotation_change", {
+                    "generated_at": snap["generated_at"], "window": snap["window"],
+                    "from": {"id": pair[0], "name": names.get(pair[0])}, "to": {"id": pair[1], "name": names.get(pair[1])},
+                    "edge": best, "previous": {"from": st["rotation"][0], "to": st["rotation"][1]}},
+                    key="sectors", min_interval=self.HOOK_ROTATION_S, data_schema=CONTRACT_ID, now=now)
+            if pair:
+                st["rotation"] = pair
+        if "us_extreme_flow" in want and not snap["window"]["pinned"]:
+            rows = list(snap["groups"])
+            try:
+                rows += self.snapshot("today", "industry", T.MARKET, "reg", "confirmed")["groups"]
+            except NotReady:
+                pass
+            for r in rows:
+                fz, rv = r.get("flow_z"), r.get("rvol")
+                if fz is not None and rv is not None and abs(fz) >= 3.0 and rv >= 2.0 and r["id"] not in st["extreme"]:
+                    st["extreme"].add(r["id"])
+                    sent += wh.send_event("us_extreme_flow", {
+                        "generated_at": snap["generated_at"], "window": snap["window"],
+                        "group": {k: r.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",
+                                                         "rvol", "ret_pct", "z")}},
+                        key=r["id"], min_interval=0.0, data_schema=CONTRACT_ID, now=now)
+        if "us_session_summary" in want and st["summary"] != td and clock.is_us_trading_day(td):
+            ny = clock.at(now, clock.NY)
+            if ny.date() == td and (ny.hour, ny.minute) >= self.HOOK_SUMMARY_AT:
+                st["summary"] = td
+                g = sorted(snap["groups"], key=lambda r: -(r.get("flow_z") or 0.0))
+                sent += wh.send_event("us_session_summary", {
+                    "generated_at": snap["generated_at"], "window": snap["window"], "market": snap["market"],
+                    "inflow": [{k: r.get(k) for k in ("id", "name", "net_usd", "flow_z", "ret_pct")} for r in g[:3]],
+                    "outflow": [{k: r.get(k) for k in ("id", "name", "net_usd", "flow_z", "ret_pct")} for r in g[::-1][:3]],
+                    "edges": snap["edges"][:3], "notices": snap["notices"]},
+                    key=td.isoformat(), min_interval=0.0, data_schema=CONTRACT_ID, now=now)
+        return sent
 
     # ── history, exports ─────────────────────────────────────────────────────────────────────────
     def _day_rows(self, a, tree) -> list[dict]:
@@ -1216,15 +1337,66 @@ class UsMarketService:
             bk, prev, _ = self._ctx(w)
             steps = rotation.book_steps(bk, self.tree, self.weights, prev, [g], g, bvc.REG_OPEN_K, w.k1, 1)[g]
             level = 100.0
+            tbl = self._ctx(w)[2]
+            days = list(tbl.days) if tbl is not None else []
             for k in range(bvc.REG_OPEN_K, w.k1):
                 s = bk.window(k, k + 1, g)
                 gross, net, est = reads.lane_sums(s, lane)
                 if (k - bvc.REG_OPEN_K) in steps:
                     level *= 1.0 + steps[k - bvc.REG_OPEN_K]
+                band = sorted(d.idx[g][k] * 100.0 for d in days
+                              if k <= d.close_k and d.stock_prev and d.idx[g][k] == d.idx[g][k])
+                lo = band[int(0.1 * (len(band) - 1))] if len(band) >= 8 else None
+                hi = band[int(0.9 * (len(band) - 1) + 0.5)] if len(band) >= 8 else None
                 pts.append([_iso(bvc.bucket_start(bk.date, k)), round(level, 4), round(gross, 2), round(net, 2),
-                            est == 0.0])
+                            est == 0.0, None if lo is None else round(lo, 4), None if hi is None else round(hi, 4)])
+        cols = ["t", "index", "gross_usd", "net_usd", "confirmed"] + (["band_lo", "band_hi"] if res == "5m" else [])
         return {"schema": CONTRACT_ID, "gen": self.gen, "id": gid, "name": self.tree.name[g], "res": res, "lane": lane,
-                "columns": ["t", "index", "gross_usd", "net_usd", "confirmed"], "points": pts, "notices": self.notices()}
+                "columns": cols, "points": pts, "notices": self.notices()}
+
+    def search(self, q: str, limit: int = 20) -> dict:
+        """Stocks by symbol (exact, then prefix) and name, groups by name: each with its path (to drill to it)."""
+        ql = (q or "").strip().lower()
+        if not ql:
+            raise KeyError("q")
+        t, out = self.tree, []
+
+        def path_of(g):
+            ids, a = [], g
+            while a is not None:
+                ids.append(t.ids[a])
+                a = t.parent[a]
+            return ids[::-1]
+        ranked = []
+        for i, s in enumerate(self.symbols):
+            name = ((self.info.get(s) or {}).get("name") or "").lower()
+            sl = s.lower()
+            rank = 0 if sl == ql else 1 if sl.startswith(ql) else 3 if ql in name else None
+            if rank is not None:
+                ranked.append((rank, s, ("stock", i)))
+        for g in range(1, len(t)):
+            nm = (t.name[g] or "").lower()
+            if ql in nm and not t.ids[g].endswith("x"):
+                ranked.append((2 if nm.startswith(ql) else 4, nm, ("group", g)))
+        for _, _, (kind, x) in sorted(ranked)[:limit]:
+            if kind == "stock":
+                s = self.symbols[x]
+                out.append({"kind": "stock", "id": f"us:stk:{s}", "symbol": s,
+                            "name": (self.info.get(s) or {}).get("name", s),
+                            "path": [t.ids[a] for a in t.anc[x]], "approx": bool((self.cls.get(s) or {}).get("approx"))})
+            else:
+                out.append({"kind": "group", "id": t.ids[x], "name": t.name[x], "level": t.level[x], "path": path_of(x)})
+        return {"schema": CONTRACT_ID, "q": q, "results": out}
+
+    def night_state(self) -> dict:
+        """The night session's lane: off until the probe (python -m moneyflow.usmarket probe, after 23/5's first
+        night) has shown this plan's data carries night prints; never marked live from a feed that does not."""
+        cap = store.read_json(self.base / "capabilities.json") or {}
+        night = cap.get("night") or {}
+        first = clock.US_23X5_FIRST_TRADE_DATE.isoformat() if clock.US_23X5_FIRST_TRADE_DATE else None
+        verified = bool(night.get("verified"))
+        return {"state": "off" if self.s.get("night") == "off" else ("verified" if verified else "unverified"),
+                "first_trade_date": first, "checked": night.get("checked")}
 
     # ── the pinned last session ──────────────────────────────────────────────────────────────────
     def _past_date(self, now: float) -> dt.date | None:
@@ -1350,6 +1522,7 @@ class UsMarketService:
         fz = r.get("flow_z")
         r["direction"] = None if fz is None else ("inflow" if fz >= 0.5 else "outflow" if fz <= -0.5 else "neutral")
         r["approx_members"] = sum(1 for i in self.tree.members[g] if (self.cls.get(self.symbols[i]) or {}).get("approx"))
+        r["breadth_daily"] = self.daily.breadth_of(g) if self.daily is not None else None
         if self.cap_real:
             tot = sum(self.weights[i] for i in self.tree.members[g])
             real = sum(self.weights[i] for i in self.tree.members[g] if self.cap_real[i])
@@ -1551,7 +1724,7 @@ class UsMarketService:
                                                    "breadth", "est_share", "members", "traded", "baseline_sessions")},
                "parent_group": {k: pg.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",
                                                        "rvol", "ret_pct", "z", "breadth", "est_share", "members",
-                                                       "traded", "share", "baseline_sessions")},
+                                                       "traded", "share", "baseline_sessions", "breadth_daily")},
                "path": path[::-1],
                **({"etf_activity": {"title": ETF.TITLE, "rows": er}} if (
                    level == "sector" and p == 0 and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
@@ -1612,16 +1785,17 @@ class UsMarketService:
     def freshness(self) -> dict:
         bk = self.book
         ck = None if (bk is None or self.confirmed_k is None) else _iso(bvc.bucket_start(bk.date, self.confirmed_k))
-        err, sec = sorted(self.nowcast_err), sorted(self.nowcast_err_sec)
+        err, sec = self.nowcast_err, self.nowcast_err_sec
         return {"status": self.state, "confirmed_through": ck, "live_through": _iso(self.live_through),
                 "lanes": {"live": "on" if self.hot() else "off", "confirmed": "on" if self.active else "off",
-                          "night": "off"},
-                "nowcast_median_err_pct": (err[len(err) // 2] * 100.0) if err else None,
-                "nowcast_sector_median_err_pct": (sec[len(sec) // 2] * 100.0) if sec else None,
+                          "night": "off"},              # (the night lane waits for the probe's check: night_state)
+                "nowcast_median_err_pct": (statistics.median(err) * 100.0) if err else None,
+                "nowcast_sector_median_err_pct": (statistics.median(sec) * 100.0) if sec else None,
                 "nowcast_buckets": len(err)}
 
     def status(self) -> dict:
         return {"schema": CONTRACT_ID, "state": self.state, "detail": self.detail, "active": self.active,
+                "night": self.night_state(),
                 "labels": {**self.labels, "gate": (self.finnhub or {}).get("loo"),
                            "approx_stocks": sum(1 for c in self.cls.values() if c.get("approx"))},
                 "enabled": True, "universe": {"stocks": len(self.symbols), "as_of": (self.universe or {}).get("as_of"),

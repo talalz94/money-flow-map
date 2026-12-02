@@ -126,7 +126,22 @@ class FakeSession:
             return self._bars(q)
         if "finnhub.io" in url:
             return self._finnhub(urllib.parse.urlsplit(url).path, q, headers or {})
+        if "sec.gov" in url:
+            return self._sec(url, headers or {})
         return _Resp(404, "{}")
+
+    SEC_SIC = {36: 2834, 37: 3674, 38: 6798, 39: 4911}
+
+    def _sec(self, url, headers):
+        """SEC's ticker list (S036-S039 only) and their filings' SIC codes; a request without a User-Agent: 403."""
+        self.sec_agents = getattr(self, "sec_agents", []) + [headers.get("User-Agent")]
+        if not headers.get("User-Agent"):
+            return _Resp(403, "{}")
+        if url.endswith("company_tickers.json"):
+            return _Resp(200, {str(k): {"cik_str": 1000000 + i, "ticker": f"S{i:03d}", "title": f"Synthetic S{i:03d}"}
+                               for k, i in enumerate(range(36, 40))})
+        cik = int(url.rsplit("CIK", 1)[1].split(".")[0])
+        return _Resp(200, {"cik": cik, "sic": str(self.SEC_SIC.get(cik - 1000000, ""))})
 
     def _finnhub(self, path, q, headers):
         """Peers by synthetic industry (the same i % 11, and one symbol outside the universe); profiles in USD; S039

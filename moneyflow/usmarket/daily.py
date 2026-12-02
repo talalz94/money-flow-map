@@ -7,7 +7,9 @@ those priced on both days). Kept in data/cache/us/daily.bin (the day files' form
 fetched whole weekly (~40 requests at 1,500 stocks) and topped up with each new session (2).
 
   rvol(g, k)    the last k completed sessions' dollars / the median of the earlier blocks of k (at least 6 of 11)
-  returns(g)    the daily returns of the last year (sigma of a month: robust RMS x sqrt k)"""
+  returns(g)    the daily returns of the last year (sigma of a month: robust RMS x sqrt k)
+  breadth_of(g) as of the last session it holds: members at a 52-week high and low (against the 251 sessions
+                before, 200 at least), and the share above their 50-day and 200-day average closes"""
 from __future__ import annotations
 
 import datetime as dt
@@ -102,12 +104,44 @@ class DailyTable:
         self.ret_day = [array("d", [(num[g][d] / den[g][d]) if den[g][d] > 0 else NAN for d in range(K)])
                         for g in range(G)]
         self.ret = [[r for r in self.ret_day[g] if r == r] for g in range(G)]
+        # 52-week highs and lows, moving-average breadth: per group, as of the last session
+        acc = [[0, 0, 0, 0, 0, 0] for _ in range(G)]      # priced, at a high, at a low, 50-day n, above, 200-day above
+        n200 = [0] * G
+        for j, s in enumerate(head["symbols"]):
+            i = sym_index.get(s)
+            if i is None or K == 0:
+                continue
+            closes = [cols["close"][d][j] for d in range(K)]
+            last = closes[-1]
+            if not (last == last and last > 0):
+                continue
+            valid = [c for c in closes if c == c and c > 0]
+            prior = [c for c in closes[-252:-1] if c == c and c > 0]
+            for a in tree.anc[i]:
+                acc[a][0] += 1
+                if len(prior) >= 200:
+                    acc[a][1] += int(last >= max(prior))
+                    acc[a][2] += int(last <= min(prior))
+                if len(valid) >= 50:
+                    acc[a][3] += 1
+                    acc[a][4] += int(last > sum(valid[-50:]) / 50.0)
+                if len(valid) >= 200:
+                    n200[a] += 1
+                    acc[a][5] += int(last > sum(valid[-200:]) / 200.0)
+        self.as_of = self.dates[-1].isoformat() if self.dates else None
+        self.breadth = [{"as_of": self.as_of, "priced": a[0], "new_highs": a[1], "new_lows": a[2],
+                         "above_50dma_pct": (a[4] / a[3] * 100.0) if a[3] else None,
+                         "above_200dma_pct": (a[5] / n200[g] * 100.0) if n200[g] else None}
+                        for g, a in enumerate(acc)]
 
     def __len__(self) -> int:
         return len(self.dates)
 
     def returns(self, g: int) -> list[float]:
         return self.ret[g]
+
+    def breadth_of(self, g: int) -> dict | None:
+        return self.breadth[g] if g < len(self.breadth) and self.breadth[g]["priced"] else None
 
     def excess(self, g: int, p: int) -> list[float]:
         """g's daily returns less its parent p's, on the sessions both are priced."""

@@ -79,6 +79,9 @@
       "sessions": {"type": "integer"}, "rvol_basis": {"type": ["string", "null"]},
       "rel_z": {"$ref": "#/$defs/num", "description": "its return less its parent's, in that excess's own sigma"},
       "weights": {"type": "string", "description": "the return's weights: cap, cap and dollars traded (under 90% of the weight a real cap), or dollars traded"},
+      "breadth_daily": {"type": ["object", "null"], "description": "as of the last session the daily bars hold: members at a 52-week high and low, the share above their 50- and 200-day averages",
+        "properties": {"as_of": {"type": ["string", "null"]}, "priced": {"type": "integer"}, "new_highs": {"type": "integer"},
+          "new_lows": {"type": "integer"}, "above_50dma_pct": {"$ref": "#/$defs/num"}, "above_200dma_pct": {"$ref": "#/$defs/num"}}},
       "cap_coverage": {"$ref": "#/$defs/num", "description": "the share of its weight that is a market cap (Finnhub)"}}},
     "edge": {"type": "object", "required": ["from", "to", "weight", "basis", "flow_confirmed"], "properties": {
       "from": {"type": "string"}, "to": {"type": "string"}, "weight": {"type": "number"}, "share": {"type": "number"},
