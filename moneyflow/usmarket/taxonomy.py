@@ -112,9 +112,12 @@ def read_overrides(path: Path) -> dict[str, str]:
     return out
 
 
-def classify(symbols: list[str], taxonomy: dict | None, overrides: dict[str, str]) -> dict[str, dict]:
-    """{symbol: {code, class_source, class_depth, approx}}: overrides, then GICS (Wikipedia), then Unclassified."""
+def classify(symbols: list[str], taxonomy: dict | None, overrides: dict[str, str],
+             approx: dict[str, dict] | None = None) -> dict[str, dict]:
+    """{symbol: {code, class_source, class_depth, approx}}: overrides, then GICS (Wikipedia), then an approximate
+    label (Finnhub: labels.py), then Unclassified."""
     st = (taxonomy or {}).get("stocks") or {}
+    approx = approx or {}
     out = {}
     for s in symbols:
         if s in overrides:
@@ -122,6 +125,9 @@ def classify(symbols: list[str], taxonomy: dict | None, overrides: dict[str, str
             out[s] = {"code": c, "class_source": "overrides", "class_depth": len(c) // 2, "approx": False}
         elif s in st:
             out[s] = {"code": st[s]["code"], "class_source": "gics_wikipedia", "class_depth": 4, "approx": False}
+        elif s in approx:
+            c = approx[s]["code"]
+            out[s] = {"code": c, "class_source": approx[s]["source"], "class_depth": len(c) // 2, "approx": True}
         else:
             out[s] = {"code": None, "class_source": "unclassified", "class_depth": 0, "approx": False}
     return out

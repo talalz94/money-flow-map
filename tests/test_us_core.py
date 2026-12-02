@@ -424,3 +424,50 @@ def test_rotation_steps_from_the_book():
     assert len(x[sa]) == 6 and x[sa][3] == pytest.approx(0.001, abs=1e-6)
     whole = rotation.book_steps(bk, t, [1.0, 1.0, 1.0], prev, [sa], 0, 66, 72, 0)
     assert whole[sa] == {0: pytest.approx(1.001 ** 6 - 1)}
+
+
+# ── approximate labels and cap weights (Finnhub) ─────────────────────────────────────────────────
+def test_the_peer_vote_the_gate_and_the_crosswalk():
+    from moneyflow.usmarket import labels as LB
+    lab = {"A": "10101010", "B": "10101020", "C": "10102010", "D": "20101010", "E": "10101010"}
+    assert LB.peer_vote(["A", "B", "C", "X"], lab) == ("1010", 4)          # 3 of 3 at the group, not deeper
+    assert LB.peer_vote(["A", "E", "B"], lab) == ("101010", 6)
+    assert LB.peer_vote(["A", "E", "B"], lab, depths=(4, 2)) == ("1010", 4)
+    assert LB.peer_vote(["A", "D", "C"], lab) is None                       # 2 of 3 at the sector: under 3
+    assert LB.peer_vote(["A", "B", "X", "Y"], lab) is None                  # 2 labelled peers
+    profiles = {s: {"industry": "Software"} for s in ("P1", "P2", "P3", "P4", "P5")}
+    codes = {"P1": "45103010", "P2": "45103020", "P3": "45102010", "P4": "45101010", "P5": "45201020"}
+    assert LB.crosswalk(profiles, codes) == {"Software": "4510"}            # 4 of 5 (80%) at the group
+    assert LB.crosswalk({k: v for k, v in profiles.items() if k != "P5"}, codes) == {}   # under 5 labelled
+
+
+def test_the_leave_one_out_gate(monkeypatch):
+    from moneyflow.usmarket import labels as LB
+    monkeypatch.setattr(LB, "LOO_MIN_N", 2)
+    lab = {"A": "10101010", "B": "10101010", "C": "10101010", "D": "10101020", "E": "20101010"}
+    peers = {"A": ["B", "C", "D"], "B": ["A", "C", "D"], "C": ["A", "B", "D"], "E": ["A", "B", "C"]}
+    sc = LB.loo_scores(["A", "B", "C", "E"], peers, lab)
+    assert sc[2] == pytest.approx(3 / 4) and sc[6] == pytest.approx(3 / 4)   # E's peers say 10, it is 20
+    assert sc[8] is None                                                   # (2 of 3 at the sub-industry: no vote)
+    out = LB.approx_labels(["X", "Y"], lab, {"X": ["A", "B", "C"], "Y": ["A", "B", "C"]},
+                           {"Y": {"industry": "Banks"}}, {6: 0.9, 4: 0.9, 2: 0.9, 8: None})
+    assert out["X"] == {"code": "101010", "source": "finnhub_peers"}
+    assert LB.approx_labels(["X"], lab, {"X": ["A", "B", "C"]}, {}, {6: 0.5, 4: 0.5, 2: 0.5}) == {}   # gate shut
+
+
+def test_cap_weights_adrs_and_share_classes():
+    """An ADR's profile is its home listing's (no cap from it: imputed); two classes of one company share its cap by
+    dollars traded."""
+    from moneyflow.usmarket import labels as LB
+    syms = ["GOOGL", "GOOG", "TSM", "AAPL"]
+    prof = {"GOOGL": {"ticker": "GOOGL", "name": "Alphabet Inc", "currency": "USD", "shares": 12000.0},
+            "GOOG": {"ticker": "GOOG", "name": "Alphabet Inc", "currency": "USD", "shares": 12000.0},
+            "TSM": {"ticker": "2330.TW", "name": "TSMC", "currency": "TWD", "shares": 25932.0},
+            "AAPL": {"ticker": "AAPL", "name": "Apple Inc", "currency": "USD", "shares": 15000.0}}
+    caps = LB.caps(syms, prof, [170.0, 171.0, 150.0, 200.0], [5e9, 3e9, 2e9, 10e9])
+    company = 12000e6 * 171.0
+    assert caps[0] == pytest.approx(company * 5 / 8) and caps[1] == pytest.approx(company * 3 / 8)
+    assert caps[2] is None and caps[3] == pytest.approx(3e12)
+    w, real = LB.weights(caps, [5e9, 3e9, 2e9, 10e9])
+    assert real == [True, True, False, True] and w[2] == pytest.approx(2e9 * company / 8e9)
+    assert not LB.own_listing("TSM", prof["TSM"]) and LB.own_listing("BRK.B", {"ticker": "BRK-B", "currency": "USD"})

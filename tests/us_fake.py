@@ -113,6 +113,33 @@ class FakeSession:
             return _Resp(200, {"parse": {"text": wiki_html(key), "revid": 1}})
         if "/v2/stocks/bars" in url:
             return self._bars(q)
+        if "finnhub.io" in url:
+            return self._finnhub(urllib.parse.urlsplit(url).path, q, headers or {})
+        return _Resp(404, "{}")
+
+    def _finnhub(self, path, q, headers):
+        """Peers by synthetic industry (the same i % 11, and one symbol outside the universe); profiles in USD; S039
+        an ADR (its home listing in TWD, foreign peers); S037 and S038 two classes of one company."""
+        if not headers.get("X-Finnhub-Token"):
+            return _Resp(401, '{"error":"no token"}')
+        sym = q.get("symbol", "")
+        i = SYMBOLS.index(sym) if sym in SYMBOLS else None
+        if path.endswith("/stock/peers"):
+            if i is None:
+                return _Resp(200, [])
+            if i == 39:
+                return _Resp(200, ["9039.TW", "2330.TW", "2454.TW"])
+            return _Resp(200, [s for j, s in enumerate(SYMBOLS) if j % 11 == i % 11] + ["ZZZZ"])
+        if path.endswith("/stock/profile2"):
+            if i is None:
+                return _Resp(200, {})
+            if i == 39:
+                return _Resp(200, {"ticker": "9039.TW", "name": "Synthetic Foundry", "currency": "TWD",
+                                   "shareOutstanding": 25000.0, "finnhubIndustry": f"Industry {SECTORS[i % 11]}"})
+            name = "Synthetic Twin Corp" if i in (37, 38) else f"Synthetic {sym} Inc."
+            shares = 500.0 if i in (37, 38) else 100.0 + i
+            return _Resp(200, {"ticker": sym, "name": name, "currency": "USD", "shareOutstanding": shares,
+                               "finnhubIndustry": f"Industry {SECTORS[i % 11]}"})
         return _Resp(404, "{}")
 
     def _bars(self, q):

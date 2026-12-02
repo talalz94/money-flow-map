@@ -480,6 +480,18 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   view sends one naming itself and its library, and `[us_market] contact` adds yours (never filled in
   automatically). A refused fetch is tried again after 10 minutes (an hour once one has worked), the
   stocks Unclassified meanwhile; a new classification re-groups today's figures without asking again.
+- **Approximate labels** (with `FINNHUB_KEY`): the stocks the S&P lists leave out (about 450 of the 1,500)
+  are placed by Finnhub's peers of each (the deepest level at which 3 or more labelled peers agree by 60%,
+  used only at the levels a weekly leave-one-out test on 150 S&P members passes at 80%), else by Finnhub's
+  own industry through a crosswalk learned from the labelled stocks; marked **approx.**, their share of the
+  dollars shown. An ADR's Finnhub profile is its home listing's (TSM's is 2330.TW: Taiwanese peers, TWD), so
+  it is placed by its industry only. Its own budget (30 calls a minute of Finnhub's 60, the key in a header,
+  never in a URL), after history: about 2,100 calls on a first run (about 70 minutes, beside the rest), then
+  a month's cache (new stocks weekly). Data provided by Finnhub; runtime only (`data/cache/us/finnhub.json`).
+- **Cap weights**: a group's return weighs its members by market cap (Finnhub's shares × the previous close)
+  where the profile is the stock's own US listing in USD (two classes of one company share its cap by dollars
+  traded); others by dollars traded × the median cap per dollar. Each group says which (`weights`) and how
+  much of its weight is a real cap (`cap_coverage`; "cap" from 90%). Without Finnhub: dollars traded.
 - **History and baselines**: the last 22 regular sessions of SIP 5-minute bars (they hold any 1M window),
   newest first, fetched **behind** today's data (the budget serves the live lane, then the confirmed one,
   then history), one file a session in `data/cache/us/days/` (3.5 MB each), re-grouped with the current
@@ -2371,6 +2383,18 @@ when net buying pressure agrees; the reasons for the boxes without one, in this 
 tab on the synthetic market: 8 arrows (6 flow-confirmed), Unclassified and two neutral sectors with their
 reasons.
 - **Tests: 481 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2c (2 Dec 2026): approximate labels and cap weights (Finnhub).** The peer vote with
+its leave-one-out gate, the industry crosswalk, ADRs' home listings left out of peers and caps, share classes
+splitting one cap, the labels task on its own budget beside the rounds (saved every 50 calls: a restart goes
+on), a refused key leaving the view as it was (asked again a day later).
+- **Measured live** (2 Dec 2026, on a subset: 140 profiles and 100 peer lists in 470 s at 30 a minute): the
+  1,500 hold 1,049 stocks the S&P lists label and 451 outsiders; every profile answered (132 of 140 a stock's
+  own US listing in USD, the rest ADRs' home listings). The leave-one-out gate, from 53 votes: 94% right at
+  the sub-industry, 98% at the industry, 100% at the industry group and sector. 33 of the 40 largest outsiders
+  placed (23 by peers, 10 by Finnhub's industry); the other 7 are foreign companies whose Finnhub peers are
+  all home-market listings, Unclassified until the crosswalk from all the profiles covers their industries.
+- **Tests: 486 pass** (and 1 skipped on a clean copy).
 
 ---
 

@@ -51,6 +51,7 @@ def make_service(tmp_path, keys, now, **cfg):
     host = StubHost(now, tmp_path, keys)
     svc = svcmod.UsMarketService(host, {"us_market": {"enabled": True, "history_sessions": 8, **cfg}})
     svc.budget = _FastBudget()
+    svc.fh_budget = _FastBudget()
     return host, svc
 
 
@@ -60,10 +61,10 @@ def run_until_ready(svc, rounds=60):
         idle = 0
         for _ in range(rounds):
             worked = await svc.round()
-            t = svc._backfill_task
-            if t is not None and not t.done():
-                await t
-                worked = True
+            for t in (svc._backfill_task, svc._labels_task):
+                if t is not None and not t.done():
+                    await t
+                    worked = True
             idle = 0 if worked else idle + 1
             if svc.state == "ready" and idle >= 2:
                 return
@@ -518,3 +519,42 @@ def test_rotation_in_the_snapshot(tmp_path, keys, small):
     assert sub["groups"] and all("rel_z" in g for g in sub["groups"])
     off = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed", edges="none")
     assert off["edges"] == [] and off["no_edge"] == {} and off["edges_basis"] == "none"
+
+
+def test_finnhub_labels_place_the_unclassified_and_caps_weigh_the_index(tmp_path, keys, small, monkeypatch):
+    """After history: Finnhub's profiles and peers (its own budget, the key in a header); the peer vote where the
+    leave-one-out gate passes, the industry crosswalk for an ADR; cap weights; a month's cache asks nothing again."""
+    from moneyflow.usmarket import labels as LB
+    monkeypatch.setattr(LB, "LOO_MIN_N", 3)                     # (a synthetic market of 40: 12 votes)
+    monkeypatch.setattr(LB, "XWALK_MIN", 3)
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    c = svc.cls
+    assert c["S036"] == {"code": "251010", "class_source": "finnhub_peers", "class_depth": 3, "approx": True}
+    assert c["S039"]["code"] == "4010" and c["S039"]["class_source"] == "finnhub_industry"
+    snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
+    jsonschema.validate(snap, US_SCHEMA)
+    assert "us:sec:00" not in {g["id"] for g in snap["groups"]} and snap["taxonomy"]["approx_share"] > 0
+    assert any("Finnhub" in n for n in snap["notices"])
+    lab = svc.status()["labels"]
+    assert lab["state"] == "done" and lab["gate"]["6"] == 1.0 and lab["approx_stocks"] == 4
+    assert svc.cap_real[svc.sym_index["S037"]] and not svc.cap_real[svc.sym_index["S039"]]
+    assert {g["weights"] for g in snap["groups"]} <= {"cap", "cap and dollars traded"}
+    calls = [u for u in host.session.calls if "finnhub.io" in u]
+    assert calls and not any("token" in u.lower() for u in calls)
+    n = len(calls)
+    run_until_ready(svc)
+    assert len([u for u in host.session.calls if "finnhub.io" in u]) == n
+
+
+def test_finnhub_refusing_the_key_leaves_the_view_as_it_was(tmp_path, keys, small):
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    real = host.session._finnhub
+    host.session._finnhub = lambda path, q, h: us_fake._Resp(401, '{"error":"Invalid API key"}')
+    svc.activate()
+    run_until_ready(svc)
+    assert svc.status()["labels"]["state"] == "refused" and svc.state == "ready"
+    assert len([u for u in host.session.calls if "finnhub.io" in u]) == 1          # once, then a day's wait
+    assert any("Finnhub" in e["error"] for e in svc.status()["errors"])
+    host.session._finnhub = real

@@ -25,8 +25,8 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 from .. import clock, stats
-from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, reads, rotation, sessions, store, tables
-from . import taxonomy as tx, tree as T
+from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, labels as LB, reads, rotation, sessions
+from . import store, tables, taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
 from .sources import alpaca as A, reference
@@ -39,6 +39,8 @@ HOT_S = 600.0                           # the live lane runs while someone asked
 CONFIRMED_LAG_S = 16 * 60 + 20          # a bucket is asked for 16 min 20 s after it ends (the SIP embargo: 15 min)
 BACKFILL_RETRY_S = 120.0                # a history session that failed: the task starts again 2 minutes later
 REFUSED_RETRY_S = 600.0                 # keys Alpaca refused (this module's own requests): asked again 10 min later
+MONTH = 30 * 86400
+LABELS_RETRY_S = 3600.0                 # the labels task stopped (the network, a refusal): again an hour later
 NAN = float("nan")
 NOTICES = [
     "Derived figures only; net buying pressure is an estimate (every trade has a buyer and a seller); not advice.",
@@ -167,6 +169,12 @@ class UsMarketService:
         self._agg_cache: dict = {}              # date -> (key, DayAgg, closes): a day aggregated once per tree
         self.daily: DY.DailyTable | None = None   # a year of daily bars on the current tree (1M's yardsticks)
         self._daily_key = None                    # (its file's mtime, the tree): built again only when one changes
+        self.finnhub = store.read_json(self.base / "finnhub.json") or {}   # profiles, peers, the gate's scores
+        self.fh_budget = Budget(per_min=30, burst=5)   # Finnhub's own (its free plan: 60 a minute, the map's too)
+        self._labels_task: asyncio.Task | None = None
+        self._labels_after = 0.0
+        self.labels = {"state": "idle", "done": 0, "of": 0}
+        self.cap_real: list[bool] = []
         self.weights: list[float] = []
         self.prev_close: list[float] = []       # each stock's previous regular close: today's anchor...
         self.anchor_date: dt.date | None = None  # ...and the session it is the close of
@@ -291,6 +299,8 @@ class UsMarketService:
             backfilling = self._backfill_task is not None and not self._backfill_task.done()
             if not backfilling and self.backfill["state"] == "done" and await self._job_daily(now):
                 return True
+            if not backfilling and self.backfill["state"] == "done":
+                self._ensure_labels(now)
             if not backfilling and self._due_taxonomy(now) and self._refresh_ok(self.taxonomy, "fetched_ts", now):
                 await self._job_taxonomy(now)
                 return True
@@ -455,7 +465,7 @@ class UsMarketService:
         symbols = list(u.get("symbols") or [])
         info = u.get("info") or {}
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")   # (the user's own)
-        cls = tx.classify(symbols, self.taxonomy, overrides)
+        cls = tx.classify(symbols, self.taxonomy, overrides, self._approx(symbols, overrides))
         tree = T.Tree(tx.names(self.taxonomy), [cls[s]["code"] for s in symbols])
         keep = self.book is not None and symbols == self.symbols
         book = (await asyncio.to_thread(self.book.regroup, tree)) if keep else None
@@ -464,12 +474,18 @@ class UsMarketService:
         self.symbols, self.info, self.cls, self.tree = symbols, info, cls, tree
         self.sym_index = {s: i for i, s in enumerate(symbols)}
         self._tree_gen += 1
-        self.weights = [float((info.get(s) or {}).get("adv20") or 0.0) for s in symbols]
+        adv = [float((info.get(s) or {}).get("adv20") or 0.0) for s in symbols]
         self.s5 = [((info.get(s) or {}).get("sigma_daily") or 0.02) / math.sqrt(78) for s in symbols]
         if not keep:
             self.prev_close = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
             self.anchor_date = _date(u.get("prev_close_date"))
             self.iex_a, self.iex_b = [0.0] * n, [0.0] * n
+        prof = (self.finnhub or {}).get("profiles") or {}
+        if prof and ({"peers", "finnhub_label"} & set(self.s["classification"])):
+            pc = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
+            self.weights, self.cap_real = LB.weights(LB.caps(symbols, prof, pc, adv), adv)
+        else:
+            self.weights, self.cap_real = adv, [False] * n
         self.book = book
         self.past, self._past_key = None, None
         self.tables, self._tables_stale = None, True
@@ -849,6 +865,120 @@ class UsMarketService:
         self.bump()
         return True
 
+    # ── approximate labels and cap weights (Finnhub) ─────────────────────────────────────────────
+    def notices(self) -> list[str]:
+        return NOTICES + ([LB.NOTICE] if (self.finnhub or {}).get("profiles") else [])
+
+    def _labelled(self, overrides: dict) -> dict[str, str]:
+        """Symbol -> code for every stock the taxonomy (or the user) labels, in the universe or not (peers often
+        are S&P members outside the 1,500)."""
+        out = {s: v.get("code") for s, v in ((self.taxonomy or {}).get("stocks") or {}).items() if v.get("code")}
+        out.update({s: c for s, c in overrides.items() if c})
+        return out
+
+    def _approx(self, symbols: list[str], overrides: dict) -> dict[str, dict]:
+        fh = self.finnhub or {}
+        cl = self.s["classification"]
+        if not fh.get("profiles") or not ({"peers", "finnhub_label"} & set(cl)):
+            return {}
+        scores = {int(k): v for k, v in (fh.get("loo") or {}).items()} if "peers" in cl else {}
+        peers = fh.get("peers") or {} if "peers" in cl else {}
+        prof = fh.get("profiles") or {}
+        if "finnhub_label" not in cl:
+            prof = {}
+        return LB.approx_labels(symbols, self._labelled(overrides), peers, prof, scores)
+
+    def _approx_gross(self, w, lane: str, rd) -> float:
+        idx = [i for i, s in enumerate(self.symbols) if (self.cls.get(s) or {}).get("approx")]
+        if not idx:
+            return 0.0
+        if w.dates:
+            return sum(rd.stock(i)["gross_usd"] for i in idx)
+        bk = self._ctx(w)[0]
+        return sum(reads.lane_sums(bk.stock_window(i, w.k0, w.k1, self._keep(w)), lane)[0] for i in idx)
+
+    def _labels_need(self, now: float) -> tuple[list[str], list[str]]:
+        """(symbols whose profile is missing or a month old, symbols whose peers are), for the universe and the
+        gate's sample."""
+        fh = self.finnhub or {}
+        pts, qts = fh.get("profiles_ts") or {}, fh.get("peers_ts") or {}
+        overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")
+        labelled = self._labelled(overrides)
+        need_p = [s for s in self.symbols if now - pts.get(s, -1e18) > MONTH]          # (missing or a month old)
+        outsiders = [s for s in self.symbols if not labelled.get(s)]
+        sample = LB.loo_sample([s for s in self.symbols if labelled.get(s)],
+                               {s: (self.info.get(s) or {}).get("adv20") or 0.0 for s in self.symbols})
+        need_q = [s for s in outsiders + sample if now - qts.get(s, -1e18) > MONTH]
+        return need_p, list(dict.fromkeys(need_q))
+
+    def _ensure_labels(self, now: float) -> None:
+        t = self._labels_task
+        if t is not None and not t.done():
+            return
+        if not self.host.keys.has("FINNHUB_KEY") or not ({"peers", "finnhub_label"} & set(self.s["classification"])):
+            self.labels["state"] = "off"
+            return
+        if now < self._labels_after:
+            return
+        need_p, need_q = self._labels_need(now)
+        if not need_p and not need_q:
+            self.labels.update(state="done", done=0, of=0)
+            return
+        self.labels.update(state="running", done=0, of=len(need_p) + len(need_q))
+        self._labels_task = asyncio.get_running_loop().create_task(self._labels_job(need_p, need_q),
+                                                                   name="us_market labels")
+
+    async def _labels_job(self, need_p: list[str], need_q: list[str]) -> None:
+        """Finnhub's profiles and peers for what is missing (saved every 50 calls: a restart goes on from there),
+        then the gate's scores; the tree is then built again with the labels and the cap weights."""
+        fh = {k: dict(v) if isinstance(v, dict) else v for k, v in (self.finnhub or {}).items()}
+        for k in ("profiles", "profiles_ts", "peers", "peers_ts"):
+            fh.setdefault(k, {})
+        n = 0
+        try:
+            for s in need_p:
+                await self.fh_budget.acquire("reference")
+                fh["profiles"][s] = LB.profile_of(await LB.get(self.host.session, self.host.keys, "/stock/profile2",
+                                                               {"symbol": s}))
+                fh["profiles_ts"][s] = self.host.now()
+                n += 1
+                self.labels["done"] = n
+                if n % 50 == 0:
+                    await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
+            for s in need_q:
+                await self.fh_budget.acquire("reference")
+                j = await LB.get(self.host.session, self.host.keys, "/stock/peers", {"symbol": s, "grouping": "subIndustry"})
+                fh["peers"][s] = [x for x in (j or []) if isinstance(x, str)][:30]
+                fh["peers_ts"][s] = self.host.now()
+                n += 1
+                self.labels["done"] = n
+                if n % 50 == 0:
+                    await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
+        except asyncio.CancelledError:
+            raise
+        except LB.Refused as e:
+            self._err("labels (Finnhub)", e)
+            self.labels["state"] = "refused"
+            self._labels_after = self.host.now() + 24 * 3600.0
+        except Exception as e:  # noqa: BLE001 - the network, a 429: again in an hour (kept what came)
+            if isinstance(e, LB.Limited):
+                self.fh_budget.note_429(None)
+            self._err("labels (Finnhub)", e)
+            self.labels["state"] = "waiting"
+            self._labels_after = self.host.now() + LABELS_RETRY_S
+        overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")
+        labelled = self._labelled(overrides)
+        sample = LB.loo_sample([s for s in self.symbols if labelled.get(s)],
+                               {s: (self.info.get(s) or {}).get("adv20") or 0.0 for s in self.symbols})
+        fh["loo"] = {str(k): v for k, v in LB.loo_scores(sample, fh["peers"], labelled).items()}
+        fh["scored_ts"] = self.host.now()
+        await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
+        self.finnhub = fh
+        if self.labels["state"] == "running":
+            self.labels["state"] = "done"
+        self.tree = None                                    # (re-grouped with the labels and the cap weights)
+        self._kick()
+
     # ── the pinned last session ──────────────────────────────────────────────────────────────────
     def _past_date(self, now: float) -> dt.date | None:
         """The trade date the regular session's windows show when it is not the book's: before today's open, the
@@ -956,6 +1086,13 @@ class UsMarketService:
         fz = r.get("flow_z")
         r["direction"] = None if fz is None else ("inflow" if fz >= 0.5 else "outflow" if fz <= -0.5 else "neutral")
         r["approx_members"] = sum(1 for i in self.tree.members[g] if (self.cls.get(self.symbols[i]) or {}).get("approx"))
+        if self.cap_real:
+            tot = sum(self.weights[i] for i in self.tree.members[g])
+            real = sum(self.weights[i] for i in self.tree.members[g] if self.cap_real[i])
+            r["cap_coverage"] = (real / tot) if tot > 0 else None
+            r["weights"] = "cap" if (tot > 0 and real / tot >= LB.CAP_COVERAGE) else "cap and dollars traded"
+        else:
+            r["weights"], r["cap_coverage"] = "dollars traded", None
         r["status"] = ("final" if w.pinned else "live_estimate" if r["est_usd"] > 0 else "confirmed")
         return r
 
@@ -1144,7 +1281,8 @@ class UsMarketService:
                "freshness": self.freshness(), "warmup": self._warmup(tbl),
                "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of"),
                             "unclassified_share": (0.0 if T.UNCLASSIFIED not in self.tree.index
-                                                   else (ug / mg) if mg else None)},
+                                                   else (ug / mg) if mg else None),
+                            "approx_share": (self._approx_gross(w, lane, rd) / mg) if mg else None},
                "market": {k: mkt.get(k) for k in ("gross_usd", "net_usd", "phi", "flow_z", "rvol", "ret_pct", "z",
                                                    "breadth", "est_share", "members", "traded", "baseline_sessions")},
                "parent_group": {k: pg.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",
@@ -1155,7 +1293,7 @@ class UsMarketService:
                ("stocks" if level == "stock" else "groups"): rows,
                "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
                           "live": "IEX 1-min bars ÷ each stock's learned IEX share; the newest 16-21 min only"},
-               "notices": NOTICES}
+               "notices": self.notices()}
         self._frames[key] = out
         while len(self._frames) > 64:
             self._frames.popitem(last=False)
@@ -1172,7 +1310,7 @@ class UsMarketService:
         r = grp(g)
         r["children"] = [grp(c) for c in self.tree.children[g]]
         return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
-                "lane": lane, "window": self._window_out(w, now), "group": r, "notices": NOTICES}
+                "lane": lane, "window": self._window_out(w, now), "group": r, "notices": self.notices()}
 
     def stock(self, sym: str, tf: str = "today", session: str = "reg", lane: str | None = None) -> dict:
         lane = lane or self.s["api_default_lane"]
@@ -1183,7 +1321,7 @@ class UsMarketService:
         w = self._window(tf, session, now)
         return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
                 "lane": lane, "window": self._window_out(w, now), "stock": self._reader(w, lane).stock(i),
-                "notices": NOTICES}
+                "notices": self.notices()}
 
     def movers(self, tf: str = "today", by: str = "flow_z", level: str = "stock", n: int = 10, session: str = "reg",
                lane: str | None = None) -> dict:
@@ -1194,7 +1332,7 @@ class UsMarketService:
                        if r.get(key) is not None and r.get("gross_usd")), key=lambda r: r[key])
         return {"schema": CONTRACT_ID, "gen": snap["gen"], "generated_at": snap["generated_at"], "tf": tf,
                 "level": level, "by": by, "session": session, "lane": snap["lane"], "window": snap["window"],
-                "top": have[::-1][:n], "bottom": have[:n], "notices": NOTICES}
+                "top": have[::-1][:n], "bottom": have[:n], "notices": self.notices()}
 
     def taxonomy_view(self, depth: int = 4) -> dict:
         t = self.tree
@@ -1203,7 +1341,7 @@ class UsMarketService:
                    "parent": None if t.parent[g] is None else t.ids[t.parent[g]], "members": len(t.members[g])}
                   for g in range(len(t)) if t.level[g] in lv]
         return {"schema": CONTRACT_ID, "taxonomy": {"id": "gics-wikipedia", "as_of": (self.taxonomy or {}).get("as_of")},
-                "groups": groups, "notices": NOTICES}
+                "groups": groups, "notices": self.notices()}
 
     def freshness(self) -> dict:
         bk = self.book
@@ -1216,6 +1354,8 @@ class UsMarketService:
 
     def status(self) -> dict:
         return {"schema": CONTRACT_ID, "state": self.state, "detail": self.detail, "active": self.active,
+                "labels": {**self.labels, "gate": (self.finnhub or {}).get("loo"),
+                           "approx_stocks": sum(1 for c in self.cls.values() if c.get("approx"))},
                 "enabled": True, "universe": {"stocks": len(self.symbols), "as_of": (self.universe or {}).get("as_of"),
                                               "candidates": (self.universe or {}).get("candidates")},
                 "taxonomy": {"as_of": (self.taxonomy or {}).get("as_of"), "quality": (self.taxonomy or {}).get("quality")},
