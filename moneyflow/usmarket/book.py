@@ -29,11 +29,12 @@ class TodayBook:
         """`sums=False`: no group sums (a history session built only to be written to its day file)."""
         self.date, self.tree, self.n = trade_date, tree, n
         K = bvc.DAY_BUCKETS
-        self.o = [array("d", [NAN]) * n for _ in range(K)]
-        self.c = [array("d", [NAN]) * n for _ in range(K)]
-        self.gross = [array("d", [0.0]) * n for _ in range(K)]
-        self.net = [array("d", [0.0]) * n for _ in range(K)]
-        self.sig = [array("d", [0.0]) * n for _ in range(K)]        # the sigma5 each bucket's net was measured by
+        # (float32, as the day files keep them: half the memory of doubles; the group sums stay doubles)
+        self.o = [array("f", [NAN]) * n for _ in range(K)]
+        self.c = [array("f", [NAN]) * n for _ in range(K)]
+        self.gross = [array("f", [0.0]) * n for _ in range(K)]
+        self.net = [array("f", [0.0]) * n for _ in range(K)]
+        self.sig = [array("f", [0.0]) * n for _ in range(K)]        # the sigma5 each bucket's net was measured by
         self.state = [bytearray(n) for _ in range(K)]
         self.groups = [Sums(tree, FIELDS) for _ in range(K)] if sums else None    # per-bucket group sums
         self.auction_k = bvc.regular_close_k(trade_date)
@@ -122,6 +123,7 @@ class TodayBook:
             r = bvc.bucket_return(o, c, prev_c, prev_k, k, True) if (o == o and c == c) else 0.0
             net = bvc.net_flow(dollars, r, sigma5, auction)
         self.gross[k][i], self.net[k][i], self.state[k][i] = dollars, net, state
+        dollars, net = self.gross[k][i], self.net[k][i]             # (as stored: the sums move by the same)
         if self.groups is not None:
             est0 = g0 if st0 == EST else 0.0
             est1 = dollars if state == EST else 0.0

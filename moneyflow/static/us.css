@@ -4,9 +4,6 @@
                                                        stayed over the treemap, dimming it and taking its clicks) */
 .usview .titlebar { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; padding-top: 12px; }
 .usview .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.views { display: inline-flex; border: 1px solid var(--line2); border-radius: 6px; overflow: hidden; }
-.views button { background: transparent; color: var(--muted); border: 0; padding: 6px 10px; font: 600 11px var(--wide); letter-spacing: .06em; cursor: pointer; }
-.views button[aria-selected="true"] { background: var(--panel); color: var(--text); }
 .usview .tfs button[aria-selected="true"] { background: linear-gradient(#f1f4f7, #c9d0d8); color: #0a0d11; border-color: #fff; }
 :root[data-theme="light"] .usview .tfs button[aria-selected="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
 #usSess button:disabled { opacity: .35; cursor: not-allowed; }

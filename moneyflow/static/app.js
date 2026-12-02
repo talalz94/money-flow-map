@@ -56,8 +56,13 @@
   const statusBadge = (st, extra = "") => `<span class="badge b-${esc(st)}">${esc((st || "").replace("_", " ").toUpperCase())}${extra}</span>`;
 
   // ── data connection ─────────────────────────────────────────────────────────────────
-  let ws = null, wsDelay = 1000, pollTimer = null;
+  let ws = null, wsDelay = 1000, pollTimer = null, reconnectTimer = null;
   function connect() {
+    clearTimeout(reconnectTimer); reconnectTimer = null;
+    // (paused for the US tab: a retry a drop had scheduled before it opened the map's stream behind the tab, and
+    // coming back opened a second one beside it, every snapshot parsed and drawn twice from then on)
+    if (S.paused) return;
+    if (ws) { const w = ws; ws = null; w.onclose = null; try { w.close(); } catch { /* closed */ } }
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const tok = new URLSearchParams(location.search).get("token");
     try { ws = new WebSocket(`${proto}://${location.host}/ws?tf=all${tok ? "&token=" + encodeURIComponent(tok) : ""}`); }
@@ -66,15 +71,16 @@
     ws.onmessage = (ev) => { try { const t = performance.now(); const m = JSON.parse(ev.data); perf.parseMs += performance.now() - t; perf.msgs++;
       if (m.type === "snapshot") onData(m.data); } catch (e) { console.error(e); } };
     ws.onclose = () => {
+      if (S.paused) return;
       if (!/token/.test($("footConn").textContent))
         setConn(false, wsDelay < 8000 ? "stream lost, retrying"
           : "not connected: the service may have stopped" + (S.idleS ? ` (it stops by itself ${Math.round(S.idleS / 60)} min after the last viewer leaves)` : "")
             + ". Start it again with start.bat.");
-      startPolling(); setTimeout(connect, wsDelay); wsDelay = Math.min(30000, wsDelay * 2);
+      startPolling(); reconnectTimer = setTimeout(connect, wsDelay); wsDelay = Math.min(30000, wsDelay * 2);
     };
     ws.onerror = () => { try { ws.close(); } catch { /* ignore */ } };
   }
-  function startPolling() { if (pollTimer) return; pollTimer = setInterval(poll, 5000); poll(); }
+  function startPolling() { if (pollTimer || S.paused) return; pollTimer = setInterval(poll, 5000); poll(); }
   function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
   async function poll() {
     try { const tok = new URLSearchParams(location.search).get("token");
@@ -669,17 +675,30 @@
 
   // ── the US stocks view (its own tab, when the service has it on): loaded on its first visit; the map's
   // stream and animation pause while it shows and resume when the map is back ──────────────────────────
+  // the shared news wire while the map's stream is paused: its headlines every 60 s (the stream was its only source)
+  let newsTimer = null;
+  async function pollNews() {
+    try {
+      const tok = new URLSearchParams(location.search).get("token");
+      const r = await fetch("/api/news?limit=25" + (tok ? "&token=" + encodeURIComponent(tok) : ""), { cache: "no-store" });
+      const news = r.ok ? await r.json() : null;
+      if (!S.paused || !S.data || !Array.isArray(news)) return;
+      S.data = { ...S.data, news, generated_ts: nowServer() };
+      renderWire();
+    } catch { /* the service is not answering: the US view's footer says so */ }
+  }
   function mapStop() {
     if (S.paused) return;
-    S.paused = true; stopPolling();
+    S.paused = true; stopPolling(); clearTimeout(reconnectTimer); reconnectTimer = null;
     if (ws) { const w = ws; ws = null; w.onclose = null; try { w.close(); } catch { /* closed */ } }
+    clearInterval(newsTimer); newsTimer = setInterval(pollNews, 60000); pollNews();
   }
   function mapStart() {
     if (!S.paused) return;
-    S.paused = false; connect(); window.dispatchEvent(new Event("resize"));
+    S.paused = false; clearInterval(newsTimer); newsTimer = null; connect(); window.dispatchEvent(new Event("resize"));
     if (S.motion) requestAnimationFrame(loop);
   }
-  window.MF = { map: { start: mapStart, stop: mapStop }, util: { esc, fmtUsd, fmtPct, fmtZ, fmtAge, cls, store } };
+  window.MF = { map: { start: mapStart, stop: mapStop }, util: { esc, fmtUsd, fmtPct, fmtZ, fmtAge, cls, store, setConn } };
   const usTok = new URLSearchParams(location.search).get("token");
   let usLoading = null;
   function loadUs() {
@@ -700,7 +719,9 @@
   document.querySelectorAll("#viewSwitch [data-view]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view === "us" ? "#/us" : "#/map"; }));
   window.addEventListener("hashchange", route);
   fetch("/api/v1/us" + (usTok ? "?token=" + encodeURIComponent(usTok) : ""), { cache: "no-store" })
-    .then((r) => { if (r.ok) { $("viewSwitch").hidden = false; $("usCard").hidden = false; usCard(); if (location.hash.startsWith("#/us")) route(); } }).catch(() => { /* off */ });
+    .then((r) => { if (r.ok) { $("viewSwitch").hidden = false; $("usCard").hidden = false; usCard();
+      window.dispatchEvent(new Event("resize"));   // (the titlebar grew: the map laid out before it, stretched)
+      if (location.hash.startsWith("#/us")) route(); } }).catch(() => { /* off */ });
 
   connect();
   if (S.motion) requestAnimationFrame(loop);

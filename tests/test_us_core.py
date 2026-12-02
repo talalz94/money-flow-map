@@ -419,11 +419,13 @@ def test_rotation_steps_from_the_book():
     sa, sb = t.index["us:sub:10101010"], t.index["us:sub:10101020"]
     prev = [100.0, 50.0, 20.0]
     s = rotation.book_steps(bk, t, [1.0, 1.0, 1.0], prev, [sa, sb], 0, 66, 72, 1)
-    assert s[sa][0] == pytest.approx(0.001) and s[sb][1] == pytest.approx(-0.001) and s[0][0] == pytest.approx(0.0, abs=1e-9)
+    # (the book keeps float32 prices, as its day files do: a step to about 1e-7 of the price)
+    assert s[sa][0] == pytest.approx(0.001, rel=1e-4) and s[sb][1] == pytest.approx(-0.001, rel=1e-4)
+    assert s[0][0] == pytest.approx(0.0, abs=1e-6)
     x = rotation.excess(s, [sa, sb], 0)
     assert len(x[sa]) == 6 and x[sa][3] == pytest.approx(0.001, abs=1e-6)
     whole = rotation.book_steps(bk, t, [1.0, 1.0, 1.0], prev, [sa], 0, 66, 72, 0)
-    assert whole[sa] == {0: pytest.approx(1.001 ** 6 - 1)}
+    assert whole[sa] == {0: pytest.approx(1.001 ** 6 - 1, rel=1e-4)}
 
 
 # ── approximate labels and cap weights (Finnhub) ─────────────────────────────────────────────────
@@ -655,3 +657,44 @@ def test_a_transient_failure_is_asked_again_anything_else_at_once():
             await LB.retrying(calls(asyncio.TimeoutError(), asyncio.TimeoutError(), asyncio.TimeoutError()), acquire, sleep)
         assert len(waited) == 2
     asyncio.run(go())
+
+
+
+# ── round 23: compact bars and tables ─────────────────────────────────────────────────────────────────
+def test_bars_are_kept_compact_once_each_oldest_first():
+    """A job's bars in parallel arrays (a catch-up's 288,000 bars as dicts peaked at hundreds of MB): read as the
+    answer's dicts were (bar["c"], .get), oldest first, a bar asked twice kept once (the newest answer's), sliced."""
+    from moneyflow.usmarket.sources.alpaca import Bars
+    b = Bars()
+    for t, c in (("2026-12-08T14:35:00Z", 2.0), ("2026-12-08T14:30:00Z", 1.0), ("2026-12-08T14:35:00Z", 2.5),
+                 ("2026-12-08T14:40:00Z", -1.0)):                        # (a price <= 0: dropped, as before)
+        b.add({"t": t, "o": c, "h": c, "l": c, "c": c, "v": 10, "vw": c, "n": 3})
+    b = b.finish()
+    assert len(b) == 2 and [x["t"] for x in b] == ["2026-12-08T14:30:00Z", "2026-12-08T14:35:00Z"]
+    assert b[-1]["c"] == 2.5 and b[0].get("n") == 3 and b[0].get("zz", 7) == 7 and [x["c"] for x in b[-1:]] == [2.5]
+    with pytest.raises(KeyError):
+        b[0]["zz"]
+
+
+def test_a_session_aggregated_compact_reads_as_before():
+    """The groups in contiguous float32 blocks, the stocks' rows over the regular session only (their reads'),
+    previous closes and nets by symbol: cum_g[g][k], stock_cum.get(s)[k] and stock_px.get(s)[k] as before."""
+    from array import array
+    from moneyflow.usmarket import tables
+    NAN = float("nan")
+    t = T.Tree(NAMES, ["10101010", "10101010"])
+    K, d = 192, dt.date(2026, 12, 7)
+    cols = {"close": [array("f", [NAN, NAN]) for _ in range(K)], "gross": [array("f", [0.0, 0.0]) for _ in range(K)],
+            "net": [array("f", [0.0, 0.0]) for _ in range(K)]}
+    for k in range(60, 150):                                             # pre-market, the session, post-market
+        cols["close"][k][0], cols["gross"][k][0], cols["net"][k][0] = 10.0 + 0.01 * k, 1e5, 2e4
+    head = {"date": d.isoformat(), "buckets": K, "symbols": ["AA", "BB"], "ext": True}
+    a = tables.aggregate(head, cols, t, {"AA": 0, "BB": 1}, [1.0, 1.0], {"AA": 10.0, "BB": 5.0})
+    g = t.index["us:sub:10101010"]
+    assert len(a.cum_g) == len(t) and len(a.cum_g[g]) == K + 1 and a.cum_g[g][K] == pytest.approx(90 * 1e5)
+    cg, px = a.stock_cum.get("AA"), a.stock_px.get("AA")
+    assert cg[67] - cg[66] == pytest.approx(1e5) and cg[a.close_k + 1] - cg[66] == pytest.approx(79 * 1e5)
+    assert px[65] == 10.0 and px[66] == pytest.approx(10.66) and px[a.close_k] == pytest.approx(10.0 + 0.01 * a.close_k)
+    assert a.stock_net["AA"] == pytest.approx(79 * 2e4) and a.stock_prev.get("BB") == 5.0 and "CC" not in a.stock_prev
+    assert a.stock_cum.get("CC") is None and sorted(a.stock_prev.values()) == [5.0, 10.0]
+    assert a.idx[g][66] == pytest.approx((10.66 / 10.0 + 1.0) / 2, rel=1e-6)   # (BB unchanged: its close carried)

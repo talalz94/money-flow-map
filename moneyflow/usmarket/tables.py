@@ -31,18 +31,123 @@ MIN_RVOL_DAYS, MIN_Z_DAYS = 3, 8
 MIN_SPAN_DAYS, MIN_RVOL_BLOCKS, MIN_DAILY_YEAR = 14, 3, 30
 
 
+class Rows:
+    """Rows of equal width in one contiguous float32 block: rows[g] is a memoryview of row g (indexed as an array)."""
+    __slots__ = ("_mv", "_w", "_n")
+
+    def __init__(self, block: array, width: int):
+        self._mv, self._w, self._n = memoryview(block), width, (len(block) // width if width else 0)
+
+    def __getitem__(self, g: int):
+        if not 0 <= g < self._n:
+            raise IndexError(g)
+        return self._mv[g * self._w:(g + 1) * self._w]
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __iter__(self):
+        for g in range(self._n):
+            yield self[g]
+
+
+class Row:
+    """A stock's row over buckets [lo, lo + len): indexed by the absolute bucket (before lo: `before`, its value
+    there: 0 for a cumulative row, the previous close for a carried price; after it: its last value, carried)."""
+    __slots__ = ("_mv", "_lo", "_before")
+
+    def __init__(self, mv, lo: int, before: float):
+        self._mv, self._lo, self._before = mv, lo, before
+
+    def __getitem__(self, k: int) -> float:
+        j = k - self._lo
+        if j < 0:
+            return self._before
+        n = len(self._mv)
+        if j >= n:
+            return self._mv[n - 1] if n else self._before
+        return self._mv[j]
+
+    def __len__(self) -> int:
+        return self._lo + len(self._mv)
+
+
+class StockRows:
+    """symbol -> its Row (None for a stock not in the session's file): the rows in one contiguous float32 block,
+    by the tree's stock index."""
+    __slots__ = ("_ix", "_rows", "_have", "_lo", "_before")
+
+    def __init__(self, ix: dict, block: array, width: int, have: bytearray, lo: int, before=None):
+        self._ix, self._rows, self._have, self._lo, self._before = ix, Rows(block, width), have, lo, before
+
+    def get(self, sym: str, default=None):
+        j = self._ix.get(sym)
+        if j is None or not self._have[j]:
+            return default
+        b = self._before[j] if self._before is not None else 0.0
+        return Row(self._rows[j], self._lo, b)
+
+    def __contains__(self, sym: str) -> bool:
+        j = self._ix.get(sym)
+        return j is not None and bool(self._have[j])
+
+    def __bool__(self) -> bool:
+        return any(self._have)
+
+
+class StockVals:
+    """symbol -> a stock's value in the session (its previous close, its regular net): an array by the tree's stock
+    index, a dict's reads (get, [], in, values, items, len)."""
+    __slots__ = ("_ix", "_a", "_have")
+
+    def __init__(self, ix: dict, a: array, have: bytearray):
+        self._ix, self._a, self._have = ix, a, have
+
+    def get(self, sym: str, default=None):
+        j = self._ix.get(sym)
+        return self._a[j] if (j is not None and self._have[j]) else default
+
+    def __getitem__(self, sym: str) -> float:
+        j = self._ix.get(sym)
+        if j is None or not self._have[j]:
+            raise KeyError(sym)
+        return self._a[j]
+
+    def __contains__(self, sym: str) -> bool:
+        j = self._ix.get(sym)
+        return j is not None and bool(self._have[j])
+
+    def __len__(self) -> int:
+        return sum(self._have)
+
+    def __bool__(self) -> bool:
+        return any(self._have)
+
+    def items(self):
+        for s, j in self._ix.items():
+            if self._have[j]:
+                yield s, self._a[j]
+
+    def values(self):
+        for _, v in self.items():
+            yield v
+
+
 @dataclass
 class DayAgg:
-    """One past session aggregated on the current tree."""
+    """One past session aggregated on the current tree, compact: the groups in contiguous float32 blocks (cum_g[g],
+    cum_n[g]: K+1 cumulative dollars and net; idx[g]: K index values of the regular session), each stock's rows over
+    its regular session only (stock_cum: cumulative dollars, stock_px: its carried regular closes, the previous
+    close before 09:30), its previous close and regular net by symbol."""
     date: object
     close_k: int                                    # the regular close bucket (the auction bucket)
-    cum_g: list = field(default_factory=list)       # [g] -> array('d') of K+1 cumulative dollars
-    cum_n: list = field(default_factory=list)       # [g] -> array('d') of K+1 cumulative net
-    idx: list = field(default_factory=list)         # [g] -> array('d') of K index values (regular session)
-    stock_cum: dict = field(default_factory=dict)   # symbol -> array('d') of K+1 cumulative dollars (hourly use)
-    stock_px: dict = field(default_factory=dict)    # symbol -> array('d') of K carried regular closes
-    stock_prev: dict = field(default_factory=dict)  # symbol -> the previous session's regular close
-    stock_net: dict = field(default_factory=dict)   # symbol -> its regular session's net
+    cum_g: Rows = None
+    cum_n: Rows = None
+    idx: Rows = None
+    stock_cum: StockRows = None
+    stock_px: StockRows = None
+    stock_prev: StockVals = None
+    stock_net: StockVals = None
     ext: bool = False                               # it holds the pre- and post-market too
     late_k: int = 192                               # the late session's end bucket
 
@@ -54,65 +159,79 @@ def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], wei
     date = dt.date.fromisoformat(head["date"])
     K = head["buckets"]
     G = len(tree)
+    S = (max(sym_index.values()) + 1) if sym_index else 0
     close_k = bvc.regular_close_k(date)
+    lo = bvc.REG_OPEN_K
+    R = max(0, min(close_k + 1, K) - lo)            # the regular session's buckets (the auction's included)
     syms = head["symbols"]
     gross_b = [array("d", [0.0]) * G for _ in range(K)]
     net_b = [array("d", [0.0]) * G for _ in range(K)]
-    agg = DayAgg(date, close_k, ext=bool(head.get("ext")), late_k=bvc.late_end_k(date))
     num = [array("d", [0.0]) * G for _ in range(K)]
     den = array("d", [0.0]) * G
+    s_cum = array("f", [0.0]) * (S * (R + 1))       # each stock: cumulative regular dollars, from 09:30 (0 there)
+    s_px = array("f", [NAN]) * (S * R)              # ...and its carried regular close
+    s_prev, s_net = array("d", [NAN]) * S, array("d", [0.0]) * S
+    have = bytearray(S)
     priced = []
     for j, s in enumerate(syms):
         i = sym_index.get(s)
         if i is None:
             continue
+        have[i] = 1
         anc = tree.anc[i]
-        cg = array("f", [0.0]) * (K + 1)          # (float32: ~22 sessions x 1,500 stocks are kept)
-        px = array("f", [NAN]) * K
         last = prev_close.get(s, NAN)
+        s_prev[i] = last
         run = nreg = 0.0
+        base_c, base_p = i * (R + 1), i * R
         for k in range(K):
             g = cols["gross"][k][j]
             n = cols["net"][k][j]
             if g == g and g > 0:
-                run += g
                 for a in anc:
                     gross_b[k][a] += g
                     if n == n:
                         net_b[k][a] += n
-                if n == n and bvc.REG_OPEN_K <= k <= close_k:
-                    nreg += n
-            cg[k + 1] = run
-            c = cols["close"][k][j]
-            if bvc.REG_OPEN_K <= k <= close_k and c == c and c > 0:
-                last = c
-            px[k] = last
-        agg.stock_cum[s] = cg
-        agg.stock_px[s] = px
-        agg.stock_prev[s] = prev_close.get(s, NAN)
-        agg.stock_net[s] = nreg
+                if lo <= k <= close_k:
+                    run += g
+                    if n == n:
+                        nreg += n
+            if lo <= k < lo + R:
+                c = cols["close"][k][j]
+                if c == c and c > 0:
+                    last = c
+                s_cum[base_c + k - lo + 1] = run
+                s_px[base_p + k - lo] = last
+        s_net[i] = nreg
         p0 = prev_close.get(s)
         w = weights[i] if i < len(weights) else 0.0
         if p0 and p0 > 0 and w and w > 0:
-            priced.append((anc, w, p0, px))
+            priced.append((anc, w, p0, base_p))
             for a in anc:
                 den[a] += w
-    for anc, w, p0, px in priced:                    # the index: sum of w * P(k)/P(prev close), per group
+    for anc, w, p0, base_p in priced:               # the index: sum of w * P(k)/P(prev close), per group
         for k in range(K):
-            p = px[k]
-            r = (p / p0) if p == p else 1.0
+            if k < lo:
+                r = 1.0
+            else:
+                p = s_px[base_p + min(k, lo + R - 1) - lo] if R else NAN
+                r = (p / p0) if p == p else 1.0
             for a in anc:
                 num[k][a] += w * r
+    cg, cn, ix = array("f", [0.0]) * (G * (K + 1)), array("f", [0.0]) * (G * (K + 1)), array("f", [NAN]) * (G * K)
     for g in range(G):
-        cgs, cns = array("d", [0.0]) * (K + 1), array("d", [0.0]) * (K + 1)
         rg = rn = 0.0
+        b = g * (K + 1)
         for k in range(K):
             rg += gross_b[k][g]
             rn += net_b[k][g]
-            cgs[k + 1], cns[k + 1] = rg, rn
-        agg.cum_g.append(cgs)
-        agg.cum_n.append(cns)
-        agg.idx.append(array("d", [(num[k][g] / den[g]) if den[g] > 0 else NAN for k in range(K)]))
+            cg[b + k + 1], cn[b + k + 1] = rg, rn
+            if den[g] > 0:
+                ix[g * K + k] = num[k][g] / den[g]
+    agg = DayAgg(date, close_k, ext=bool(head.get("ext")), late_k=bvc.late_end_k(date))
+    agg.cum_g, agg.cum_n, agg.idx = Rows(cg, K + 1), Rows(cn, K + 1), Rows(ix, K)
+    agg.stock_cum = StockRows(sym_index, s_cum, R + 1, have, lo)
+    agg.stock_px = StockRows(sym_index, s_px, R, have, lo, before=s_prev)
+    agg.stock_prev, agg.stock_net = StockVals(sym_index, s_prev, have), StockVals(sym_index, s_net, have)
     return agg
 
 

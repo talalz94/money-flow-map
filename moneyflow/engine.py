@@ -2240,6 +2240,8 @@ class Engine:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+        if self.us is not None:             # (the US view's tasks beside its rounds, and its worker: no request of
+            await self.us.stop()            # its during the final save)
 
     async def stop(self, save: bool = True) -> None:
         """Stop the feeds, then save the history cache (unless `save` is False: done already). The save

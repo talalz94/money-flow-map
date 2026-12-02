@@ -69,7 +69,12 @@ button { font: inherit; color: inherit; }
 .titlebar { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin: 4px 2px 10px; flex-wrap: wrap; }
 h1 { margin: 0; font: 700 30px/1 var(--wide); letter-spacing: .2em; }
 .subtitle { margin-top: 8px; color: #b8c1cc; font: 600 12px/1 var(--wide); letter-spacing: .3em; }
-.controls { display: flex; gap: 10px; align-items: center; }
+.controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }   /* (phones: the view switch and the
+   theme button pushed the map's right column of nodes off the screen) */
+/* the view switch: styled from the first load (in us.css, it was two blank grey buttons until the US view loaded) */
+.views { display: inline-flex; border: 1px solid var(--line2); border-radius: 6px; overflow: hidden; }
+.views button { background: transparent; color: var(--muted); border: 0; padding: 6px 10px; font: 600 11px var(--wide); letter-spacing: .06em; cursor: pointer; }
+.views button[aria-selected="true"] { background: var(--panel); color: var(--text); }
 .tfs { display: flex; gap: 8px; }
 .tfs button, .ghost { background: #0b0f14; border: 1px solid var(--line2); border-radius: 8px; padding: 7px 16px; cursor: pointer;
   font: 700 12px/1 var(--wide); letter-spacing: .16em; color: #c6cdd6; }
@@ -152,6 +157,7 @@ h1 { margin: 0; font: 700 30px/1 var(--wide); letter-spacing: .2em; }
   .layout { padding: 10px 16px; } .tiles { grid-template-columns: 1fr; }
   .wire-label { padding: 0 10px; font-size: 10px; letter-spacing: .16em; }
   .tfs button, .ghost { padding: 7px 11px; }
+  .controls { gap: 6px; }
   /* phones: a tall map (nodes re-flow into two columns) with the legend underneath it */
   .mapwrap { height: auto; min-height: 0; }
   #map { height: min(175vw, 900px); }

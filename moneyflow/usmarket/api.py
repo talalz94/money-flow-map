@@ -30,7 +30,7 @@ import hashlib
 import io
 from pathlib import Path
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from .. import jsonutil
 from . import CONTRACT_ID
@@ -144,9 +144,15 @@ def build(service, topic: str, p: dict, q) -> dict:
 def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     stopping = asyncio.Event()
     sockets = {"n": 0}
+    open_socks: set = set()
 
     async def _stop(_app):
         stopping.set()
+        for s in list(open_socks):          # (left open, each US WebSocket held the stop ~45 s: the runner's wait)
+            try:
+                await s.close(code=WSCloseCode.GOING_AWAY, message=b"the service is stopping")
+            except Exception:  # noqa: BLE001 - closing anyway
+                pass
     app.on_shutdown.append(_stop)
 
     def unavailable() -> web.Response | None:
@@ -156,15 +162,16 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             return _err("us_market_unavailable", f"warming up: {service.detail}", 503, retry_after=10)
         return None
 
-    def answer(request, obj, p: dict | None = None, rows_key: str | None = None) -> web.Response:
-        p = p or {}
-        tag = '"' + hashlib.sha1(f"{service.gen}|{request.path_qs}".encode()).hexdigest()[:16] + '"'
-        if request.headers.get("If-None-Match") == tag:
-            return web.Response(status=304, headers={"ETag": tag})
+    def render(inm, path_qs: str, make, p: dict, rows_key: str | None):
+        """(status, text, content type, ETag): the read and its body, built in the view's worker."""
+        obj = make(p)
+        tag = '"' + hashlib.sha1(f"{service.gen}|{path_qs}".encode()).hexdigest()[:16] + '"'
+        if inm == tag:
+            return 304, None, None, tag
         obj = trim(obj, p.get("fields"))
         if p.get("format") == "csv" and rows_key:
-            return web.Response(text=to_csv(obj.get(rows_key) or []), content_type="text/csv", headers={"ETag": tag})
-        return web.Response(text=_body(obj), content_type="application/json", headers={"ETag": tag})
+            return 200, to_csv(obj.get(rows_key) or []), "text/csv", tag
+        return 200, _body(obj), "application/json", tag
 
     async def serve(request, make, rows_key=None, use=True):
         try:
@@ -175,15 +182,20 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             service.activate(p.get("lane"))
         if (r := unavailable()) is not None:
             return r
-        try:
-            obj = make(p)
+        try:                                # (the read and its JSON in the view's worker: off the map's event loop)
+            st, text, ctype, tag = await service.off(render, request.headers.get("If-None-Match"), request.path_qs,
+                                                     make, p, rows_key)
+            if st == 304:
+                return web.Response(status=304, headers={"ETag": tag})
+            return web.Response(text=text, content_type=ctype, headers={"ETag": tag})
         except BadParam as e:
             return _err("bad_param", str(e), 400)
         except KeyError as e:
             return _err("not_found", f"unknown id {e.args[0]!r}", 404)
         except NotReady as e:
             return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
-        return answer(request, obj, p, rows_key)
+        except RuntimeError:                # (the worker let go: the service is stopping)
+            return _err("us_market_unavailable", "the service is stopping", 503, retry_after=10)
 
     async def index(request):
         return web.Response(text=_body({
@@ -255,7 +267,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         if (r := unavailable()) is not None:
             return r
         try:
-            rows = service.export(date)
+            rows = await service.off(service.export, date)
         except KeyError:
             return _err("not_found", f"no session {date!r} in history (it holds the last sessions)", 404)
         fmt = p.get("format", "json")
@@ -277,6 +289,10 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                 raise BadParam("topic=group needs an id")
         except BadParam as e:
             return _err("bad_param", str(e), 400)
+        gid = request.query.get("parent") if topic == "snapshot" else request.query.get("id") if topic == "group" else None
+        if gid and service.knows(gid) is False:
+            # (a 200 stream that ended without a word: the browser asked again every few seconds, forever)
+            return _err("not_found", f"unknown id {gid!r}", 404)
         service.activate(p.get("lane"))
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store",
                                            "X-Accel-Buffering": "no"})
@@ -297,11 +313,16 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                         why = f"warming up: {service.detail}"
                     else:
                         try:
-                            data = trim(build(service, topic, p, request.query), p.get("fields"))
+                            data = await service.off(lambda: _body(trim(build(service, topic, p, request.query),
+                                                                          p.get("fields"))))
                         except NotReady as e:
                             why = f"warming up: {e}"     # (its data follow once they are in)
+                        except KeyError as e:            # (its group gone, a regrouping: said, then the end)
+                            body = _body({"code": "not_found", "message": f"unknown id {e.args[0]!r}"})
+                            await resp.write(f"event: error\ndata: {body}\n\n".encode())
+                            break
                 if data is not None:
-                    await resp.write(f"event: {topic}\ndata: {_body(data)}\n\n".encode())
+                    await resp.write(f"event: {topic}\ndata: {data}\n\n".encode())
                     sent_gen, last_send, last_beat, sent_why = service.gen, t, t, None
                 elif why is not None and why != sent_why:
                     body = _body({"code": "us_market_unavailable", "message": why})
@@ -326,6 +347,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         sock = web.WebSocketResponse(heartbeat=30.0, max_msg_size=WS_MAX_IN)
         await sock.prepare(request)
         sockets["n"] += 1
+        open_socks.add(sock)
         idle.stream_opened()
         service.activate()
         subs: dict[str, dict] = {}
@@ -335,6 +357,14 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             await asyncio.wait_for(sock.send_str(_body(obj)), timeout=WS_SEND_S)
 
         async def pump():
+            try:
+                await _pump()
+            except (asyncio.TimeoutError, ConnectionResetError, RuntimeError):
+                # a send stalled (the client not reading) or the worker let go: closed, so a client reconnects (the
+                # pushes had ended with the socket left open, on heartbeats, as a viewer)
+                await sock.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"a send stalled: reconnect")
+
+        async def _pump():
             while not sock.closed and not stopping.is_set():
                 if any(s["p"].get("lane") == "live" for s in subs.values()):
                     service.activate("live")
@@ -345,7 +375,8 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                     try:
                         if not service.ready():
                             raise NotReady(service.detail)
-                        data = trim(build(service, s["topic"], s["p"], s["q"]), s["p"].get("fields"))
+                        data = await service.off(trim, await service.off(build, service, s["topic"], s["p"], s["q"]),
+                                                 s["p"].get("fields"))
                     except NotReady as e:
                         why = f"warming up: {e}"
                     except (KeyError, BadParam) as e:
@@ -394,7 +425,8 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                                                                           "message": f"at most {WS_MAX_SUBS} a socket"}})
                     else:
                         try:
-                            q = {k: str(v) for k, v in m.items() if k not in ("op",) and v is not None}
+                            q = {k: (",".join(str(x) for x in v) if isinstance(v, list) else str(v))
+                                 for k, v in m.items() if k not in ("op",) and v is not None}   # (fields: a list)
                             p = params_from(q)
                             topic = p.get("topic", "snapshot")
                             if topic == "group":
@@ -414,6 +446,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             if task is not None:
                 task.cancel()
             sockets["n"] -= 1
+            open_socks.discard(sock)
             idle.stream_closed()
         return sock
 

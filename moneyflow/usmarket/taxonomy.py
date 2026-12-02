@@ -144,8 +144,8 @@ def names(taxonomy: dict | None) -> dict[str, str]:
     return out
 
 
-async def fetch(session, previous: dict | None, user_agent: str = "moneyflow/1.0") -> tuple[dict, dict]:
-    """The four pages' HTML, fetching again only those whose revision changed. ({key: html}, {key: revid})."""
+async def revisions(session, user_agent: str = "moneyflow/1.0") -> dict:
+    """{key: revid}: the four pages' current revisions (one small request)."""
     import aiohttp
     hdr = {"User-Agent": user_agent}
     q = {"action": "query", "prop": "revisions", "titles": "|".join(PAGES.values()), "rvprop": "ids",
@@ -153,10 +153,18 @@ async def fetch(session, previous: dict | None, user_agent: str = "moneyflow/1.0
     async with session.get(API, params=q, headers=hdr, timeout=aiohttp.ClientTimeout(total=30)) as r:
         r.raise_for_status()
         j = await r.json(content_type=None)
-    revids = {}
     by_title = {p.get("title"): (p.get("revisions") or [{}])[0].get("revid") for p in (j.get("query") or {}).get("pages", [])}
-    for key, title in PAGES.items():
-        revids[key] = by_title.get(title)
+    return {key: by_title.get(title) for key, title in PAGES.items()}
+
+
+async def fetch(session, previous: dict | None, user_agent: str = "moneyflow/1.0",
+                revids: dict | None = None) -> tuple[dict, dict]:
+    """The four pages' HTML, fetching again only those whose revision changed (`previous` with its `_html`). ({key:
+    html}, {key: revid}). `revids`: the revisions asked just before (revisions()), else asked here."""
+    import aiohttp
+    hdr = {"User-Agent": user_agent}
+    if revids is None:
+        revids = await revisions(session, user_agent)
     old_html = (previous or {}).get("_html") or {}
     old_rev = (previous or {}).get("revids") or {}
     html = {}

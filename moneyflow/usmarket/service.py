@@ -18,7 +18,9 @@ Reads build their payload lazily per generation (`gen` changes with the data), c
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import datetime as dt
+import functools
 import logging
 import math
 import statistics
@@ -158,6 +160,9 @@ class UsMarketService:
 
     def __init__(self, host, cfg: dict):
         self.host = host
+        # the view's own worker: all its CPU work (reads, the lanes' updates, the tables) runs there, one job at a
+        # time, off the map's event loop (its 1 s tick, its streams): on it, a read held the loop 0.3-1.7 s
+        self._cpu = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="us-view")
         self.s = uscfg.settings(cfg)
         self.base = store.us_dir(host.data_dir)
         self.budget = Budget(per_min=self.s["alpaca_max_per_min"])
@@ -228,6 +233,20 @@ class UsMarketService:
         self._hook_state: dict = {"rotation": None, "extreme": set(), "summary": None, "day": None}
 
     # ── availability and activation ──────────────────────────────────────────────────────────────
+    async def off(self, fn, *a, **k):
+        """`fn(*a, **k)` in the view's worker thread (one job at a time: what the reads use is swapped there too)."""
+        return await asyncio.get_running_loop().run_in_executor(self._cpu, functools.partial(fn, *a, **k))
+
+    async def stop(self) -> None:
+        """With the map's stop: the tasks beside the rounds (history, the labels, SEC) cancelled and the worker let
+        go (a job under way finishes, nothing new starts): no request of the view during the final save."""
+        self.active = False
+        tasks = [t for t in (self._backfill_task, self._labels_task, self._sec_task) if t is not None and not t.done()]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._cpu.shutdown(wait=False, cancel_futures=True)
+
     def available(self) -> tuple[bool, str]:
         if not self.host.keys.has("ALPACA_KEY_ID", "ALPACA_SECRET"):
             return False, "the US view needs the Alpaca keys"
@@ -346,7 +365,7 @@ class UsMarketService:
                 self.state = "ready"
                 self.bump()
             self.detail = self._detail()
-            self._webhook_events(now)
+            await self._webhook_events(now)
             return False
         except A.AuthRefused as e:
             self._refused(e)
@@ -438,19 +457,27 @@ class UsMarketService:
         self.detail = "fetching the classification (Wikipedia)"
         ua = self.user_agent()
         try:
-            html, revids = await tx.fetch(self.host.session, None, ua)
-            built = tx.build(html, self.taxonomy)
-            built.update(fetched_ts=now, as_of=_iso(now)[:10], revids=revids, tried_ts=now)
-            self.taxonomy = built
+            old = self.taxonomy or {}
+            revids = await tx.revisions(self.host.session, ua)
+            if old.get("fetched_ts") and old.get("revids") == revids and all(revids.values()):
+                # (no page changed: nothing to download or build again; a rejected one waits for a new revision)
+                self.taxonomy = {**old, "fetched_ts": now if not old.get("review") else old["fetched_ts"],
+                                 "tried_ts": now, "checked_ts": now}
+            else:
+                html, revids = await tx.fetch(self.host.session, None, ua, revids)
+                built = await self.off(tx.build, html, self.taxonomy)
+                built.update(fetched_ts=now, as_of=_iso(now)[:10], revids=revids, tried_ts=now)
+                self.taxonomy = built
         except tx.Invalid as e:
             self._err("taxonomy (the last good one is kept)", e)
-            self.taxonomy = {**(self.taxonomy or {}), "tried_ts": now, "review": True}
+            self.taxonomy = {**(self.taxonomy or {}), "tried_ts": now, "review": True, "revids": revids,
+                             "review_reason": str(e)[:200]}
         except Exception as e:  # noqa: BLE001 - the network, a refusal: tried again later (stocks Unclassified meanwhile)
             hint = (" (Wikimedia asks for a contact in the User-Agent: [us_market] contact in moneyflow.local.toml)"
                     if "403" in str(e) and not (self.s.get("contact") or "").strip() else "")
             self._err("taxonomy" + hint, e)
             self.taxonomy = {**(self.taxonomy or {}), "tried_ts": now}
-        await asyncio.to_thread(store.write_json, self.base / "taxonomy.json", self.taxonomy)
+        await self.off(store.write_json, self.base / "taxonomy.json", self.taxonomy)
         if self.taxonomy.get("fetched_ts") == now:
             self.tree = None                        # (re-grouped next round: the same stocks keep today's book)
 
@@ -472,19 +499,23 @@ class UsMarketService:
             daily, bad, failed = await A.bars(self.host.session, self.host.keys, syms, timeframe="1Day", feed="sip",
                                               start=_z(now - 45 * 86400), end=_z(end), adjustment="split",
                                               gate=self._bars("reference"), note=self.budget.note_headers)
-            ranked = U.dollar_volumes(daily)
-            sel = U.select(ranked, self.s["universe_size"], sp500, self.universe)
-            info = {}
-            names = {c["symbol"]: c for c in cands}
-            for s in sel["symbols"]:
-                r = ranked.get(s, {})
-                bars = daily.get(s) or []
-                rets = [math.log(b["c"] / a["c"]) for a, b in zip(bars, bars[1:]) if a["c"] > 0 and b["c"] > 0]
-                info[s] = {"name": (names.get(s) or {}).get("name", s), "exchange": (names.get(s) or {}).get("exchange"),
-                           "adv20": r.get("adv20", 0.0), "prev_close": r.get("prev_close"),
-                           "sigma_daily": stats.robust_rms(rets) if len(rets) >= 5 else None,
-                           "new": s in sel["new"]}
-            last = [clock.at(clock.parse_iso(bs[-1]["t"]), clock.NY).date() for bs in daily.values() if bs]
+            def rank():                     # (in the worker: ~5,000 symbols' daily bars)
+                ranked = U.dollar_volumes(daily)
+                sel = U.select(ranked, self.s["universe_size"], sp500, self.universe)
+                info = {}
+                names = {c["symbol"]: c for c in cands}
+                for s in sel["symbols"]:
+                    r = ranked.get(s, {})
+                    bars = daily.get(s) or []
+                    rets = [math.log(b["c"] / a["c"]) for a, b in zip(bars, bars[1:]) if a["c"] > 0 and b["c"] > 0]
+                    info[s] = {"name": (names.get(s) or {}).get("name", s), "exchange": (names.get(s) or {}).get("exchange"),
+                               "adv20": r.get("adv20", 0.0), "prev_close": r.get("prev_close"),
+                               "sigma_daily": stats.robust_rms(rets) if len(rets) >= 5 else None,
+                               "new": s in sel["new"]}
+                last = [clock.at(clock.parse_iso(bs[-1]["t"]), clock.NY).date() for bs in daily.values() if bs]
+                return sel, info, last
+            sel, info, last = await self.off(rank)
+            daily = None
             self.universe = {"ranked_ts": now, "as_of": _iso(now)[:10], "symbols": sel["symbols"],
                              "strikes": sel["strikes"], "info": info, "candidates": len(cands), "tried_ts": now,
                              "quarantined": bad, "prev_close_date": max(last).isoformat() if last else None}
@@ -494,7 +525,7 @@ class UsMarketService:
         except Exception as e:  # noqa: BLE001
             self._err("universe", e)
             self.universe = {**(self.universe or {}), "tried_ts": now}
-        await asyncio.to_thread(store.write_json, self.base / "universe.json", self.universe)
+        await self.off(store.write_json, self.base / "universe.json", self.universe)
 
     async def _setup(self) -> None:
         """The tree and each stock's row, from the universe and the taxonomy (and the overrides). The same stocks
@@ -503,25 +534,31 @@ class UsMarketService:
         symbols = list(u.get("symbols") or [])
         info = u.get("info") or {}
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")   # (the user's own)
-        cls = tx.classify(symbols, self.taxonomy, overrides, self._approx(symbols, overrides))
-        tree = T.Tree(tx.names(self.taxonomy), [cls[s]["code"] for s in symbols])
+
+        def classify():                     # (in the worker: the peers' votes over 1,500 stocks, the tree)
+            cls = tx.classify(symbols, self.taxonomy, overrides, self._approx(symbols, overrides))
+            return cls, T.Tree(tx.names(self.taxonomy), [cls[s]["code"] for s in symbols])
+        cls, tree = await self.off(classify)
         keep = self.book is not None and symbols == self.symbols
-        book = (await asyncio.to_thread(self.book.regroup, tree)) if keep else None
+        book = (await self.off(self.book.regroup, tree)) if keep else None
         self._stop_backfill()
-        n = len(symbols)
-        self.symbols, self.info, self.cls, self.tree = symbols, info, cls, tree
-        self.sym_index = {s: i for i, s in enumerate(symbols)}
-        self._tree_gen += 1
-        self.s5 = [((info.get(s) or {}).get("sigma_daily") or 0.02) / math.sqrt(78) for s in symbols]
-        if not keep:
-            self.prev_close = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
-            self.anchor_date = _date(u.get("prev_close_date"))
-            self.iex_a, self.iex_b = [0.0] * n, [0.0] * n
-            self._apply_priors(store.read_json(self.base / "iex_priors.json"))
-        self._weigh()
-        self.book = book
-        self.past, self._past_key = None, None
-        self.tables, self._tables_stale = None, True
+
+        def install():                      # (in the worker: a read sees the old tree or the new one, whole)
+            n = len(symbols)
+            self.symbols, self.info, self.cls, self.tree = symbols, info, cls, tree
+            self.sym_index = {s: i for i, s in enumerate(symbols)}
+            self._tree_gen += 1
+            self.s5 = [((info.get(s) or {}).get("sigma_daily") or 0.02) / math.sqrt(78) for s in symbols]
+            if not keep:
+                self.prev_close = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
+                self.anchor_date = _date(u.get("prev_close_date"))
+                self.iex_a, self.iex_b = [0.0] * n, [0.0] * n
+                self._apply_priors(store.read_json(self.base / "iex_priors.json"))
+            self._weigh()
+            self.book = book
+            self.past, self._past_key = None, None
+            self.tables, self._tables_stale = None, True
+        await self.off(install)
         self.bump()
 
     def _weigh(self) -> None:
@@ -574,18 +611,18 @@ class UsMarketService:
         except A.AuthRefused as e:      # (refused for this endpoint alone, a plan without it: once a trade date)
             meta["for"] = td.isoformat()
             self._err("splits", e)
-            await asyncio.to_thread(store.write_json, self.base / "splits.json", meta)
+            await self.off(store.write_json, self.base / "splits.json", meta)
             return True
         except Exception as e:  # noqa: BLE001 - again in 10 minutes (the last list stays meanwhile)
             self._err("splits", e)
-            await asyncio.to_thread(store.write_json, self.base / "splits.json", meta)
+            await self.off(store.write_json, self.base / "splits.json", meta)
             return True
         new = SP.Splits(rows)
         mine = set(self.sym_index)
         changed = any(new.by_sym.get(s) != self.splits.by_sym.get(s) for s in mine & (set(new.by_sym) | set(self.splits.by_sym)))
         meta.update({"rows": rows, "fetched_ts": now, "for": td.isoformat()})
         self.splits = new
-        await asyncio.to_thread(store.write_json, self.base / "splits.json", meta)
+        await self.off(store.write_json, self.base / "splits.json", meta)
         if changed:
             self._splits_gen += 1
             self._weigh()
@@ -617,20 +654,23 @@ class UsMarketService:
             # a missed close-out: written only when the confirmed lane covered the whole day (an unfinished one,
             # from a run that started late, would stand for the session: history fetches its regular session)
             if self.confirmed_k is not None and self.confirmed_k >= bvc.late_end_k(bk.date):
-                await asyncio.to_thread(self._write_day, bk, list(self.symbols))
-                await asyncio.to_thread(self.etf.write_day)
-        await asyncio.to_thread(self.etf.ensure_book, td)
+                await self.off(self._write_day, bk, list(self.symbols))
+                await self.off(self.etf.write_day)
+        await self.off(self.etf.ensure_book, td)
         new = B.TodayBook(td, self.tree, len(self.symbols))
         path = store.day_path(self.base, td)
         if path.exists():
             try:
-                head, cols = await asyncio.to_thread(store.read_day, path)
-                await asyncio.to_thread(_load_day_into, new, head, cols, dict(self.sym_index))
+                head, cols = await self.off(store.read_day, path)
+                await self.off(_load_day_into, new, head, cols, dict(self.sym_index))
                 self.closed_out.add(td)
             except store.Corrupt as e:
                 self._err("day file", e)
-        self.book, self.confirmed_k, self.tail = new, None, {}
-        self.live_cov = self.live_next_min = self.live_through = None
+        def swap():
+            self.book, self.confirmed_k, self.tail = new, None, {}
+            self.live_cov = self.live_next_min = self.live_through = None
+            self._tables_stale = True       # (a new trade date: the tables and the anchors from its day files)
+        await self.off(swap)
         self.next_confirmed = 0.0
         self.bump()
 
@@ -805,7 +845,7 @@ class UsMarketService:
             fill_sip(bk, bars, k0, k1, sym_index, symbols, s5, u, quarantined)
             store.write_day(self.base, d, symbols, _day_cols(bk), fetched_ts=fetched)
             store.prune(self.base, self.s["history_sessions"] + 6)
-        await asyncio.to_thread(build)
+        await self.off(build)
         return True
 
     def _ext_todo(self) -> list[dt.date]:
@@ -822,7 +862,7 @@ class UsMarketService:
         tree, symbols, sym_index, s5, u, _ = snap
         path = store.day_path(self.base, d)
         try:
-            head, cols = await asyncio.to_thread(store.read_day, path)
+            head, cols = await self.off(store.read_day, path)
             fetched = head.get("fetched_ts") or path.stat().st_mtime    # (its regular session's: kept)
         except (store.Corrupt, OSError):
             return True                                     # (set aside: history fetches the session again)
@@ -847,7 +887,7 @@ class UsMarketService:
             for bars, k_lo, k_hi in got:
                 fill_sip(bk, bars, k_lo, k_hi, sym_index, symbols, s5, u, quarantined)
             store.write_day(self.base, d, symbols, _day_cols(bk), ext=True, fetched_ts=fetched)
-        await asyncio.to_thread(build)
+        await self.off(build)
         return True
 
     async def _iex_priors(self, snap) -> None:
@@ -870,27 +910,29 @@ class UsMarketService:
                                              note=self.budget.note_headers)
             if failed:
                 raise OSError(f"IEX priors for {d}: {len(failed)} symbols failed")
+            def match(d=d, k0=k0, k1=k1, bars=bars):        # (in the worker: ~117,000 bars a session)
+                head, cols = store.read_day(store.day_path(self.base, d))
+                ix = {s: j for j, s in enumerate(head["symbols"])}
+                for sym, bs in bars.items():
+                    j = ix.get(sym)
+                    if j is None:
+                        continue
+                    for bar in bs:
+                        k = bvc.bucket_of(clock.parse_iso(bar["t"]), d)
+                        if k is None or not (k0 <= k < k1):
+                            continue
+                        sip = cols["gross"][k][j]
+                        iex = bar["v"] * bar["vw"]
+                        if sip == sip and sip > 0 and iex > 0:
+                            a[sym] = a.get(sym, 0.0) + iex
+                            b[sym] = b.get(sym, 0.0) + sip
             try:
-                head, cols = await asyncio.to_thread(store.read_day, store.day_path(self.base, d))
+                await self.off(match)
             except store.Corrupt:
                 continue
-            ix = {s: j for j, s in enumerate(head["symbols"])}
-            for sym, bs in bars.items():
-                j = ix.get(sym)
-                if j is None:
-                    continue
-                for bar in bs:
-                    k = bvc.bucket_of(clock.parse_iso(bar["t"]), d)
-                    if k is None or not (k0 <= k < k1):
-                        continue
-                    sip = cols["gross"][k][j]
-                    iex = bar["v"] * bar["vw"]
-                    if sip == sip and sip > 0 and iex > 0:
-                        a[sym] = a.get(sym, 0.0) + iex
-                        b[sym] = b.get(sym, 0.0) + sip
             pri = {"dates": sorted(set(pri.get("dates") or []) | {d.isoformat()}), "a": a, "b": b}
-            await asyncio.to_thread(store.write_json, self.base / "iex_priors.json", pri)
-        self._apply_priors(pri)
+            await self.off(store.write_json, self.base / "iex_priors.json", pri)
+        await self.off(self._apply_priors, pri)
 
     def _apply_priors(self, pri: dict | None) -> None:
         pri = pri or {}
@@ -937,30 +979,32 @@ class UsMarketService:
                 prev = {**prev, **closes} if anchored else dict(closes)
                 prev_d, prev_key = d, (m, d)
             return aggs, out, prev, prev_d
-        aggs, out, prev, prev_d = await asyncio.to_thread(build)
+        aggs, out, prev, prev_d = await self.off(build)
         try:
             dkey = (DY.path(self.base).stat().st_mtime_ns, tg)
         except OSError:
             dkey = (None, tg)
         dly = (self.daily if dkey == self._daily_key else
-               await asyncio.to_thread(DY.load, self.base, tree, sym_index, weights))
-        await asyncio.to_thread(self.etf.build_tables, today, keep)
+               await self.off(DY.load, self.base, tree, sym_index, weights))
+        await self.off(self.etf.build_tables, today, keep)
         if tg != self._tree_gen or self.book is None or self.book.date != today:
             self._tables_stale = True               # (the tree or the day changed meanwhile: again next round)
             return
-        self._agg_cache = out
-        self.tables = tables.Tables(tree, aggs)
-        self.daily, self._daily_key = dly, dkey
+        def install():
+            self._agg_cache = out
+            self.tables = tables.Tables(tree, aggs)
+            self.daily, self._daily_key = dly, dkey
+            if prev_d is not None and (self.anchor_date is None or prev_d >= self.anchor_date):
+                for s, c in prev.items():           # the latest session's closes: today's anchor
+                    i = self.sym_index.get(s)
+                    if i is not None:
+                        self.prev_close[i] = c
+                self.anchor_date = prev_d
+        await self.off(install)
         try:
-            await asyncio.to_thread(self._export_new, list(aggs), tree)
+            await self.off(self._export_new, list(aggs), tree)
         except OSError as e:
             self._err("export", e)
-        if prev_d is not None and (self.anchor_date is None or prev_d >= self.anchor_date):
-            for s, c in prev.items():               # the latest session's closes: today's anchor
-                i = self.sym_index.get(s)
-                if i is not None:
-                    self.prev_close[i] = c
-            self.anchor_date = prev_d
         self.bump()
 
     # ── the lanes ────────────────────────────────────────────────────────────────────────────────
@@ -999,12 +1043,11 @@ class UsMarketService:
                         bk.unknown(i, k)
             self._err("confirmed lane", RuntimeError(f"{len(failed)} symbols failed"))
         else:
-            if k_hi - k_lo > 12:                             # a catch-up (up to 192 buckets x 1,500 stocks: ~1 s of
-                await asyncio.to_thread(self._apply_sip, bars, k_lo, k_hi)    # CPU) off the event loop (the map's tick)
-            else:
+            def apply():                                     # (in the worker, the edge with the data)
                 self._apply_sip(bars, k_lo, k_hi)
-            self.etf.apply_sip(bars, k_lo, k_hi)
-            self.confirmed_k = k_hi
+                self.etf.apply_sip(bars, k_lo, k_hi)
+                self.confirmed_k = k_hi
+            await self.off(apply)
         # the next: when the next bucket has ended 16 min 20 s ago
         self.next_confirmed = bvc.bucket_start(bk.date, k_hi + 1) + CONFIRMED_LAG_S
         self.budget.note_ok()
@@ -1049,6 +1092,14 @@ class UsMarketService:
                                          gate=self._bars("live"), note=self.budget.note_headers)
         if bk is not self.book:
             return True
+        await self.off(self._apply_live, bk, bars, frm, last_min, failed)
+        self.next_live = (last_min + 2) * 60 + 5               # the next minute's bars, at :05
+        self.bump()
+        return True
+
+    def _apply_live(self, bk: B.TodayBook, bars: dict, frm: int, last_min: int, failed: list) -> None:
+        """The live lane's IEX minutes into today's book (in the worker): each bucket's IEX dollars over the stock's
+        learned share, the bucket in progress with its sigma scaled to its minutes; the lane's stretch moved on."""
         m0 = self._m0(bk)
         self.etf.apply_live(bars, m0, None)
         touched = set()
@@ -1082,9 +1133,6 @@ class UsMarketService:
             self.live_cov = (start, end) if (cov is None or start > cov[1]) else (cov[0], end)
             self.live_next_min = last_min + 1
             self.live_through = end
-        self.next_live = (last_min + 2) * 60 + 5               # the next minute's bars, at :05
-        self.bump()
-        return True
 
     async def _job_closeout(self, now: float) -> bool:
         bk = self.book
@@ -1093,8 +1141,8 @@ class UsMarketService:
         end = bvc.bucket_start(bk.date, bvc.late_end_k(bk.date)) + 20 * 60
         if now < end or self.confirmed_k is None or self.confirmed_k < bvc.late_end_k(bk.date):
             return False                                    # (the confirmed lane has the whole day first)
-        await asyncio.to_thread(self._write_day, bk, list(self.symbols))
-        await asyncio.to_thread(self.etf.write_day)
+        await self.off(self._write_day, bk, list(self.symbols))
+        await self.off(self.etf.write_day)
         self._tables_stale = True
         self.bump()
         return True
@@ -1145,11 +1193,11 @@ class UsMarketService:
             raise
         except Exception as e:  # noqa: BLE001
             self._err("daily bars", e)
-            await asyncio.to_thread(store.write_json, self.base / "daily.json", meta)
+            await self.off(store.write_json, self.base / "daily.json", meta)
             return True
         if failed:
             self._err("daily bars", RuntimeError(f"{len(failed)} symbols failed"))
-            await asyncio.to_thread(store.write_json, self.base / "daily.json", meta)
+            await self.off(store.write_json, self.base / "daily.json", meta)
             return True
         keep_from = (td - dt.timedelta(days=DY.YEAR_DAYS)).isoformat()
 
@@ -1167,7 +1215,7 @@ class UsMarketService:
                                    only=set(resplit) if resplit else None)
             store.write_table(DY.path(self.base), every, cols, dates=dates)
             return dates
-        dates = await asyncio.to_thread(build)
+        dates = await self.off(build)
         if resplit:
             done = meta.setdefault("resplit", {})
             for s in resplit:
@@ -1177,7 +1225,7 @@ class UsMarketService:
         if whole:
             meta["fetched_ts"] = now
             meta["resplit"] = {}
-        await asyncio.to_thread(store.write_json, self.base / "daily.json", meta)
+        await self.off(store.write_json, self.base / "daily.json", meta)
         self._tables_stale = True
         self.bump()
         return True
@@ -1266,14 +1314,14 @@ class UsMarketService:
                     data["sic"][s] = (j or {}).get("sic") or None
                 data["ts"][s] = self.host.now()
                 if (n + 1) % 50 == 0:
-                    await asyncio.to_thread(store.write_json, self.base / "sec.json", data)
+                    await self.off(store.write_json, self.base / "sec.json", data)
                 await asyncio.sleep(sec.PACE_S)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - SEC refusing or the network: again an hour later
             self._err("SEC industry codes", e)
             self._sec_after = self.host.now() + LABELS_RETRY_S
-        await asyncio.to_thread(store.write_json, self.base / "sec.json", data)
+        await self.off(store.write_json, self.base / "sec.json", data)
         self.sec = data
         self.tree = None
         self._kick()
@@ -1315,7 +1363,7 @@ class UsMarketService:
                 n += 1
                 self.labels["done"] = n
                 if n % 50 == 0:
-                    await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
+                    await self.off(store.write_json, self.base / "finnhub.json", fh)
             for s in need_q:
                 j = await self._fh_get("/stock/peers", {"symbol": s, "grouping": "subIndustry"})
                 fh["peers"][s] = [x for x in (j or []) if isinstance(x, str)][:30]
@@ -1323,7 +1371,7 @@ class UsMarketService:
                 n += 1
                 self.labels["done"] = n
                 if n % 50 == 0:
-                    await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
+                    await self.off(store.write_json, self.base / "finnhub.json", fh)
         except asyncio.CancelledError:
             raise
         except LB.Refused as e:
@@ -1337,12 +1385,15 @@ class UsMarketService:
             self.labels["state"] = "waiting"
             self._labels_after = self.host.now() + LABELS_RETRY_S
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")
-        labelled = self._labelled(overrides)
-        sample = LB.loo_sample([s for s in self.symbols if labelled.get(s)],
-                               {s: (self.info.get(s) or {}).get("adv20") or 0.0 for s in self.symbols})
-        fh["loo"] = {str(k): v for k, v in LB.loo_scores(sample, fh["peers"], labelled).items()}
+
+        def gate():                         # (in the worker: the leave-one-out votes)
+            labelled = self._labelled(overrides)
+            sample = LB.loo_sample([s for s in self.symbols if labelled.get(s)],
+                                   {s: (self.info.get(s) or {}).get("adv20") or 0.0 for s in self.symbols})
+            return {str(k): v for k, v in LB.loo_scores(sample, fh["peers"], labelled).items()}
+        fh["loo"] = await self.off(gate)
         fh["scored_ts"] = self.host.now()
-        await asyncio.to_thread(store.write_json, self.base / "finnhub.json", fh)
+        await self.off(store.write_json, self.base / "finnhub.json", fh)
         self.finnhub = fh
         if self.labels["state"] == "running":
             self.labels["state"] = "done"
@@ -1353,7 +1404,7 @@ class UsMarketService:
     HOOK_ROTATION_S = 15 * 60
     HOOK_SUMMARY_AT = (16, 25)                  # New York: the session's summary (the auction confirmed)
 
-    def _webhook_events(self, now: float) -> int:
+    async def _webhook_events(self, now: float) -> int:
         """us_rotation_change (the strongest flow-confirmed sector arrow of weight 1 or more changes; at most every
         15 minutes), us_extreme_flow (|flow z| >= 3 and rvol >= 2 at sector or industry level; once a group a day),
         us_session_summary (16:25 New York on a trading day): confirmed data only, to the targets that name them."""
@@ -1368,7 +1419,7 @@ class UsMarketService:
         if st["day"] != td:
             st.update(day=td, extreme=set(), summary=None)
         try:
-            snap = self.snapshot("today", "sector", T.MARKET, "reg", "confirmed")
+            snap = await self.off(self.snapshot, "today", "sector", T.MARKET, "reg", "confirmed")
         except NotReady:
             return 0
         if snap["window"]["pinned"] and "us_session_summary" not in want:
@@ -1378,17 +1429,21 @@ class UsMarketService:
             pair = (best["from"], best["to"]) if best else None
             if pair and st["rotation"] is not None and pair != st["rotation"]:
                 names = {g["id"]: g["name"] for g in snap["groups"]}
-                sent += wh.send_event("us_rotation_change", {
+                n = wh.send_event("us_rotation_change", {
                     "generated_at": snap["generated_at"], "window": snap["window"],
                     "from": {"id": pair[0], "name": names.get(pair[0])}, "to": {"id": pair[1], "name": names.get(pair[1])},
-                    "edge": best, "previous": {"from": st["rotation"][0], "to": st["rotation"][1]}},
+                    "edge": best, "previous": {"from": st["rotation"][0], "to": st["rotation"][1]},
+                    "notices": snap["notices"]},
                     key="sectors", min_interval=self.HOOK_ROTATION_S, data_schema=CONTRACT_ID, now=now)
-            if pair:
+                sent += n
+                if n:                   # (inside its 15 minutes it is kept: sent once they are up if it lasts)
+                    st["rotation"] = pair
+            elif pair and st["rotation"] is None:
                 st["rotation"] = pair
         if "us_extreme_flow" in want and not snap["window"]["pinned"]:
             rows = list(snap["groups"])
             try:
-                rows += self.snapshot("today", "industry", T.MARKET, "reg", "confirmed")["groups"]
+                rows += (await self.off(self.snapshot, "today", "industry", T.MARKET, "reg", "confirmed"))["groups"]
             except NotReady:
                 pass
             for r in rows:
@@ -1398,7 +1453,7 @@ class UsMarketService:
                     sent += wh.send_event("us_extreme_flow", {
                         "generated_at": snap["generated_at"], "window": snap["window"],
                         "group": {k: r.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",
-                                                         "rvol", "ret_pct", "z")}},
+                                                         "rvol", "ret_pct", "z")}, "notices": snap["notices"]},
                         key=r["id"], min_interval=0.0, data_schema=CONTRACT_ID, now=now)
         if "us_session_summary" in want and st["summary"] != td and clock.is_us_trading_day(td):
             ny = clock.at(now, clock.NY)
@@ -1580,7 +1635,7 @@ class UsMarketService:
             _load_day_into(bk, head, cols, sym_index)
             return bk
         try:
-            bk = await asyncio.to_thread(load)
+            bk = await self.off(load)
         except store.Corrupt as e:
             self._err("day file", e)
             return False
@@ -1593,6 +1648,11 @@ class UsMarketService:
     # ── reads ────────────────────────────────────────────────────────────────────────────────────
     def ready(self) -> bool:
         return self.tree is not None and self.book is not None
+
+    def knows(self, gid: str) -> bool | None:
+        """Is `gid` a group of the current tree (None before there is one)?"""
+        t = self.tree
+        return None if t is None else gid in t.index
 
     def _window(self, tf: str, session: str, now: float, lane: str = "live") -> sessions.Window:
         if tf in sessions.SPAN_DAYS:

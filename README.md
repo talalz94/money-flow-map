@@ -549,7 +549,16 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
 - **Budget**: its own, 40 Alpaca requests a minute at most (of the key's 200), nothing before the map's
   history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
   you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
-  one.
+  one. **A first run is about 1,300-1,400 requests, about 35 minutes at 40 a minute**: the view is usable after
+  about 2 minutes (today first), rvol after about 4, z after about 12, 1W and 1M once history is in; later
+  starts take seconds.
+- **Beside the map**: all of its CPU work (its reads, the lanes' updates, the tables, Alpaca's pages) runs in a
+  worker thread of its own, never on the map's event loop; its tasks stop with the map. Measured at full size
+  offline (1,500 stocks, 22 sessions, 298 groups; the map's engine with 35 days in every instrument, its
+  snapshot computed each second): the map's tick was at most 22 ms late alone, 91 ms (p99 72 ms) during the
+  view's first run and 29 ms with the lanes and the tab's reads. Memory: the view adds about 115 MB once
+  ready (its history tables 37 MB in float32 blocks, today's book 6 MB) and peaks about 195 MB above the map
+  during a first run.
 - **Measured live** (2 Dec 2026, the keys' Basic plan, a first run before the open): the symbol directory
   gave 5,868 common stocks and ADRs; the 1,500 chosen trade a median $160M a day (the smallest $42.8M);
   ranking them took 19 requests. **Alpaca's pages hold 10,000 one-minute bars**, so a 5-minute request
@@ -2577,6 +2586,24 @@ trades alike, so rvol reads 1.0 when the reads are right:
   is measured with its sigma scaled to its minutes (sqrt of the share elapsed); a cached frame now follows a
   window that changed without new data.
 - **Tests: 520 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: round 23's review, what touched the map (3 Dec 2026).** Measured with the review's own
+harness at full size (1,500 stocks of a 5,000-symbol directory, 22 sessions, 298 groups), offline:
+
+| | Before | Now |
+|---|---|---|
+| **The map's 1 s tick** beside the view | held 0.3-1.7 s by each read, lane update and IEX priors' session (all on its event loop) | at most 22 ms late alone, 91 ms during the view's first run (p99 72 ms), 29 ms with the lanes and the tab's reads: the view's CPU work in a worker of its own, Alpaca's pages parsed there |
+| **Memory** (the view, once ready) | about +220 MB after a restart, +400 MB at a first run's peak; `selftest --us` failed its 300 MB check | about +115 MB, +195 MB at the peak: Alpaca's bars kept in arrays (~70 bytes a bar, a dict's ~700), the history tables in float32 blocks with the stocks' rows over the regular session only (37 MB at 22 sessions), today's book in float32 (6 MB) |
+| **Stopping** with the view's tasks running | its history, labels and SEC tasks went on through the map's final save; a US WebSocket held the stop ~45 s | cancelled with the map's feeds; the sockets closed at once |
+| **The map's page on a phone** with the view on | the view switch and THEME button did not wrap: the map's right column of nodes off the screen; the switch unstyled until the view's first visit | wrapping, styled from the first load |
+| **The map's stream** around the US tab | a drop just before switching reopened it behind the tab, and coming back opened a second one (every snapshot parsed twice) | paused for real; the news wire fetched every minute meanwhile; the footer shows the US view's own stream (a stopped service said, its figures dimmed) |
+
+- Also on the streams: an unknown or vanished group is a 404 before an SSE stream starts (an `error` event and
+  the end mid-stream: the browser asked again every few seconds, forever); a WebSocket whose send stalls is
+  closed (its pushes had ended with it left open); `fields` sent as a JSON list works. A rotation change inside
+  the webhook's 15 minutes is sent once they are up (it was dropped), and the events carry their notices. The
+  classification asks its pages' revisions first and downloads them only when one changed.
+- **Tests: 526 pass** (and 1 skipped on a clean copy).
 
 ---
 

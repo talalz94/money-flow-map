@@ -78,26 +78,34 @@
     es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane })}`);
     es.addEventListener("snapshot", (ev) => { try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
     es.addEventListener("unavailable", (ev) => { try { showState(esc(JSON.parse(ev.data).message)); } catch (e) { console.error(e); } });
-    es.onerror = () => { if (!S.data) checkStatus(); };
+    es.onopen = () => conn(true, "US view: live");
+    // a lost stream (the service stopped, the network): said in the footer and the figures dimmed, whatever was on
+    // screen (only an empty view checked before: the last figures stayed bright under the map's "live stream")
+    es.onerror = () => { conn(false, "US view: stream lost, retrying"); stale(true); checkStatus(true); };
     checkStatus();
   }
+  function conn(ok, text) { try { window.MF.util.setConn(ok, text); } catch { /* the map's page only */ } }
   function close() { if (es) { es.close(); es = null; } clearTimeout(statusTimer); }
   fetch(`/api/v1/us?${q({})}`, { cache: "no-store" }).then((r) => r.json()).then((ix) => {
     const n = ((ix.capabilities || {}).night) || "unverified", b = document.querySelector('#usSess [data-v="night"]');
     if (b) b.title = n === "verified" ? "The night session (21:00-04:00)" : n === "off" ? "The night session: switched off ([us_market] night = off)"
       : "The night session (21:00-04:00, from 7 Dec): off until the probe has shown this plan's data covers it";
   }).catch(() => {});
-  async function checkStatus() {
+  async function checkStatus(lost = false) {
     clearTimeout(statusTimer);
-    if (!S.visible || (S.data && S.data.parent === S.parent)) return;
+    if (!S.visible || (!lost && S.data && S.data.parent === S.parent)) return;
     try {
       const r = await fetch(`/api/v1/us/status?${q({})}`, { cache: "no-store" });
       if (r.status === 401) return showState("This server needs a token: open it as …/?token=YOUR_TOKEN");
       const st = await r.json();
       if (st.state === "failed") showState(`US view: ${esc(st.detail)}`);
       else if (st.state !== "ready") showState(`US view warming up: ${esc(st.detail)}${st.requests ? ` · ${st.requests} requests so far` : ""}`);
-    } catch { showState("The service is not answering (it may have stopped)."); }
-    statusTimer = setTimeout(checkStatus, 4000);
+      if (lost) return;                              // (the service answers: the stream reconnects by itself)
+    } catch {
+      showState("The service is not answering: it may have stopped. Start it again with start.bat.");
+      conn(false, "not connected: the service may have stopped");
+    }
+    statusTimer = setTimeout(() => checkStatus(lost), 4000);
   }
   function onData(d) {
     if (!S.want || d.parent !== S.want.parent) return;      // (a stream of an earlier view, closing)
@@ -107,7 +115,7 @@
     if (!d.stocks && rows.length === 1 && rows[0].id !== S.parent) {   // a single child: skip the level
       S.crumbs.push({ id: rows[0].id, name: rows[0].name }); S.parent = rows[0].id; return open();
     }
-    hideState(); stale(false); clearTimeout(statusTimer); render();
+    hideState(); stale(false); clearTimeout(statusTimer); conn(true, "US view: live"); render();
   }
   function stale(on) { root.classList.toggle("us-stale", on); }
   function refresh() { S.data = null; syncSess(); open(); }

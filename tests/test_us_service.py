@@ -843,18 +843,18 @@ def test_the_us_webhook_events(tmp_path, keys, small, monkeypatch):
     e2 = [{"from": "us:sec:10", "to": "us:sec:45", "weight": 1.1, "flow_confirmed": True}]
     snaps = {"sector": _snap(e1, g), "industry": _snap([], [])}
     monkeypatch.setattr(svc, "snapshot", lambda tf, level, *a, **k: snaps[level])
-    svc._webhook_events(host.t)
+    asyncio.run(svc._webhook_events(host.t))
     assert [s[0] for s in hooks.sent] == ["us_extreme_flow"]                 # (the first arrow: a baseline)
     snaps["sector"] = _snap(e2, g)
-    svc._webhook_events(host.t + 60)
+    asyncio.run(svc._webhook_events(host.t + 60))
     assert [s[0] for s in hooks.sent] == ["us_extreme_flow", "us_rotation_change"]
     assert hooks.sent[1][2]["from"]["id"] == "us:sec:10" and hooks.sent[1][2]["previous"]["from"] == "us:sec:45"
     snaps["sector"] = _snap([{**e2[0], "flow_confirmed": False}], g)             # price only: no event
-    svc._webhook_events(host.t + 120)
+    asyncio.run(svc._webhook_events(host.t + 120))
     assert len(hooks.sent) == 2
     host.t = ny_ts(2026, 12, 8, 16, 30)
-    svc._webhook_events(host.t)
-    svc._webhook_events(host.t + 60)
+    asyncio.run(svc._webhook_events(host.t))
+    asyncio.run(svc._webhook_events(host.t + 60))
     assert [s[0] for s in hooks.sent].count("us_session_summary") == 1
 
 
@@ -1231,3 +1231,147 @@ def test_a_split_after_the_files_were_written_reads_as_a_run_after_it(tmp_path, 
     svc.finnhub.setdefault("profiles_ts", {})["S003"] = ny_ts(2026, 12, 8, 10, 0)
     svc._weigh()
     assert svc.weights[i] == pytest.approx(w0, rel=1e-9)
+
+
+
+# ── round 23: the view's work off the map's event loop; its stop; the streams ─────────────────────────────
+def test_the_views_reads_leave_the_maps_event_loop_free(tmp_path, keys, small, monkeypatch):
+    """Found in review: the reads, the lanes' updates and the IEX priors ran on the map's event loop, holding its 1 s
+    tick and every stream 0.3-1.7 s. Through the API a read runs in the view's own worker: a 10 ms ticker beside a
+    read that takes 0.6 s of CPU is not held up."""
+    import threading
+    import time as _t
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api
+
+    class Idle:
+        def stream_opened(self):
+            pass
+
+        def stream_closed(self):
+            pass
+
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    real, where = svc.snapshot, []
+
+    def heavy(*a, **k):
+        where.append(threading.current_thread().name)
+        t0 = _t.perf_counter()
+        while _t.perf_counter() - t0 < 0.6:                                  # (CPU, as a cold read at full size)
+            sum(range(1000))
+        return real(*a, **k)
+    monkeypatch.setattr(svc, "snapshot", heavy)
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, Idle())
+        lags = []
+
+        async def ticker(stop):
+            while not stop.is_set():
+                t = _t.perf_counter()
+                await asyncio.sleep(0.01)
+                lags.append(_t.perf_counter() - t - 0.01)
+        async with TestClient(TestServer(app)) as c:
+            stop = asyncio.Event()
+            tk = asyncio.get_running_loop().create_task(ticker(stop))
+            r = await c.get("/api/v1/us/snapshot?tf=today&level=sector")
+            assert r.status == 200
+            stop.set()
+            await tk
+        return lags
+    lags = asyncio.run(go())
+    assert where and all(w.startswith("us-view") for w in where)
+    assert max(lags) < 0.25, max(lags)                                      # (the GIL's switches: a few ms)
+
+
+def test_the_views_tasks_stop_with_the_map(tmp_path, keys, small):
+    """Found in review: its history, labels and SEC tasks kept requesting through the map's stop and final save,
+    and their threads competed with it. They are cancelled with the map's feeds, and its worker let go."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+
+    async def go():
+        svc._backfill_task = asyncio.get_running_loop().create_task(asyncio.sleep(60))
+        await svc.stop()
+        assert svc._backfill_task.cancelled() and not svc.active
+        with pytest.raises(RuntimeError):
+            await svc.off(lambda: 1)
+    asyncio.run(go())
+
+
+def test_a_rotation_change_inside_its_limit_is_sent_once_it_is_up(tmp_path, keys, small, monkeypatch):
+    """Found in review: a change within 15 minutes of the last one sent was dropped for good (and the next event's
+    'previous' named a pair the receiver never got). It is kept, and sent once the limit is up if it lasts."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+
+    class Limited(_Hooks):
+        def __init__(self, events):
+            super().__init__(events)
+            self.until = 0.0
+
+        def send_event(self, event, data, key=None, min_interval=None, data_schema=None, now=None):
+            if event == "us_rotation_change" and now < self.until:
+                return 0                                                     # (inside its 15 minutes)
+            return super().send_event(event, data, key, min_interval, data_schema, now)
+    hooks = svc.webhooks = Limited(["us_rotation_change"])
+    g = [{"id": "us:sec:10", "name": "A", "flow_z": 1.0, "rvol": 1.0}, {"id": "us:sec:45", "name": "B", "flow_z": -1.0, "rvol": 1.0}]
+    snaps = {"sector": _snap([{"from": "us:sec:45", "to": "us:sec:10", "weight": 1.2, "flow_confirmed": True}], g)}
+    monkeypatch.setattr(svc, "snapshot", lambda tf, level, *a, **k: snaps[level])
+    asyncio.run(svc._webhook_events(host.t))                                 # the baseline
+    hooks.until = host.t + 900
+    snaps["sector"] = _snap([{"from": "us:sec:10", "to": "us:sec:45", "weight": 1.1, "flow_confirmed": True}], g)
+    asyncio.run(svc._webhook_events(host.t + 60))
+    assert hooks.sent == []
+    asyncio.run(svc._webhook_events(host.t + 901))
+    assert [s[0] for s in hooks.sent] == ["us_rotation_change"] and hooks.sent[0][2]["previous"]["from"] == "us:sec:45"
+    assert "notices" in hooks.sent[0][2]                                     # (the snapshot's: attribution)
+
+
+def test_the_streams_answer_an_unknown_id_and_stalls_and_lists(tmp_path, keys, small, monkeypatch):
+    """Found in review: an SSE stream of an unknown id was a 200 that ended without a word (the browser asked again
+    every few seconds, forever); a WebSocket whose send stalled once got no more data, left open; `fields` as a JSON
+    list stripped every row to its id; a US WebSocket held the service's stop ~45 s."""
+    from aiohttp import WSMsgType, web
+    from aiohttp.test_utils import TestClient, TestServer
+    from moneyflow.usmarket import api
+
+    class Idle:
+        def stream_opened(self):
+            pass
+
+        def stream_closed(self):
+            pass
+
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+
+    async def go():
+        app = web.Application()
+        api.add_routes(app, svc, Idle())
+        async with TestClient(TestServer(app)) as c:
+            r = await c.get("/api/v1/us/sse?tf=today&level=sector&parent=us:sec:99")
+            assert r.status == 404 and (await r.json())["error"]["code"] == "not_found"
+            ws = await c.ws_connect("/api/v1/us/ws")
+            assert (await ws.receive_json())["type"] == "hello"
+            await ws.send_json({"op": "subscribe", "id": "a", "topic": "snapshot", "fields": ["net_usd", "flow_z"]})
+            assert (await ws.receive_json())["type"] == "subscribed"
+            m = await ws.receive_json()
+            assert m["type"] == "snapshot" and {"net_usd", "flow_z"} <= set(m["data"]["groups"][0])
+            # a send that stalls: the socket is closed (a client reconnects), not left open without data
+            monkeypatch.setattr(api, "WS_SEND_S", 0.0)
+            svc.bump()
+            msg = await ws.receive(timeout=10)
+            assert msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING)
+            monkeypatch.setattr(api, "WS_SEND_S", 5.0)
+            ws2 = await c.ws_connect("/api/v1/us/ws")
+            assert (await ws2.receive_json())["type"] == "hello"
+            await app.shutdown()                                             # the service stopping: closed at once
+            msg = await ws2.receive(timeout=5)
+            assert msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING)
+    asyncio.run(go())
