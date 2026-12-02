@@ -499,3 +499,22 @@ def test_the_daily_bars_are_fetched_whole_then_topped_up(tmp_path, keys, small):
     new = [c for c in host.session.calls if "timeframe=1Day" in c][n0:]
     assert new and all("start=2026-12-08T05:00:00Z" in c for c in new)
     assert json.loads((svc.base / "daily.json").read_text())["last"] == "2026-12-08"
+
+
+def test_rotation_in_the_snapshot(tmp_path, keys, small):
+    """Every sector has an arrow or a reason; rel_z against the parent in each window; edges=none switches them off."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), history_sessions=22)
+    svc.activate()
+    run_until_ready(svc)
+    for tf in ("today", "1h", "1w", "1m"):
+        snap = svc.snapshot(tf, "sector", "us:mkt", "reg", "confirmed")
+        jsonschema.validate(snap, US_SCHEMA)
+        ids = {g["id"] for g in snap["groups"]}
+        linked = {e["from"] for e in snap["edges"]} | {e["to"] for e in snap["edges"]}
+        assert linked <= ids and ids == linked | set(snap["no_edge"]), tf
+        assert snap["no_edge"]["us:sec:00"]["code"] == "unclassified" and snap["edges_basis"] == "relative"
+        assert all(g["rel_z"] is not None for g in snap["groups"]), tf
+    sub = svc.snapshot("today", "industry_group", "us:sec:10", "reg", "confirmed")
+    assert sub["groups"] and all("rel_z" in g for g in sub["groups"])
+    off = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed", edges="none")
+    assert off["edges"] == [] and off["no_edge"] == {} and off["edges_basis"] == "none"

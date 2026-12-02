@@ -454,6 +454,14 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   RMS ÷ √sessions: an iid approximation, which persistent flow makes understate σ (it says so). rvol
   compares the earlier blocks of as many sessions, each cut at the same clock time on its last (1M: a year
   of daily bars, completed sessions); z divides by the daily returns' RMS × √sessions (1M: a year's).
+- **Rotation arrows** between the boxes of a level (the 11 sectors, or a group's children), as the map draws
+  its own (section 3.4's rule, unchanged): from groups that fell against their parent to groups that rose
+  against it, each group's move in its own σ (`rel_z`: its return less the parent's, over that excess's
+  typical move in the same window), weighted by how oppositely they moved step by step (5-minute steps for
+  TODAY and 1H, 30-minute for 1W, whole sessions for 1M); at most 8, 3 a group. **Solid** when net buying
+  pressure agrees (the source's net negative, the destination's positive), **dashed** when only prices say
+  so. Left out: Unclassified and "other" groups, a group whose top stock carries over 80% of its dollars,
+  one priced under 80% of its weight. A box without an arrow says why. Inferred, never observed.
 - **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
   *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
@@ -858,7 +866,7 @@ so the token, the Host allow-list and CORS apply as above):
 |---|---|
 | `GET /api/v1/us` | the index and capabilities (not a use: it does not turn the view on) |
 | `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
-| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`) |
+| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
 | `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
 | `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
@@ -2356,6 +2364,13 @@ requests a session after that); `/api/v1/us/movers`; the 1W and 1M chips. Each s
 are kept in float32 (half the memory: about 3.5 MB a session at 1,500 stocks). The daily bars' table is
 built once per file and classification (each rebuild of the tables read it again).
 - **Tests: 478 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2b (2 Dec 2026): rotation arrows.** `rel_z` on every group (against the parent the
+snapshot reads under), the map's edge rule on the siblings' excess returns and their step correlations, solid
+when net buying pressure agrees; the reasons for the boxes without one, in this view's words. Checked in the
+tab on the synthetic market: 8 arrows (6 flow-confirmed), Unclassified and two neutral sectors with their
+reasons.
+- **Tests: 481 pass** (and 1 skipped on a clean copy).
 
 ---
 

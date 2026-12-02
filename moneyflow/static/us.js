@@ -147,11 +147,27 @@
         ctx.save(); ctx.beginPath(); ctx.rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2); ctx.clip(); ctx.strokeStyle = "rgba(255,255,255,.12)";
         for (let d = -t.h; d < t.w; d += 7) { ctx.beginPath(); ctx.moveTo(t.x + d, t.y + t.h); ctx.lineTo(t.x + d + t.h, t.y); ctx.stroke(); } ctx.restore();
       }
-      if (t.w >= 60 && t.h >= 28) {
+      if (t.w >= 60 && t.h >= 28) {  // (labels; the rotation arrows are drawn over the boxes below)
         ctx.fillStyle = COL.text; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
         ctx.fillText(((r.est_share || 0) > 0.1 ? "≈ " : "") + name, t.x + 5, t.y + 4);
         if (t.h >= 44) { ctx.fillStyle = "rgba(232,237,243,.75)"; ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
       }
+    }
+    drawEdges();
+  }
+  function drawEdges() {                                   // rotation: solid = net buying pressure agrees
+    const E = (S.data && S.data.edges) || [], at = {};
+    for (const t of S.rects) at[t.r.id] = [t.x + t.w / 2, t.y + t.h / 2];
+    for (const e of E) {
+      const a = at[e.from], b = at[e.to];
+      if (!a || !b) continue;
+      const x1 = a[0] + (b[0] - a[0]) * 0.18, y1 = a[1] + (b[1] - a[1]) * 0.18;
+      const x2 = a[0] + (b[0] - a[0]) * 0.82, y2 = a[1] + (b[1] - a[1]) * 0.82, ang = Math.atan2(y2 - y1, x2 - x1);
+      ctx.save(); ctx.strokeStyle = ctx.fillStyle = "rgba(232,237,243,.9)"; ctx.lineWidth = 1.5 + 3 * (e.share || 0);
+      if (!e.flow_confirmed) ctx.setLineDash([7, 5]);
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.moveTo(x2, y2); ctx.lineTo(x2 - 11 * Math.cos(ang - 0.45), y2 - 11 * Math.sin(ang - 0.45));
+      ctx.lineTo(x2 - 11 * Math.cos(ang + 0.45), y2 - 11 * Math.sin(ang + 0.45)); ctx.closePath(); ctx.fill(); ctx.restore();
     }
   }
   function render() {
@@ -178,6 +194,7 @@
       `<div class="row"><span>Return</span><span class="${cls(pg.ret_pct)}">${fmtPct(pg.ret_pct)}${pg.z != null ? ` (${fmtZ(pg.z)})` : ""}</span></div>` +
       (pg.breadth ? `<div class="row"><span>Advancers / decliners</span><span>${pg.breadth.adv} / ${pg.breadth.dec}${pg.breadth.up_volume_pct != null ? ` · ${pg.breadth.up_volume_pct.toFixed(0)}% up-volume` : ""}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
+      edgesHtml(d, rows) +
       `<div class="note muted">Size: dollars traded. Colour: flow z, how unusual the window's net buying pressure is (green in, red out; grey within ±0.5σ). ≈ estimated; hatched: mostly estimated.</div>`;
     const stock = !!d.stocks;
     const head = stock ? ["Stock", "Net $ (est.)", "Dollars", "φ", "Return", "z", "rvol"] : ["Group", "Net $ (est.)", "Flow z", "Dollars", "rvol", "Δ share", "Return", "z", "A / D", "Top (share of net)"];
@@ -196,6 +213,17 @@
           `<td>${(r.top || []).slice(0, 2).map((t) => `${esc(t.symbol)}${t.share_of_net != null ? ` ${(t.share_of_net * 100).toFixed(0)}%` : ""}`).join(", ")}</td></tr>`).join("") + "</tbody>";
     $("usNotices").innerHTML = (d.notices || []).map(esc).join(" · ");
     draw();
+  }
+
+  function edgesHtml(d, rows) {
+    const E = d.edges || [];
+    if (d.stocks) return "";
+    const nm = {}; for (const r of rows) nm[r.id] = r.name;
+    const basis = d.edges_basis === "flow" ? "by flow z" : d.edges_basis === "absolute" ? "by z" : "relative to " + esc((d.parent_group || {}).name || "the market");
+    if (!E.length) return `<div class="note muted">No rotation arrows (${basis}): hover a box for why.</div>`;
+    return `<h3 style="margin-top:12px">Rotation (${basis})</h3>` + E.map((e) =>
+      `<div class="row"><span>${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}</span><span>${e.weight.toFixed(2)}${e.flow_confirmed ? " · flow-confirmed" : " · price only"}</span></div>`).join("") +
+      `<div class="note muted">Inferred, never observed: solid when net buying pressure agrees (the source sold, the destination bought), dashed when only prices say so.</div>`;
   }
 
   // ── interaction ────────────────────────────────────────────────────────────────────────
@@ -222,7 +250,9 @@
       `<div class="row"><span>Dollars traded</span><span>${fmtUsd(r.gross_usd).replace("+", "")}${r.rvol != null ? ` · ${r.rvol.toFixed(2)}× usual` : ""}${r.share != null ? ` · ${(r.share * 100).toFixed(1)}% of the market` : ""}</span></div>` +
       `<div class="row"><span>Return</span><span class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}${r.ret_ew_pct != null ? ` (equal weight ${fmtPct(r.ret_ew_pct)})` : ""} · ${fmtZ(r.z)}</span></div>` +
       (r.top && r.top.length ? `<div class="row"><span>Top by net</span><span>${r.top.map((x) => `${esc(x.symbol)} ${fmtUsd(x.net_usd)}`).join(", ")}</span></div>` : "") +
-      ((r.est_share || 0) > 0 ? `<div class="note muted">${(r.est_share * 100).toFixed(0)}% of its dollars are the live estimate (IEX), replaced by full-market data 16-21 min later.</div>` : "");
+      ((r.est_share || 0) > 0 ? `<div class="note muted">${(r.est_share * 100).toFixed(0)}% of its dollars are the live estimate (IEX), replaced by full-market data 16-21 min later.</div>` : "") +
+      (r.rel_z != null ? `<div class="row"><span>Against ${esc((S.data.parent_group || {}).name || "its parent")}</span><span>${fmtZ(r.rel_z)}</span></div>` : "") +
+      (S.data.no_edge && S.data.no_edge[r.id] ? `<div class="note muted">${esc(S.data.no_edge[r.id].text)}</div>` : "");
     tip.hidden = false; const w = canvas.parentElement.getBoundingClientRect();
     tip.style.left = Math.min(e.clientX - w.left + 14, w.width - 320) + "px"; tip.style.top = Math.min(e.clientY - w.top + 14, w.height - 120) + "px";
   });

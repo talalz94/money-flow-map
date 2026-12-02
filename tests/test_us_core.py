@@ -378,3 +378,49 @@ def test_a_year_of_daily_bars_gives_a_months_rvol_and_returns(tmp_path):
     head, cols = store.read_day(DY.path(tmp_path))
     kept, merged = DY.merge((head, cols), new_dates, new_cols, syms, dates[10])
     assert kept[-1] == "2026-12-09" and kept[0] == dates[10] and math.isnan(merged["close"][-1][1])
+
+
+# ── rotation ─────────────────────────────────────────────────────────────────────────────────────
+def _rot_row(gid, name, net, rel_z, top1=0.3, cov=1.0):
+    return {"id": gid, "name": name, "net_usd": net, "rel_z": rel_z, "z": rel_z, "flow_z": rel_z,
+            "price_coverage": cov, "dominance": {"top1_gross_share": top1}}
+
+
+def test_rotation_arrows_between_sibling_groups():
+    """The map's edge rule on siblings' rel_z; Unclassified, a dominated group and a thinly priced one left out;
+    solid (flow-confirmed) only when the source's net is negative and the destination's positive."""
+    from moneyflow.usmarket import rotation
+    rows = [_rot_row("us:sec:10", "Energy", -5e6, -1.8), _rot_row("us:sec:45", "Tech", 9e6, 1.6),
+            _rot_row("us:sec:20", "Industrials", 1e6, 0.2), _rot_row("us:sec:00", "Unclassified", 1e6, 2.5),
+            _rot_row("us:sec:55", "Utilities", 2e6, -1.0, top1=0.9), _rot_row("us:sec:50", "Comm", 3e6, -0.9, cov=0.5)]
+    steps = {"us:sec:10": {k: (-1) ** k * 0.001 for k in range(12)}, "us:sec:45": {k: -(-1) ** k * 0.001 for k in range(12)}}
+    es, why = rotation.edges(rows, "relative", steps)
+    assert [(e["from"], e["to"]) for e in es] == [("us:sec:10", "us:sec:45")]
+    e = es[0]
+    assert e["flow_confirmed"] and e["corr"] == pytest.approx(-1.0) and e["weight"] == pytest.approx(math.sqrt(1.8 * 1.6), abs=1e-3)
+    assert e["from_net_usd"] == -5e6 and e["to_net_usd"] == 9e6 and e["basis"] == "relative"
+    assert {k: v["code"] for k, v in why.items()} == {"us:sec:20": "neutral", "us:sec:00": "unclassified",
+                                                       "us:sec:55": "dominated", "us:sec:50": "coverage"}
+    assert "+0.2σ against its parent" in why["us:sec:20"]["text"]
+    rows[0]["net_usd"] = 5e6                                              # the source bought too: price only
+    assert not rotation.edges(rows, "relative", steps)[0][0]["flow_confirmed"]
+    assert rotation.edges(rows, "none", steps) == ([], {})
+
+
+def test_rotation_steps_from_the_book():
+    """Each group's index steps (prices carried, the window from the open starting at the previous close), less
+    the parent's; a whole-window step for 1M's today."""
+    from moneyflow.usmarket import rotation
+    t, bk = _book(("10101010", "10101020", "2010"))
+    for k in range(66, 72):
+        bk.apply(0, k, 100.0, 100.0 * 1.001 ** (k - 65), 1e6, "sip", 0.002)
+        bk.apply(1, k, 50.0, 50.0 * 0.999 ** (k - 65), 1e6, "sip", 0.002)
+        bk.apply(2, k, 20.0, 20.0, 1e6, "sip", 0.002)
+    sa, sb = t.index["us:sub:10101010"], t.index["us:sub:10101020"]
+    prev = [100.0, 50.0, 20.0]
+    s = rotation.book_steps(bk, t, [1.0, 1.0, 1.0], prev, [sa, sb], 0, 66, 72, 1)
+    assert s[sa][0] == pytest.approx(0.001) and s[sb][1] == pytest.approx(-0.001) and s[0][0] == pytest.approx(0.0, abs=1e-9)
+    x = rotation.excess(s, [sa, sb], 0)
+    assert len(x[sa]) == 6 and x[sa][3] == pytest.approx(0.001, abs=1e-6)
+    whole = rotation.book_steps(bk, t, [1.0, 1.0, 1.0], prev, [sa], 0, 66, 72, 0)
+    assert whole[sa] == {0: pytest.approx(1.001 ** 6 - 1)}

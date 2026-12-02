@@ -254,6 +254,62 @@ class Tables:
             out["z"] = (ret_w / sig) if (ret_w is not None and ret_w == ret_w) else None
         return out
 
+    # ── rotation: a group against its parent ────────────────────────────────────────────────────
+    def rel_read(self, g: int, p: int, k0: int, k1: int, excess: float | None) -> float | None:
+        """rel_z over a TODAY / 1H window: g's return less its parent p's, over the robust RMS of the same clock
+        window's excess on the sessions (at least 8)."""
+        if excess is None or excess != excess:
+            return None
+        xs = []
+        for d in self.days:
+            k1d = min(k1, d.close_k + 1)
+            a, b = index_return(d.idx[g], k0, k1d), index_return(d.idx[p], k0, k1d)
+            if a == a and b == b:
+                xs.append(a - b)
+        if len(xs) < MIN_Z_DAYS:
+            return None
+        s = stats.robust_rms(xs)
+        return excess / s if s > 0 else None
+
+    def rel_span(self, g: int, p: int, k: int, excess: float | None, daily=None) -> float | None:
+        """rel_z over a 1W / 1M window: the excess over the robust RMS of daily excess returns x sqrt k (a year of
+        daily bars from 30, else the sessions' own from 14)."""
+        if excess is None or excess != excess:
+            return None
+        xs = daily.excess(g, p) if daily is not None else []
+        if len(xs) < MIN_DAILY_YEAR:
+            xs = []
+            for d in self.days:
+                a, b = self.day_reg(d, g)[2], self.day_reg(d, p)[2]
+                if a == a and b == b:
+                    xs.append(a - b)
+            if len(xs) < MIN_SPAN_DAYS:
+                return None
+        s = stats.robust_rms(xs) * math.sqrt(k)
+        return excess / s if s > 0 else None
+
+    def span_steps(self, g: int, dates, step: int) -> dict:
+        """Group g's index steps over the window's history sessions: `step` buckets each (6: 30 minutes), or a
+        whole session's return when step is 0. Keys (date, j)."""
+        out = {}
+        for d in self.days:
+            if d.date not in dates:
+                continue
+            idx = d.idx[g]
+            if step <= 0:
+                r = index_return(idx, bvc.REG_OPEN_K, d.close_k + 1)
+                if r == r:
+                    out[(d.date, 0)] = r
+                continue
+            prev = 1.0                                            # (the index at the previous close)
+            for j, k in enumerate(range(bvc.REG_OPEN_K, d.close_k + 1, step)):
+                end = min(k + step, d.close_k + 1) - 1
+                v = idx[end]
+                if v == v and prev == prev and prev > 0:
+                    out[(d.date, j)] = v / prev - 1.0
+                prev = v
+        return out
+
     def stock_span_read(self, sym: str, first, k: int, k1_last: int, gross_w: float, net_w: float,
                         ret_w: float | None) -> dict:
         """A stock's 1W / 1M rvol (its earlier blocks), flow z (its daily phi, iid) and z (its daily returns x

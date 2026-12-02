@@ -99,13 +99,20 @@ class DailyTable:
                             den[a][d] += w
                     prev = c
         self.gross = gross
-        self.ret = [[num[g][d] / den[g][d] for d in range(K) if den[g][d] > 0] for g in range(G)]
+        self.ret_day = [array("d", [(num[g][d] / den[g][d]) if den[g][d] > 0 else NAN for d in range(K)])
+                        for g in range(G)]
+        self.ret = [[r for r in self.ret_day[g] if r == r] for g in range(G)]
 
     def __len__(self) -> int:
         return len(self.dates)
 
     def returns(self, g: int) -> list[float]:
         return self.ret[g]
+
+    def excess(self, g: int, p: int) -> list[float]:
+        """g's daily returns less its parent p's, on the sessions both are priced."""
+        a, b = self.ret_day[g], self.ret_day[p]
+        return [x - y for x, y in zip(a, b) if x == x and y == y]
 
     def rvol(self, g: int, k: int) -> float | None:
         x = self.gross[g]

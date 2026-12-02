@@ -31,7 +31,8 @@ from .tree import MARKET
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "schema" / "us.schema.json"
 ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": ("reg", "ext", "all"), "lane": ("live", "confirmed"),
            "level": ("sector", "industry_group", "industry", "sub_industry", "stock"),
-           "sort": ("gross", "net", "flow_z", "rvol", "z"), "by": ("flow_z", "net", "rvol", "z")}
+           "sort": ("gross", "net", "flow_z", "rvol", "z"), "by": ("flow_z", "net", "rvol", "z"),
+           "edges": ("relative", "absolute", "flow", "none")}
 SPANS = ("1w", "1m")                    # whole regular sessions: session=reg only
 SSE_MIN_S, KEEPALIVE_S = 5.0, 15.0
 
@@ -133,7 +134,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         try:
             return answer(request, service.snapshot(p.get("tf", "today"), p.get("level", "sector"),
                                                     request.query.get("parent", MARKET), p.get("session", "reg"),
-                                                    p.get("lane"), p.get("sort"), p.get("limit")))
+                                                    p.get("lane"), p.get("sort"), p.get("limit"), p.get("edges")))
         except KeyError as e:
             return _err("not_found", f"unknown id {e.args[0]!r}", 404)
         except NotReady as e:
@@ -231,7 +232,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                     try:
                         data = service.snapshot(p.get("tf", "today"), p.get("level", "sector"),
                                                 request.query.get("parent", MARKET), p.get("session", "reg"),
-                                                p.get("lane"))
+                                                p.get("lane"), edges=p.get("edges"))
                     except NotReady:
                         data = None                  # (the last session is loading: sent once it is in)
                 if data is not None:

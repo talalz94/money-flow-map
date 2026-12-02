@@ -34,6 +34,11 @@
       "items": {"type": "object", "required": ["id", "name"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}},
     "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}},
     "stocks": {"type": "array", "items": {"$ref": "#/$defs/stock"}},
+    "edges": {"type": "array", "description": "rotation among the groups (inferred, never observed): from the group dollars left to the one they went to",
+      "items": {"$ref": "#/$defs/edge"}},
+    "no_edge": {"type": "object", "description": "group id -> why it has no arrow: {code, text, ...}",
+      "additionalProperties": {"type": "object", "required": ["code", "text"]}},
+    "edges_basis": {"enum": ["relative", "absolute", "flow", "none"]},
     "method": {"type": "object"},
     "notices": {"type": "array", "items": {"type": "string"}}
   },
@@ -62,7 +67,14 @@
       "top": {"type": "array", "items": {"type": "object"}},
       "dominance": {"type": "object"}, "thin": {"type": "boolean"}, "approx_members": {"type": "integer"},
       "status": {"type": "string"},
-      "sessions": {"type": "integer"}, "rvol_basis": {"type": ["string", "null"]}}},
+      "sessions": {"type": "integer"}, "rvol_basis": {"type": ["string", "null"]},
+      "rel_z": {"$ref": "#/$defs/num", "description": "its return less its parent's, in that excess's own sigma"}}},
+    "edge": {"type": "object", "required": ["from", "to", "weight", "basis", "flow_confirmed"], "properties": {
+      "from": {"type": "string"}, "to": {"type": "string"}, "weight": {"type": "number"}, "share": {"type": "number"},
+      "corr": {"$ref": "#/$defs/num"}, "from_z": {"type": "number"}, "to_z": {"type": "number"},
+      "basis": {"enum": ["relative", "absolute", "flow"]},
+      "flow_confirmed": {"type": "boolean", "description": "the source's net buying pressure negative and the destination's positive (drawn solid)"},
+      "from_net_usd": {"$ref": "#/$defs/num"}, "to_net_usd": {"$ref": "#/$defs/num"}}},
     "stock": {"type": "object", "required": ["id", "symbol", "gross_usd", "net_usd"], "properties": {
       "id": {"type": "string"}, "symbol": {"type": "string"}, "name": {"type": "string"},
       "gross_usd": {"type": "number"}, "net_usd": {"type": "number"}, "phi": {"$ref": "#/$defs/num"}, "est_usd": {"type": "number"},

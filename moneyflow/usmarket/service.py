@@ -25,8 +25,8 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 from .. import clock, stats
-from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, reads, sessions, store, tables, taxonomy as tx
-from . import tree as T
+from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, reads, rotation, sessions, store, tables
+from . import taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
 from .sources import alpaca as A, reference
@@ -1043,20 +1043,45 @@ class UsMarketService:
         return self._stock_dict(i, sw["gross"], sw["net"], sw["est"], ret, base, False)
 
     def _reader(self, w, lane: str):
-        """A window's reads: (group(g), stock(i), the market's dollars, the tables of its baselines, Unclassified's
-        dollars). TODAY and 1H read a trade date's book; 1W and 1M add whole sessions."""
+        """A window's reads: group(g), stock(i), the market's dollars (mg), the tables of its baselines, the
+        Unclassified group's dollars (ug), and for rotation rel(g, parent, excess) and steps(groups, parent).
+        TODAY and 1H read a trade date's book; 1W and 1M add whole sessions."""
+        from types import SimpleNamespace
         un = self.tree.index.get(T.UNCLASSIFIED)
         if w.dates:
             sp = self._span(w, lane)
             mg = sum(sw["gross"] for sw, _ in sp[0])
-            ug = sum(sp[0][i][0]["gross"] for i in self.tree.members[un]) if un is not None else 0.0
-            return (lambda g: self._span_group(g, w, lane, mg, sp)), (lambda i: self._span_stock(i, w, lane, sp)), \
-                mg, self.tables, ug
+            dly = self.daily if w.tf == "1m" else None
+            return SimpleNamespace(
+                group=lambda g: self._span_group(g, w, lane, mg, sp), stock=lambda i: self._span_stock(i, w, lane, sp),
+                mg=mg, tables=self.tables,
+                ug=sum(sp[0][i][0]["gross"] for i in self.tree.members[un]) if un is not None else 0.0,
+                rel=lambda g, par, x: (self.tables.rel_span(g, par, len(w.dates), x, dly)
+                                       if self.tables is not None else None),
+                steps=lambda gs, par: self._span_steps(w, sp, gs, par))
         ctx = self._ctx(w)
         mg = self._market_gross(w, lane, ctx)
-        ug = reads.lane_sums(ctx[0].window(w.k0, w.k1, un, self._keep(w)), lane)[0] if un is not None else 0.0
-        return (lambda g: self._group(g, w, lane, mg, ctx)), (lambda i: self._stock_row(i, w, lane, ctx)), mg, \
-            ctx[2], ug
+        tbl = ctx[2] if w.session == "reg" else None
+        return SimpleNamespace(
+            group=lambda g: self._group(g, w, lane, mg, ctx), stock=lambda i: self._stock_row(i, w, lane, ctx),
+            mg=mg, tables=ctx[2],
+            ug=reads.lane_sums(ctx[0].window(w.k0, w.k1, un, self._keep(w)), lane)[0] if un is not None else 0.0,
+            rel=lambda g, par, x: tbl.rel_read(g, par, w.k0, w.k1, x) if (tbl is not None and len(tbl)) else None,
+            steps=lambda gs, par: rotation.excess(
+                rotation.book_steps(ctx[0], self.tree, self.weights, ctx[1], gs, par, w.k0, w.k1, 1), gs, par))
+
+    def _span_steps(self, w, sp, groups: list[int], par: int) -> dict:
+        """1W: 30-minute steps of the window's sessions; 1M: whole sessions (today's part from its book)."""
+        step = 6 if w.tf == "1w" else 0
+        dates = set(w.dates)
+        series = {g: (self.tables.span_steps(g, dates, step) if self.tables is not None else {}) for g in groups + [par]}
+        if sp[2]:
+            bk = self.book
+            prev = self._ctx(sessions.today_window(self.host.now(), "reg"))[1]
+            today = rotation.book_steps(bk, self.tree, self.weights, prev, groups, par, bvc.REG_OPEN_K, w.k1, step)
+            for g, ss in today.items():
+                series.setdefault(g, {}).update({(bk.date, j): v for j, v in ss.items()})
+        return rotation.excess(series, groups, par)
 
     def _market_gross(self, w, lane: str, ctx) -> float:
         return reads.lane_sums(ctx[0].window(w.k0, w.k1, 0, self._keep(w)), lane)[0]
@@ -1073,9 +1098,11 @@ class UsMarketService:
                 "state": b["state"]}, "rvol_at": tables.MIN_RVOL_DAYS, "z_at": tables.MIN_Z_DAYS}
 
     def snapshot(self, tf: str = "today", level: str = "sector", parent: str = T.MARKET, session: str = "reg",
-                 lane: str | None = None, sort: str | None = None, limit: int | None = None) -> dict:
+                 lane: str | None = None, sort: str | None = None, limit: int | None = None,
+                 edges: str | None = None) -> dict:
         lane = lane or self.s["api_default_lane"]
-        key = (self.gen, "snapshot", tf, level, parent, session, lane, sort, limit)
+        basis = edges or self.s["edges_basis"]
+        key = (self.gen, "snapshot", tf, level, parent, session, lane, sort, limit, basis)
         if key in self._frames:
             self._frames.move_to_end(key)
             return self._frames[key]
@@ -1083,7 +1110,8 @@ class UsMarketService:
         w = self._window(tf, session, now)
         if parent not in self.tree.index:
             raise KeyError(parent)
-        grp, stk, mg, tbl, ug = self._reader(w, lane)
+        rd = self._reader(w, lane)
+        grp, stk, mg, tbl, ug = rd.group, rd.stock, rd.mg, rd.tables, rd.ug
         mkt = grp(0)
         p = self.tree.index[parent]
         pg = mkt if p == 0 else grp(p)                                      # the group drilled into (its own read)
@@ -1091,10 +1119,20 @@ class UsMarketService:
         while a is not None:
             path.append({"id": self.tree.ids[a], "name": self.tree.name[a]})
             a = self.tree.parent[a]
+        edge_list, no_edge = [], {}
         if level == "stock":
             rows = [stk(i) for i in self._rows_for("stock", parent)]
         else:
-            rows = [grp(g) for g in self._rows_for(level, parent)]
+            gs = self._rows_for(level, parent)
+            rows = [grp(g) for g in gs]
+            pr = pg.get("ret_pct")
+            for g, r in zip(gs, rows):                                       # rotation: against the parent
+                x = (r["ret_pct"] - pr) / 100.0 if (r.get("ret_pct") is not None and pr is not None) else None
+                r["rel_z"] = rd.rel(g, p, x)
+            if basis != "none" and rows:
+                part = [self.tree.index[i] for i in rotation.eligible(rows, basis)[0]]
+                steps = rd.steps(part, p) if part else {}
+                edge_list, no_edge = rotation.edges(rows, basis, {self.tree.ids[g]: s for g, s in steps.items()})
         key_fn = {"net": lambda r: -abs(r.get("net_usd") or 0), "flow_z": lambda r: -abs(r.get("flow_z") or 0),
                   "rvol": lambda r: -(r.get("rvol") or 0), "z": lambda r: -abs(r.get("z") or 0)}.get(sort or "",
                                                                                                     lambda r: -(r.get("gross_usd") or 0))
@@ -1113,6 +1151,7 @@ class UsMarketService:
                                                        "rvol", "ret_pct", "z", "breadth", "est_share", "members",
                                                        "traded", "share", "baseline_sessions")},
                "path": path[::-1],
+               "edges": edge_list, "no_edge": no_edge, "edges_basis": basis,
                ("stocks" if level == "stock" else "groups"): rows,
                "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
                           "live": "IEX 1-min bars ÷ each stock's learned IEX share; the newest 16-21 min only"},
@@ -1129,7 +1168,7 @@ class UsMarketService:
         g = self.tree.index.get(gid)
         if g is None:
             raise KeyError(gid)
-        grp = self._reader(w, lane)[0]
+        grp = self._reader(w, lane).group
         r = grp(g)
         r["children"] = [grp(c) for c in self.tree.children[g]]
         return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
@@ -1143,7 +1182,7 @@ class UsMarketService:
         now = self.host.now()
         w = self._window(tf, session, now)
         return {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "session": session,
-                "lane": lane, "window": self._window_out(w, now), "stock": self._reader(w, lane)[1](i),
+                "lane": lane, "window": self._window_out(w, now), "stock": self._reader(w, lane).stock(i),
                 "notices": NOTICES}
 
     def movers(self, tf: str = "today", by: str = "flow_z", level: str = "stock", n: int = 10, session: str = "reg",
