@@ -102,6 +102,7 @@ class AlpacaStream(StreamConnector):
         # an incident on Alpaca's REST side): the ETFs' history comes from Yahoo, their prints from the stream
         self.rest_refused = False
         self.accepted = False               # a login of the stream's accepted (auth_failed: refused since)
+        self.last_print = None              # the newest trade or quote received (the REST fallback's silence check)
 
     def add(self, symbol: str, inst) -> None:
         self.subs[symbol.upper()] = inst
@@ -203,6 +204,7 @@ class AlpacaStream(StreamConnector):
                 inst = self.subs.get(m["S"])
                 if inst is None:
                     continue
+                self.last_print = recv
                 ts = clock.parse_iso(m["t"])
                 p, size = float(m["p"]), float(m.get("s", 0))
                 inst.extra["last_trade"] = p
@@ -215,6 +217,7 @@ class AlpacaStream(StreamConnector):
                 inst = self.subs.get(m["S"])
                 if inst is None:
                     continue
+                self.last_print = recv
                 bp, ap = float(m.get("bp") or 0), float(m.get("ap") or 0)
                 inst.extra["bid"], inst.extra["ask"] = bp, ap
                 if self._mid_ok(inst):
@@ -297,6 +300,7 @@ class AlpacaFallback(PollConnector):
         self.stream = stream
         self.interval = 20.0
         self.started = self.now()
+        self.asked = False              # the last round asked REST (next_interval)
 
     def available(self):
         return self.stream.available()
@@ -305,8 +309,8 @@ class AlpacaFallback(PollConnector):
     def auth_failed(self) -> bool:
         return bool(getattr(self.stream, "auth_failed", False))
 
-    # a stream connected but silent this long in a session is asked about (one REST request a round): a
-    # stalled stream, or a day nothing trades (whose old trades are a real answer all the same)
+    # a stream connected but silent (no trade or quote) this long in a session is asked about (one REST request
+    # a round): a stalled stream, or a day nothing trades (whose old trades are a real answer all the same)
     STREAM_QUIET_S = 60.0
 
     def heard(self, result, now: float) -> float | None:
@@ -341,6 +345,7 @@ class AlpacaFallback(PollConnector):
     async def poll(self):
         # (a round that stands by asks nothing: it counts as the feed heard as far as the network is known
         # up, heard(); with the keys refused not at all: Engine._feed_seen)
+        self.asked = False
         if self.auth_failed:
             self.health.detail = KEYS_REFUSED
             return STANDBY
@@ -349,7 +354,9 @@ class AlpacaFallback(PollConnector):
             return STANDBY
         now, subs = self.now(), self.stream.subs.values()
         if self.stream.health.state == "connected" and self.stream.ws is not None:
-            if now - (getattr(self.stream.health, "last_msg", None) or 0.0) <= self.STREAM_QUIET_S:
+            # its prints, not any message: a stalled stream reconnects every 10 minutes (its idle limit), and the
+            # login and subscription messages stood the fallback by for a round, 60 s (a minute carried each time)
+            if now - (getattr(self.stream, "last_print", None) or 0.0) <= self.STREAM_QUIET_S:
                 self.health.detail = "standby (stream connected)"
                 return STANDBY
             self.health.detail = "asking (stream connected but silent)"     # (the market shut: below)
@@ -360,6 +367,7 @@ class AlpacaFallback(PollConnector):
             self.health.detail = "standby (US market closed)"
             return STANDBY
         url = f"{self.cfg.get('rest_url', 'https://data.alpaca.markets')}/v2/stocks/trades/latest"
+        self.asked = True
         try:
             j = await self.get_json(url, params={"symbols": ",".join(sorted(self.stream.subs)),
                                                  "feed": self.cfg.get("feed", "iex")}, headers=_hdr(self.keys))
@@ -377,7 +385,10 @@ class AlpacaFallback(PollConnector):
             self.health.detail = "polling (stream down)"
 
     def next_interval(self):
-        return 20.0 if self.stream.health.state != "connected" else 60.0
+        # 20 s whenever a round asks (the stream down, or connected but silent: a stalled stream asked about once
+        # a minute gave each of its minutes the trade of the minute before, flagged live: 20 of 20 in the review's
+        # run) or the stream is not connected; 60 s standing by beside a stream that delivers (nothing asked)
+        return 20.0 if self.asked or self.stream.health.state != "connected" else 60.0
 
     # nothing heard this long when a round fails: the network is down
     NET_DOWN_S, NET_POLL_S = 30.0, 2.0

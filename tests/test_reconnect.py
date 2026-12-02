@@ -2465,7 +2465,7 @@ def test_a_standby_round_of_the_alpaca_fallback_counts_as_far_as_the_network_is_
     from moneyflow.series import Instrument
     t = ny_ts(2026, 11, 24, 10, 0)                                     # a session
     stream = types.SimpleNamespace(health=types.SimpleNamespace(state="connected", last_msg=t - 5), ws=object(),
-                                   refused_until=0.0, available=lambda: (True, ""),
+                                   refused_until=0.0, available=lambda: (True, ""), last_print=t - 5,
                                    subs={"SPY": Instrument("alpaca:SPY", "alpaca", "SPY", "us_regular")})
     other = types.SimpleNamespace(health=types.SimpleNamespace(last_msg=t - 2))      # another stream (Binance's)
     ctx = ctx_for(None)
@@ -2503,10 +2503,10 @@ def test_a_standby_round_of_the_alpaca_fallback_counts_as_far_as_the_network_is_
     one_round()                                              # the stream up: as far as the newest message
     assert fb.health.state == "ok" and fb.health.last_ok == t - 2 and not asked
     assert fb.health.detail == "standby (stream connected)"              # shown (it was wiped)
-    stream.health.last_msg = other.health.last_msg = t - 40  # the network down since: not noticed yet
+    stream.health.last_msg = other.health.last_msg = stream.last_print = t - 40   # the network down since: not noticed yet
     one_round()
     assert fb.health.last_ok == t - 40 and fb.health.detail == "standby (stream connected)" and not asked
-    stream.health.last_msg, other.health.last_msg = t - 90, t - 1        # the stream silent a minute and more
+    stream.health.last_msg, other.health.last_msg, stream.last_print = t - 90, t - 1, t - 90   # the stream silent a minute and more
     one_round()
     assert asked and fb.health.last_ok == t and fb.health.detail == "asking (stream connected but silent)"
     assert stream.subs["SPY"].price == 600.5
@@ -4397,3 +4397,52 @@ def test_the_legs_pricing_at_a_start_waits_for_finnhub_and_does_not_hold_the_dow
     else:
         assert len(asked) == len(legs) and peak[0] == len(legs)     # every leg at once
         assert all(leg.price == leg.price for leg in legs)
+
+
+
+# ── round 22: a stalled stream asked about every 20 s ──────────────────────────────────────────────────
+def test_a_stalled_stream_is_asked_about_every_20_seconds_as_a_dropped_one():
+    """REST accepting the keys and the stream connected but silent in a session (stalled): the fallback asked
+    for the ETFs' latest trades, but its next round came 60 s later, as beside a stream that delivers, and each
+    stalled minute held the trade of the minute before, flagged live (20 of 20 in the review's run). A round
+    that asks waits 20 s, as with the stream down: about 3 requests a minute. Silent means no print: the
+    stalled stream's idle reconnect (every 10 minutes) sends a login and a subscription, which stood the
+    fallback by for a round, 60 s, and carried a minute. Beside a stream that delivers, 60 s and nothing
+    asked."""
+    from conftest import ny_ts
+    from moneyflow.connectors.alpaca import AlpacaFallback
+    from moneyflow.series import Instrument
+    t = ny_ts(2026, 11, 24, 10, 0)                                     # a session
+    stream = types.SimpleNamespace(health=types.SimpleNamespace(state="connected", last_msg=t - 5), ws=object(),
+                                   refused_until=0.0, available=lambda: (True, ""), last_print=t - 5,
+                                   subs={"SPY": Instrument("alpaca:SPY", "alpaca", "SPY", "us_regular")})
+    ctx = ctx_for(None)
+    ctx.clock = clock.Clock(fixed=t)
+    fb = AlpacaFallback(ctx, {}, stream)
+    ctx.engine.connectors = {"alpaca": stream, "alpaca_rest": fb}
+    fb.started -= 60                                         # (past its first 30 s)
+    asked, waits = [], []
+    stall = (t + 120, t + 420)                               # silent (connected) from 10:02 to 10:07
+
+    async def get_json(url, params=None, headers=None, timeout=30):
+        asked.append(ctx.clock.now())
+        return {"trades": {"SPY": {"p": 600.5, "t": "2026-11-24T15:00:00Z"}}}
+
+    async def sleep(seconds):                                # the waits between rounds, on a virtual clock
+        waits.append(seconds)
+        now = ctx.clock.now() + seconds
+        if now >= t + 600:
+            raise asyncio.CancelledError
+        ctx.clock.set_fixed(now)
+        if not stall[0] <= now < stall[1]:
+            stream.health.last_msg = stream.last_print = now - 1        # the stream delivers
+        elif now == t + 300:
+            stream.health.last_msg = now - 1                 # its idle reconnect: a login, no print
+        await asyncio.sleep(0)
+    fb.get_json, fb.sleep = get_json, sleep
+
+    async def go():
+        await asyncio.gather(asyncio.ensure_future(fb.run()), return_exceptions=True)
+    asyncio.run(go())
+    assert asked == [t + 120 + 20 * k for k in range(15)]   # through the stall, every 20 s: 3 a minute
+    assert waits == [60.0] * 2 + [20.0] * 15 + [60.0] * 3   # beside a stream that delivers: 60 s, nothing asked

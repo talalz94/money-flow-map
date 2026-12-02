@@ -858,9 +858,14 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
     no trade at all (an unscheduled closure, IEX silent) ran a back-fill about every 67 s. The
     sixteenth counted every one as now: a round in the half-minute before a dropped connection is
     noticed covered the next minute, and one across 16:00 the 15:59 minute and the night after it,
-    at the price from before the outage. A stream connected but silent for a minute in a session is
-    asked about (one request a round): a stalled stream's minutes get real prices, and on a day
-    nothing trades the old trades are a real answer all the same.
+    at the price from before the outage. A stream connected but silent for a minute in a session (no
+    trade or quote: a reconnect's login is none) is asked about every 20 s, as a dropped one (one
+    request a round): a stalled stream's minutes get real prices, and on a day nothing trades the old
+    trades are a real answer all the same. Asked once a minute, as when standing by beside a stream
+    that delivers, and stood by for a round at each of its reconnects (its idle limit, every 10
+    minutes), a stalled stream's minutes each held the trade of the minute before, flagged live: in
+    the review's 25-minute stall 25 of 25 wrong; now 1, its first, which ends before the minute's
+    silence is noticed (about 3 requests a minute meanwhile).
   - That holds before an ETF's first trade of the run too, once its feed has reported (any message:
     the stream's login counts). Started on a weekend or before the open, with the PC then asleep (or
     the network down) over one or more sessions, an ETF had those sessions carried from the cache's
