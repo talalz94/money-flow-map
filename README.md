@@ -1053,7 +1053,7 @@ python tools/measure_resources.py --minutes 10 --clients 1  # with one dashboard
   at most every 5 minutes. The fallback's standby counted other streams' messages as theirs: over a
   dropped stream the last print was carried into every minute, flagged live, never back-filled, and
   so cached (a 30-minute 406 drop: 30 of 30 minutes wrong, flagged live; now 30 right, refilled 6
-  times, 140 Yahoo requests).
+  times, 120 Yahoo requests over the drop and 20 when the stream came back).
   Refusing the stream too, the back-fill at such a login read the ETFs as without a key again 15 s
   later, stale until the close. Refused before any accepted login, the keys are refused everywhere,
   as above.
@@ -2104,7 +2104,7 @@ reproductions (the real engine on a virtual clock, every provider stubbed), 297e
 
 | | Before | Now |
 |---|---|---|
-| **Alpaca's REST refusing the keys, its stream refused (406) 10:30-11:00** | SPY's 30 minutes carried and flagged live (30 of 30 wrong, 6 of 6 five-minute steps), and so cached; 0 back-fills | 30 of 30 right: refilled from Yahoo every 5 minutes (6 refills, 140 Yahoo requests from 10:30) |
+| **Alpaca's REST refusing the keys, its stream refused (406) 10:30-11:00** | SPY's 30 minutes carried and flagged live (30 of 30 wrong, 6 of 6 five-minute steps), and so cached; 0 back-fills | 30 of 30 right: refilled from Yahoo every 5 minutes (6 refills, 120 Yahoo requests over the drop; 20 more when the stream came back) |
 | **The same, the stream unreachable** | 28 of 30 wrong and flagged live, 2 more after | 30 of 30 right, and the 39 after |
 | **REST accepting the keys** (the control) | 30 of 30 right, 0 back-fills | the same |
 | **No Finnhub key** (08:00-12:00) | the legs priced once from Yahoo and carried: the dollar's grids a flat line (231 of 235 minutes wrong), 1H +0.00%, z 0, stale; 8 Yahoo requests | the legs keep no price: the dollar ICE's as of the start, stale, its minutes unknown, 1H warming up; 2 requests |
