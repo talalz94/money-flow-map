@@ -297,15 +297,15 @@ def test_an_etfs_pre_and_post_market_bars_are_kept_aside_and_its_session_close_c
     close, sat, mon = ny_ts(2026, 11, 20, 16, 0), ny_ts(2026, 11, 21, 12, 0), ny_ts(2026, 11, 23, 9, 0)
     rows = [(close - 3600 + 300 * i, 690.0 + i) for i in range(12)]           # the last hour: 701 at 15:55
     rows += [(close + 300 * i, 693.89) for i in range(48)]                    # post-market prints, 16:00-20:00
-    inst.seed("g5", rows, sat)
+    inst.seed("g5", rows, sat, ext_feed="iex")
     shut = range(int(close // G5_STEP), int(sat // G5_STEP))
     assert all(inst.g5.get(k) == 701.0 and not inst.g5.is_live(k) for k in shut)
     assert inst.price == 701.0 and inst.ts == close
     e = inst.ext                                            # the extended reading: the last post-market bar
-    assert (e["price"], e["ts"], e["kind"], e["session"]) == (693.89, ny_ts(2026, 11, 20, 20, 0) - 1, "bar", "post")
+    assert (e["price"], e["ts"], e["kind"], e["session"], e["feed"]) == (693.89, ny_ts(2026, 11, 20, 20, 0) - 1, "bar", "post", "iex")
     # Monday 9:00: downloaded from the cache's end (Saturday), only the morning's pre-market prints came
     pre = [(ny_ts(2026, 11, 23, 4, 0) + 300 * i, 707.0) for i in range(60)]
-    inst.seed("g5", pre, mon, since=sat - 600)
+    inst.seed("g5", pre, mon, since=sat - 600, ext_feed="iex")
     assert all(inst.g5.get(k) == 701.0 for k in range(int(close // G5_STEP), int(mon // G5_STEP)))
     assert stats.price_at(inst, ny_ts(2026, 11, 22, 17, 0), mon) == 701.0    # TODAY's start: Friday's close
     assert inst.price == 701.0 and inst.ext["price"] == 707.0 and inst.ext["session"] == "pre"

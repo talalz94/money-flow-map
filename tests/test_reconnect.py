@@ -1713,7 +1713,8 @@ def test_without_a_key_an_etf_keeps_its_today_start_all_weekend(when, cfg, keys,
     asyncio.run(eng.seed_history())
     spy = eng.instruments["alpaca:SPY"]
     assert stats.window_return(spy, stats.window_for("today", now), now)[1] == 0.0
-    assert spy.g1.get(int(now // G1_STEP) - 1) == 612.0 and spy.ext["price"] == 612.5
+    # (Yahoo's 16:00 point is the closing auction, not an after-hours trade: no extended reading from it)
+    assert spy.g1.get(int(now // G1_STEP) - 1) == 612.0 and spy.ext is None
 
 
 def test_live_prices_while_downloads_fail_wake_the_backfill_once_not_each_time(cfg, keys, monkeypatch, tmp_path):

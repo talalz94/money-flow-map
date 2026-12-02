@@ -259,3 +259,104 @@ def test_no_extended_reading_in_the_regular_session(cfg, keys):
     t = one_tf(eng.snapshot(), "today")
     nodes = {n["id"]: n for n in t["nodes"]}
     assert all(r.get("extended") is None for r in nodes["ndx"]["reference"])
+
+
+# ── round 23: only a feed that covers the extended hours gives a reading, labelled with that feed ─────────────
+def _yahoo_day(day_close_ts, close=600.0, auction=600.56):
+    """Yahoo's chart of a day (no key): regular-session bars and its last point, the 16:00 closing print."""
+    from moneyflow.series import G5_STEP
+    k0 = int((day_close_ts - 6.5 * 3600) // G5_STEP)
+    return [(k * G5_STEP, close) for k in range(k0, int(day_close_ts // G5_STEP))] + [(day_close_ts, auction)]
+
+
+def test_yahoos_closing_print_is_no_extended_reading():
+    """Found in review: without a live Alpaca feed, Yahoo's 16:00 closing print was shown on every ETF row as
+    a post-market reading labelled "IEX only", all evening and weekend. Yahoo's chart is the regular session:
+    no reading from it. Alpaca's download names its feed: its post-market bars are one, labelled so."""
+    from moneyflow.series import Instrument
+    close_ts = ny_ts(2026, 12, 11, 16, 0)
+    sat = ny_ts(2026, 12, 12, 12, 0)
+    yahoo = Instrument("alpaca:QQQ", "alpaca", "QQQ", "us_regular")
+    yahoo.seed("g5", _yahoo_day(close_ts), sat)                     # (the keyless path: no ext_feed)
+    assert yahoo.price == 600.0 and yahoo.ext is None
+    iex = Instrument("alpaca:QQQ", "alpaca", "QQQ", "us_regular")
+    iex.seed("g5", _yahoo_day(close_ts) + [(close_ts + 900, 601.0)], sat, ext_feed="iex")
+    assert iex.ext["price"] == 601.0 and iex.ext["session"] == "post" and iex.ext["feed"] == "iex"
+
+
+def test_late_prints_count_prints_not_the_downloads_own_bars():
+    """Found in review: the 1-minute grid's newest post-market bar (16:12:59) is older than the 5-minute one's
+    (16:14:59): counted as a late print, and one more with every back-fill. A bar is no print; a live print
+    reported after a newer one still is."""
+    from moneyflow.series import G1_STEP, G5_STEP, Instrument
+    close_ts = ny_ts(2026, 12, 7, 16, 0)
+    inst = Instrument("alpaca:SPY", "alpaca", "SPY", "us_regular")
+    last = ny_ts(2026, 12, 7, 16, 12)                               # the newest post-market trade
+    reg5 = [(k * G5_STEP, 680.0) for k in range(int((close_ts - 3600) // G5_STEP), int(close_ts // G5_STEP))]
+    reg1 = [(k * G1_STEP, 680.0) for k in range(int((close_ts - 3600) // G1_STEP), int(close_ts // G1_STEP))]
+    now = ny_ts(2026, 12, 7, 18, 0)
+    for _ in range(2):                                              # the start's download, then a back-fill's
+        inst.seed("g5", reg5 + [(int(last // G5_STEP) * G5_STEP, 681.0)], now, ext_feed="iex")
+        inst.seed("g1", reg1 + [(int(last // G1_STEP) * G1_STEP, 681.0)], now, ext_feed="iex")
+    assert inst.ext["price"] == 681.0 and inst.ext["prints"] == 0 and inst.ext["late"] == 0
+    p = ny_ts(2026, 12, 7, 16, 30)
+    inst.on_price(681.5, p, p + 1)                                  # a live post-market print
+    inst.on_price(681.2, p - 60, p + 2)                             # one reported after it
+    assert inst.ext["price"] == 681.5 and inst.ext["prints"] == 1 and inst.ext["late"] == 1
+
+
+def _keyless_engine(cfg, keys, now):
+    """An engine at `now` whose Alpaca connectors have no key: the ETFs read as without one."""
+    eng = filled_engine_at(cfg, keys, now)
+    eng.make_connectors()
+    for name in ("alpaca", "alpaca_rest"):
+        eng.connectors[name].available = lambda: (False, "no ALPACA_KEY_ID / ALPACA_SECRET")
+    return eng
+
+
+def test_without_a_live_feed_the_etfs_say_why_there_is_no_extended_reading(cfg, keys):
+    """hours_code.md §4: keyless mode has no extended or night reading, "and the UI should say so". With a live
+    feed, no note: a reading comes with its next print. Not in the regular session either."""
+    from moneyflow.server import one_tf
+    sat = ny_ts(2026, 12, 12, 12, 0)
+    eng = _keyless_engine(cfg, keys, sat)
+    for i in eng.instruments.values():
+        if i.source == "alpaca":
+            i.ext = None
+    t = one_tf(eng.snapshot(), "today")
+    nodes = {n["id"]: n for n in t["nodes"]}
+    ref = next(r for r in nodes["ndx"]["reference"] if r["symbol"] == "QQQ")
+    assert ref["extended"] is None and "no live Alpaca feed" in ref["extended_note"]
+    assert nodes["bonds"]["extended"] is None and "no live Alpaca feed" in nodes["bonds"]["extended_note"]
+    keyed = filled_engine_at(cfg, keys, sat)
+    keyed.make_connectors()                                         # (the keys: a live feed)
+    for i in keyed.instruments.values():
+        if i.source == "alpaca":
+            i.ext = None
+    t = one_tf(keyed.snapshot(), "today")
+    nodes = {n["id"]: n for n in t["nodes"]}
+    assert all(r.get("extended_note") is None for r in nodes["ndx"]["reference"])
+    mon = ny_ts(2026, 12, 14, 11, 0)
+    t = one_tf(_keyless_engine(cfg, keys, mon).snapshot(), "today")
+    assert all(r.get("extended_note") is None for n in t["nodes"] for r in n.get("reference") or [])
+
+
+def test_the_reading_names_the_feed_it_came_from(cfg, keys):
+    """A download's bars on the SIP feed are labelled SIP though the stream is IEX's; a live print is the
+    stream's (IEX here)."""
+    from moneyflow.server import one_tf
+    now = ny_ts(2026, 12, 7, 18, 0)
+    eng = filled_engine_at(cfg, keys, now)
+    qqq = eng.instruments["alpaca:QQQ"]
+    qqq.price, qqq.ts = 500.0, ny_ts(2026, 12, 7, 16, 0)
+    qqq.ext = None
+    qqq._on_ext(500.5, now - 600, now, "bar", prints=0, feed="sip")
+    ref = lambda: next(r for r in {n["id"]: n for n in one_tf(eng.snapshot(), "today")["nodes"]}["ndx"]["reference"]  # noqa: E731
+                       if r["symbol"] == "QQQ")
+    e = ref()["extended"]
+    assert e["feed"] == "sip" and e["coverage"].startswith("SIP") and e["kind"] == "bar"
+    eng._cache.clear()
+    eng._snap_cache = None
+    qqq.on_price(500.8, now - 60, now - 59)                          # a live post-market print: the stream's feed
+    e = ref()["extended"]
+    assert e["feed"] == "iex" and e["coverage"].startswith("IEX only") and e["price"] == 500.8

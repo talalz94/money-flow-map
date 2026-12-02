@@ -47,6 +47,9 @@ def _on_5min(t: float) -> float:
     missed until the first 1-minute bar."""
     return math.floor(t / 300.0) * 300.0
 
+# What each Alpaca feed covers of an ETF's hours outside its regular session (the extended reading's label)
+EXT_COVERAGE = {"iex": "IEX only: 08:00-09:30 and 16:00-17:00 New York, nothing at night",
+                "sip": "SIP: every venue's prints, the night session's included"}
 SOURCE_NAMES = {
     "binance_spot": "Binance spot", "binance_fut": "Binance USD-M perpetual", "alpaca": "Alpaca IEX",
     "finnhub": "Finnhub (OANDA FX)", "coinbase": "Coinbase", "hyperliquid": "Hyperliquid", "yahoo": "Yahoo",
@@ -897,9 +900,10 @@ class Engine:
                     # Skipped, the time off stayed empty and TODAY unknown all day.
                     rows = b5.get(i.symbol, [])
                     i.seed("g5", [(t, c) for t, c, _ in rows], now, [(t, q, math.nan) for t, _, q in rows], since=since5,
-                           last_trade=last.get(i.symbol))
+                           last_trade=last.get(i.symbol), ext_feed=feed)
                     rows1 = b1.get(i.symbol, [])
-                    i.seed("g1", [(t, c) for t, c, _ in rows1], now, since=since1, last_trade=last.get(i.symbol))
+                    i.seed("g1", [(t, c) for t, c, _ in rows1], now, since=since1, last_trade=last.get(i.symbol),
+                           ext_feed=feed)
                     i.downloaded(since5)
                     st["ok"].append(i.key)
             except Unauthorized as e:
@@ -1457,6 +1461,8 @@ class Engine:
         out["derivatives"] = self._derivs(s, w, now)
         out["reference"] = [self._ref(rc, ri, s, w, now) for rc, ri in s.refs]
         out["extended"] = self._extended(inst.primary if isinstance(inst, Stitched) else inst, now)
+        out["extended_note"] = (None if out["extended"] is not None
+                                else self._extended_note(inst.primary if isinstance(inst, Stitched) else inst, now))
         if isinstance(inst, StablecoinShare):
             out["extra"] = self._stable_extra(inst, now)
         if isinstance(inst, DXY):
@@ -1507,27 +1513,40 @@ class Engine:
                 "price": ri.price if isnum(ri.price) else None, "change_pct": round(pct, 3) if isnum(pct) else None,
                 "basis_pct": basis, "age_s": None if ri.age(now) is None else round(ri.age(now), 1), "status": st,
                 "latency_ms": None if (lm := ri.latency_ms()) is None else round(lm, 1),
-                "extended": self._extended(ri, now)}
+                "extended": (x := self._extended(ri, now)), "extended_note": None if x is not None else self._extended_note(ri, now)}
 
     def _extended(self, inst, now: float) -> dict | None:
         """An ETF's extended or night reading while its regular session is shut: its newest print outside
         that session (Instrument.ext) against the regular close the windows measure from. Display only: it
-        never enters σ, z, a window, an arrow or the risk meter, and never makes the night live. Its feed's
-        coverage is said: IEX trades 08:00-17:00 New York, nothing at night."""
+        never enters σ, z, a window, an arrow or the risk meter, and never makes the night live. The feed it
+        came from is said, with what that feed covers: IEX trades 08:00-17:00 New York, nothing at night.
+        Only a feed that covers those hours gives one: Alpaca's stream, or its download's bars on their feed
+        (Yahoo's chart, without a key, is the regular session: its 16:00 point is the closing auction)."""
         e = getattr(inst, "ext", None)
         if e is None or inst.hours != "us_regular" or clock.market_open("us_regular", now):
             return None
         anchor, anchor_ts = inst.price, inst.ts
         if not isnum(anchor) or anchor <= 0 or (anchor_ts is not None and e["ts"] <= anchor_ts):
             return None
-        url = str(self.cfg.get("connectors", {}).get("alpaca", {}).get("ws_url", "/v2/iex"))
-        coverage = (("IEX only: 08:00-09:30 and 16:00-17:00 New York, nothing at night" if "/iex" in url
-                     else "SIP: every venue's prints, the night session's included") if inst.source == "alpaca" else None)
+        feed = None
+        if inst.source == "alpaca":         # a download's bars name their feed; a live print is the stream's
+            url = str(self.cfg.get("connectors", {}).get("alpaca", {}).get("ws_url", "/v2/iex"))
+            feed = e.get("feed") or ("iex" if "/iex" in url else "sip")
         return {"symbol": inst.symbol, "session": e["session"], "kind": e["kind"], "price": e["price"],
                 "change_pct_vs_regular_close": round((e["price"] / anchor - 1) * 100, 3),
                 "anchor_ts": clock.iso(anchor_ts), "age_s": round(max(0.0, now - e["ts"]), 1),
-                "prints": e["prints"], "late_prints": e["late"], "source": e["source"], "coverage": coverage,
-                "indicative": True, "label": "indicative, thin"}
+                "prints": e["prints"], "late_prints": e["late"], "source": e["source"], "feed": feed,
+                "coverage": EXT_COVERAGE.get(feed), "indicative": True, "label": "indicative, thin"}
+
+    def _extended_note(self, inst, now: float) -> str | None:
+        """Why an Alpaca ETF has no extended reading while its regular session is shut, when no feed covers
+        those hours: no Alpaca key, the keys refused or Alpaca off (its history then comes from Yahoo's
+        chart, the regular session only). None otherwise (a live feed: a reading comes with its next print)."""
+        if inst.source != "alpaca" or inst.hours != "us_regular" or clock.market_open("us_regular", now):
+            return None
+        if self._feed_expected("alpaca"):
+            return None
+        return "no extended-hours reading: no live Alpaca feed (Yahoo's history is the regular session only)"
 
     def _stable_extra(self, inst: StablecoinShare, now: float) -> dict:
         sup = self.stable_supply or {}

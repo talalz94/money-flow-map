@@ -459,7 +459,11 @@ moves it, or turns the night session off.
   measure from, with its session, age, prints and the feed's coverage, labelled "indicative, thin". It
   is never live: **IEX (the default feed) trades 08:00-17:00 only, nothing at night**, nor do NYSE, NYSE
   American, NYSE National, Cboe BZX, BYX or EDGA. With the paid SIP feed the night's prints reach the
-  extended reading, and its night volume is kept out of the volume, whose baselines have none. The
+  extended reading, and its night volume is kept out of the volume, whose baselines have none. Only a feed
+  that covers those hours gives a reading, and it names that feed (a download's bars their own, a live
+  print the stream's): **without a live Alpaca feed** (no key, the keys refused, Alpaca off) there is
+  none, as Yahoo's history is the regular session (its last point is the 16:00 closing auction, not an
+  after-hours trade), and the tooltip says so ("no extended-hours reading: no live Alpaca feed"). The
   perpetuals (NDX, SPX, the stock slot) keep their 24/7 index and their σ: whether their night moves
   change once the exchanges trade at night is to be measured after the launch, not assumed.
 
@@ -718,8 +722,9 @@ ws.onmessage = (m) => { const s = JSON.parse(m.data).data; console.log(s.risk.la
             "reference": [{"symbol": "QQQ", "source": "alpaca", "price": 635.76, "status": "closed",
                            "extended": {"symbol": "QQQ", "session": "post", "kind": "trade", "price": 636.41,
                                         "change_pct_vs_regular_close": 0.102, "age_s": 312, "prints": 14,
-                                        "indicative": true, "label": "indicative, thin",
-                                        "coverage": "IEX only: 08:00-09:30 and 16:00-17:00 New York, nothing at night"}}],
+                                        "indicative": true, "label": "indicative, thin", "feed": "iex",
+                                        "coverage": "IEX only: 08:00-09:30 and 16:00-17:00 New York, nothing at night"},
+                           "extended_note": null}],
             "spark": [-0.04, 0.03, "..."], "no_edge": null},
            {"id": "oil", "label": "Crude Oil (WTI)", "z": -0.4, "...": "...",
             "no_edge": {"code": "neutral", "text": "No arrow: it moved -0.4σ, inside ±0.5σ, too small to count as money moving in or out."}},
@@ -2189,6 +2194,18 @@ minutes) would have run all night; the IEX stream now keeps that limit to IEX's 
 An ETF's extended reading replaces the never-shown `ext_price`: newest by event time, late prints counted
 apart, starting again at each session print; night trades and night bars stay out of the volume.
 - **Tests: 431 pass** (and 1 skipped on a clean copy).
+
+**The twenty-third round (3 Dec 2026): the extended reading only from a feed that covers it.** Found in
+review:
+- Without a live Alpaca feed (no key, the keys refused, Alpaca off), Yahoo's 16:00 closing print became
+  every ETF's "post-market" reading, labelled "IEX only", all evening and weekend: the closing auction
+  shown as an after-hours IEX trade. Yahoo's chart is the regular session, so it gives no reading now. A
+  download's bars give one only from Alpaca, labelled with the feed they came on (a live print: the
+  stream's). Without a live feed the tooltip says why there is none (`extended_note` in the API).
+- `late_prints` counted the download's own bars (the 1-minute grid's newest after the 5-minute one's, one
+  more with every back-fill). It counts prints reported after a newer one now, as meant (the night's ATS
+  prints at 21:00, Form U).
+- **Tests: 435 pass** (and 1 skipped on a clean copy).
 
 ---
 

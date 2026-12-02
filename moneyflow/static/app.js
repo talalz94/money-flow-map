@@ -37,6 +37,8 @@
   const extRow = (e) => `<div class="row"><span>${esc(e.symbol)} ${esc(US_SESSION[e.session] || e.session)}</span><span>${fmtPx(e.price)} ` +
     `<span class="${cls(e.change_pct_vs_regular_close)}">${fmtPct(e.change_pct_vs_regular_close)}</span> <span class="muted">vs its regular close · ` +
     `${esc(e.label)} · ${fmtAge(e.age_s)}${e.coverage ? " · " + esc(e.coverage) : ""}</span></span></div>`;
+  // none, and why, when no feed covers those hours (no live Alpaca feed: Yahoo's history is the regular session)
+  const extNote = (sym, t) => `<div class="row"><span>${sym ? esc(sym) + " extended" : "Extended"} hours</span><span class="muted">${esc(t)}</span></div>`;
   const usSession = (m) => { const u = m.us_session; if (!u) return m.us_equities;
     const s = US_SESSION[u.session] || u.session;
     return (u.session === "overnight" || u.session === "pause") && u.trade_date ? `${s} (trade date ${u.trade_date})` : s; };
@@ -457,10 +459,12 @@
       if (dv.oi_change_pct != null) h += `<div class="row"><span>Open interest (window)</span><span class="${cls(dv.oi_change_pct)}">${fmtPct(dv.oi_change_pct)}</span></div>`;
     }
     if (n.extended) h += extRow(n.extended);                       // (the bonds node: TLT's)
+    else if (n.extended_note) h += extNote("", n.extended_note);
     for (const r of n.reference || []) {
       h += `<div class="row"><span>${esc(r.symbol)} (${esc(r.source_name)})</span><span>${fmtPx(r.price)} ${statusBadge(r.status)}` +
         `${r.basis_pct != null ? ` <span class="muted">basis ${fmtPct(r.basis_pct, 2)}</span>` : ""}</span></div>`;
       if (r.extended) h += extRow(r.extended);
+      else if (r.extended_note) h += extNote(r.symbol, r.extended_note);
     }
     if (ex.supply_usd) {
       h += `<div class="row"><span>Stablecoin supply</span><span>$${(ex.supply_usd / 1e9).toFixed(1)}B</span></div>`;

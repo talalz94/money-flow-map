@@ -303,22 +303,25 @@ class Instrument:
             self._k1, self._k5 = int(ev // G1_STEP), int(ev // G5_STEP)
         self._open_any = True
 
-    def _on_ext(self, price: float, ev: float, recv_ts: float, kind: str, prints: int = 1) -> None:
+    def _on_ext(self, price: float, ev: float, recv_ts: float, kind: str, prints: int = 1,
+                feed: str | None = None) -> None:
         """An ETF's print outside its regular session: the extended reading, newest by event time. One
         older than the newest was reported late (the night's ATS prints at 21:00, Form U): counted, not
-        shown. One older than the session's last print is not shown at all."""
+        shown. One older than the session's last print is not shown at all. `feed`: the feed it came
+        from when known ("iex", "sip": a download's), else the stream's."""
         e = self.ext
         if e is not None and self.ts is not None and e["ts"] < self.ts:
             e = self.ext = None             # (from before the session's last print: a new stretch)
         if e is not None and ev < e["ts"]:
-            e["late"] += 1
+            if prints:                      # (a downloaded bar older than the newest is the download's own
+                e["late"] += 1              # overlap, e.g. the 1-minute grid's after the 5-minute one's: no print)
             return
         if self.ts is not None and ev <= self.ts:
             return
         if e is None:
             e = self.ext = {"prints": 0, "late": 0}
         e.update(price=price, ts=ev, recv_ts=recv_ts, kind=kind, session=clock.us_equity_session(ev),
-                 source=self.source)
+                 source=self.source, feed=feed)
         e["prints"] += prints
 
     @property
@@ -552,7 +555,7 @@ class Instrument:
     # ── history ─────────────────────────────────────────────────────────────────────────────
     def seed(self, grid: str, closes: list[tuple[float, float]], until: float,
              volumes: list[tuple[float, float, float]] | None = None, since: float | None = None,
-             last_trade: float | None = None) -> int:
+             last_trade: float | None = None, ext_feed: str | None = None) -> int:
         """Load history: `closes` = [(step_start_ts, close)], sorted. Fills from the first close up to
         `until` with carry-forward; the live flag follows the market-hours profile. `since`: where a
         download from a venue with bars only for steps that traded (IEX) began: no bar between there
@@ -560,7 +563,9 @@ class Instrument:
         holds for an answer with no bar at all too (a weekend, a holiday, before an ETF's first print),
         over shut hours and over open ones up to the symbol's own limit (quiet_limit_s), or of any
         length from after `last_trade` (the venue's own latest trade of the symbol, asked after the
-        answer: nothing traded since)."""
+        answer: nothing traded since). `ext_feed`: the feed of a download that covers an ETF's extended
+        hours ("iex", "sip"): its newest bar outside the session is the extended reading. None (Yahoo's
+        chart: the regular session, its last point the 16:00 closing auction): no extended reading."""
         g = self.g1 if grid == "g1" else self.g5
         if not closes and since is None:
             return 0
@@ -656,8 +661,8 @@ class Instrument:
                     break
                 if g.get(k) != g.get(k):
                     g.put(k, last, False)
-        if k_ext is not None:               # the newest extended bar: the extended reading, if newer
-            self._on_ext(by_k[k_ext], (k_ext + 1) * step - 1, until, "bar", prints=0)
+        if k_ext is not None and ext_feed:  # the newest extended bar: the extended reading, if newer
+            self._on_ext(by_k[k_ext], (k_ext + 1) * step - 1, until, "bar", prints=0, feed=ext_feed)
         if grid == "g5" and volumes and self.v5 is not None:
             for t, q, tb in volumes:
                 k = int(t // step)
@@ -881,9 +886,9 @@ class DXY(Derived):
         self._own: tuple = (None, NaN)
         super().__init__(key, list(pairs.values()), hours="fx", label=label)
 
-    def seed(self, grid, closes, until, volumes=None, since=None, last_trade=None) -> int:
+    def seed(self, grid, closes, until, volumes=None, since=None, last_trade=None, ext_feed=None) -> int:
         self._seeds += 1
-        return super().seed(grid, closes, until, volumes, since, last_trade)
+        return super().seed(grid, closes, until, volumes, since, last_trade, ext_feed)
 
     def legs_stale(self, now: float) -> bool:
         """FX is shut and a leg's price is from before an open minute its feed missed (a sleep over
