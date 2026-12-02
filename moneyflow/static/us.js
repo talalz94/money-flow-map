@@ -5,6 +5,7 @@
 (function () {
   "use strict";
   const U = window.MF.util, esc = U.esc, fmtUsd = U.fmtUsd, fmtPct = U.fmtPct, fmtZ = U.fmtZ, cls = U.cls;
+  const known = (b) => !!b && (b.adv + b.dec + b.unch) > 0;        // (breadth with no return known: a dash, not 0 / 0)
   const tok = new URLSearchParams(location.search).get("token");
   const q = (o) => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")
     + (tok ? "&token=" + encodeURIComponent(tok) : "");
@@ -212,7 +213,7 @@
       (sub && pg.share != null ? `<div class="row"><span>Share of the market's dollars</span><span>${(pg.share * 100).toFixed(1)}%</span></div>` : "") +
       `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(pg.net_usd)}">${fmtUsd(pg.net_usd)}${pg.flow_z != null ? ` (${fmtZ(pg.flow_z)})` : ""}</span></div>` +
       `<div class="row"><span>Return</span><span class="${cls(pg.ret_pct)}">${fmtPct(pg.ret_pct)}${pg.z != null ? ` (${fmtZ(pg.z)})` : ""}</span></div>` +
-      (pg.breadth ? `<div class="row"><span>Advancers / decliners</span><span>${pg.breadth.adv} / ${pg.breadth.dec}${pg.breadth.up_volume_pct != null ? ` · ${pg.breadth.up_volume_pct.toFixed(0)}% up-volume` : ""}</span></div>` : "") +
+      (pg.breadth ? `<div class="row"><span>Advancers / decliners</span><span>${known(pg.breadth) ? `${pg.breadth.adv} / ${pg.breadth.dec}` : "—"}${pg.breadth.up_volume_pct != null ? ` · ${pg.breadth.up_volume_pct.toFixed(0)}% up-volume` : ""}</span></div>` : "") +
       (pg.breadth_daily ? `<div class="row"><span>52-week highs / lows</span><span>${pg.breadth_daily.new_highs} / ${pg.breadth_daily.new_lows}</span></div>` +
         `<div class="row"><span>Above 50- / 200-day average</span><span>${pg.breadth_daily.above_50dma_pct == null ? "—" : pg.breadth_daily.above_50dma_pct.toFixed(0) + "%"} / ${pg.breadth_daily.above_200dma_pct == null ? "—" : pg.breadth_daily.above_200dma_pct.toFixed(0) + "%"}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
@@ -231,7 +232,7 @@
         : `<tr data-id="${esc(r.id)}" class="drill"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.name)}${r.thin ? ' <span class="muted">thin</span>' : ""}${r.dominance && r.dominance.dominated ? ` <span class="muted">◐ ${esc((r.top[0] || {}).symbol || "")}</span>` : ""}</td>` +
           `<td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
           `<td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td>${r.delta_share == null ? "—" : fmtPct(r.delta_share * 100, 1)}</td>` +
-          `<td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.breadth ? `${r.breadth.adv} / ${r.breadth.dec}` : "—"}</td>` +
+          `<td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${known(r.breadth) ? `${r.breadth.adv} / ${r.breadth.dec}` : "—"}</td>` +
           `<td>${(r.top || []).slice(0, 2).map((t) => `${esc(t.symbol)}${t.share_of_net != null ? ` ${(t.share_of_net * 100).toFixed(0)}%` : ""}`).join(", ")}</td></tr>`).join("") + "</tbody>";
     const ea = d.etf_activity;
     $("usEtf").hidden = !(ea && ea.rows && ea.rows.length);

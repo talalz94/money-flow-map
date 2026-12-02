@@ -962,3 +962,29 @@ def test_sec_industry_codes_only_when_set_up(tmp_path, keys, small):
     assert (c["S037"]["code"], c["S038"]["code"], c["S039"]["code"]) == ("45", "60", "55")
     assert host2.session.sec_agents and set(host2.session.sec_agents) == {ua}
     assert c["S000"]["class_source"] == "gics_wikipedia"                     # (labelled stocks: untouched)
+
+
+
+def test_merging_the_extended_hours_leaves_each_regular_session_as_it_was(tmp_path, keys, small):
+    """History's day files first without, then with their pre- and post-market: each session's regular buckets
+    (dollars, net, closes) byte for byte as history wrote them (found live: 09:25's bar zeroed 09:30's net)."""
+    import zlib
+    from moneyflow.usmarket import bvc, store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), history_ext_hours=False)
+    svc.activate()
+    run_until_ready(svc)
+    dates = svc._history_dates(svc.book.date)[:svcmod.EXT_SESSIONS]
+
+    def regular(d):
+        head, cols = store.read_day(store.day_path(svc.base, d))
+        ks = range(bvc.REG_OPEN_K, bvc.regular_close_k(d) + 1)
+        return bool(head.get("ext")), zlib.crc32(b"".join(cols[f][k].tobytes() for f in ("gross", "net", "close")
+                                                          for k in ks))
+    before = {d: regular(d) for d in dates}
+    assert len(dates) == 9 and not any(e for e, _ in before.values())
+    host2, svc2 = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 5))
+    svc2.activate()
+    run_until_ready(svc2)
+    after = {d: regular(d) for d in dates}
+    assert all(e for e, _ in after.values())
+    assert [d for d in dates if after[d][1] != before[d][1]] == []

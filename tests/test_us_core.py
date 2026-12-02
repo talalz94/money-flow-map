@@ -579,3 +579,40 @@ def test_selftest_never_starts_the_us_view_unasked(monkeypatch):
     st.us_checks("http://127.0.0.1:1", start=True)
     assert any("/api/v1/us/snapshot" in u for u in asked)
     assert any(r[0] == "FAIL" and "snapshot answers" in r[1] for r in st.RESULTS)    # (still warming: said so)
+
+
+
+def test_a_bucket_loaded_from_a_day_file_keeps_its_net():
+    """A day file holds no sigma: a bucket loaded from one keeps the net it was written with when the bucket before
+    it is filled (the pre-market merged into a regular session: 09:25's bar never zeroes 09:30's net); a bucket
+    measured in the book itself is measured again against the new close, as before."""
+    from moneyflow.usmarket.service import _day_cols, _load_day_into
+    t, bk = _book()
+    bk.apply(0, 66, 100.0, 100.5, 1e6, "sip", 0.002)                    # 09:30, measured in this book
+    net66 = bk.net[66][0]
+    assert net66 > 0
+    t2, loaded = _book()
+    _load_day_into(loaded, {"symbols": ["A", "B", "C"], "buckets": 192}, _day_cols(bk), {"A": 0, "B": 1, "C": 2})
+    loaded.apply(0, 65, 99.0, 99.8, 2e5, "sip", 0.003)                   # 09:25, the pre-market merged in later
+    assert loaded.net[66][0] == pytest.approx(net66, rel=1e-6)
+    bk.apply(0, 67, 100.5, 100.9, 1e6, "sip", 0.002)
+    n67 = bk.net[67][0]
+    bk.apply(0, 66, 100.0, 99.0, 1e6, "sip", 0.002)                     # 09:30 revised: 09:35 is against it
+    assert bk.net[67][0] != pytest.approx(n67)
+
+
+
+def test_breadth_without_any_return_is_unknown_not_zero():
+    """No member with a return (no previous close known: a gap, or before the last session is in): the counts are
+    0 and the up-volume share unknown (null), never 0%; the table and the side panel show a dash."""
+    from moneyflow.usmarket import reads
+    t, bk = _book(["10101010"] * 3)
+    for i in range(3):
+        bk.apply(i, 66, 100.0, 100.5, 1e6, "sip", 0.002)
+    g = t.index["us:sub:10101010"]
+    r = reads.group_read(bk, g, 66, 67, [float("nan")] * 3, [1.0] * 3, ["A", "B", "C"], 3e6)
+    assert r["gross_usd"] == 3e6 and r["ret_pct"] is None
+    assert (r["breadth"]["adv"], r["breadth"]["dec"], r["breadth"]["unch"]) == (0, 0, 0)
+    assert r["breadth"]["up_volume_pct"] is None
+    r2 = reads.group_read(bk, g, 66, 67, [100.0] * 3, [1.0] * 3, ["A", "B", "C"], 3e6)
+    assert r2["breadth"]["adv"] == 3 and r2["breadth"]["up_volume_pct"] == pytest.approx(100.0)

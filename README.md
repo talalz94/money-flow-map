@@ -525,7 +525,7 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   status line counts the sessions in. A day the view did not follow to its end is never written as a
   session: history fetches its regular session instead. After the stocks' sessions come the funds' (1-2
   requests a session), then the **extended hours** of the newest 10 sessions (`[us_market] history_ext_hours`,
-  on: their pre- and post-market merged into each day file, about 57 requests a session; a day the view
+  on: their pre- and post-market merged into each day file, about 9 requests a session; a day the view
   follows to 20:00 keeps its whole day anyway), then **IEX priors**: the newest 3 sessions' IEX 5-minute
   bars against SIP's, so each stock's IEX share is its own from the first live minute (kept across
   restarts). EXT and ALL then get rvol and flow z against the same clock window of those sessions (no price
@@ -2497,6 +2497,19 @@ enabled; both fixed.
   at about 12:10 New York its arrows ran from Information Technology (-1.6%) to Health Care (+2.0%),
   Utilities, Industrials and Financials, all flow-confirmed.
 - **Tests: 504 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2f fixed (2 Dec 2026).** Measured live, history's extended hours took 9 requests a
+session (10 sessions in 92 requests and 2.3 minutes), not the 57 first estimated: they trade thinly, and a page
+of 5-minute bars holds more of them. Merging them changed what it must not: wherever a stock traded at 09:25,
+its 09:30 bucket (the opening auction's) lost its net, measured again with no sigma (a day file keeps none). A
+bucket loaded from a day file now keeps its net as written; a bucket measured in the book is measured again
+against a new close, as before.
+- **Measured live** (2 Dec 2026): re-run with the fix on three more sessions (12, 13 and 16 Nov), the merge
+  left their regular buckets byte for byte as history wrote them, the 09:30 bucket's net included (its |net|
+  46-71% of its dollars, as in sessions never merged, with 630-680 stocks trading at 09:25 in each). Today's
+  pre-market then read against 13 sessions: the market's rvol 0.78, flow z -0.12. With no member's return
+  known (no previous close yet), breadth's up-volume share is null and the view shows a dash, not 0 / 0.
+- **Tests: 507 pass** (and 1 skipped on a clean copy).
 
 ---
 

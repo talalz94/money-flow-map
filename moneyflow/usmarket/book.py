@@ -90,8 +90,10 @@ class TodayBook:
         self.o[k][i], self.c[k][i] = o, c
         new_state = SIP if lane == "sip" else EST
         self._set(i, k, dollars, new_state, sigma5)
-        nxt = k + 1                                  # the next bucket's return is against this close
-        if nxt < bvc.DAY_BUCKETS and self.state[nxt][i] in (EST, SIP):
+        # The next bucket's return is against this close: it is measured again, unless it was loaded from a day
+        # file (which keeps no sigma: its net stays as written, as 09:30's when the pre-market is merged in later).
+        nxt = k + 1
+        if nxt < bvc.DAY_BUCKETS and self.state[nxt][i] in (EST, SIP) and self.sig[nxt][i] > 0:
             self._set(i, nxt, self.gross[nxt][i], self.state[nxt][i], None)
         return True
 

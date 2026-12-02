@@ -110,7 +110,7 @@ def figures(t, g: int, rows: list, w: dict, weights, symbols, market_gross: floa
         "ret_ew_pct": (sum(eq) / len(eq) * 100.0) if eq else None,
         "price_coverage": (priced_w / total_w) if total_w > 0 else None,
         "breadth": {"adv": adv, "dec": dec, "unch": unch,
-                    "up_volume_pct": (up_dollars / gross * 100.0) if gross > 0 else None,
+                    "up_volume_pct": (up_dollars / gross * 100.0) if (gross > 0 and adv + dec + unch) else None,
                     "pct_net_pos": (net_pos / len(traded) * 100.0) if traded else None},
         "top": [{"symbol": symbols[i], "net_usd": sw["net"],
                  "share_of_net": (abs(sw["net"]) / abs_net) if abs_net > 0 else None,
