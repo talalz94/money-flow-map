@@ -473,7 +473,9 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   *Live estimate* (while you watch): IEX 1-minute bars every minute, 08:00-17:00, scaled up by each
   stock's own IEX share learned from the confirmed bars (shrunk to the market's, itself to 2.5%),
   labelled **LIVE est.**, shaded, replaced bucket by bucket by the confirmed data. A failed request leaves
-  its buckets unknown, never zero.
+  its buckets unknown, never zero. Its error is measured as the screen shows it: each whole bucket the live
+  lane saw, the market's (and each sector's) estimate against its SIP dollars once they arrive (the status
+  line and `freshness.nowcast_median_err_pct`).
 - **The universe**: the top 1,500 stocks by dollars traded (the median of their last 20 completed
   sessions, from Nasdaq Trader's daily symbol directory: common stocks and ADRs) plus the S&P 500, checked
   weekly outside the US day session (a stock leaves only after two checks below 1.25 × 1,500).
@@ -504,7 +506,14 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   topped up with each session) for 1M's rvol and σ. rvol
   and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming up" and the
   status line counts the sessions in. A day the view did not follow to its end is never written as a
-  session: history fetches its regular session instead.
+  session: history fetches its regular session instead. After the stocks' sessions come the funds' (1-2
+  requests a session), then the **extended hours** of the newest 10 sessions (`[us_market] history_ext_hours`,
+  on: their pre- and post-market merged into each day file, about 57 requests a session; a day the view
+  follows to 20:00 keeps its whole day anyway), then **IEX priors**: the newest 3 sessions' IEX 5-minute
+  bars against SIP's, so each stock's IEX share is its own from the first live minute (kept across
+  restarts). EXT and ALL then get rvol and flow z against the same clock window of those sessions (no price
+  z: extended-hours prices are indicative; flow z only where 70% of the sessions traded within 30 minutes of
+  the same time). Each stage starts on its own work, history complete or not.
 - **Budget**: its own, 40 Alpaca requests a minute at most (of the key's 200), nothing before the map's
   history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
   you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
@@ -2422,6 +2431,21 @@ tested over REST, the WebSocket and the export file, against a real server.
 own (a flat tree: each its own group, so the same-clock baselines apply unchanged), in the lanes' own requests,
 their history after the stocks'; the panel and `etf_activity` in the market's sector snapshot.
 - **Tests: 492 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, Phase 2f (2 Dec 2026): the extended hours, IEX priors, the estimate's error.** History's
+newest 10 sessions with their pre- and post-market (day files say which hold them), EXT and ALL baselines, IEX
+priors from 3 sessions, the nowcast's error by group as shown. Found by the live soaks: the error measured per
+stock and bucket read 59-193% (one stock's 5 minutes on IEX is thin): the screen shows groups, now measured so;
+and the later history stages never started on a complete stock history (an upgrade, a restart): each starts on
+its own work now.
+- **Measured live** (Wed 2 Dec 2026, 35 minutes of the regular session from about 11:35 New York, the live lane
+  kept on as an open tab keeps it): on a complete stock history (an upgrade's case) the later stages started
+  on their own, the funds' sessions and the IEX priors of 3 sessions in 110 requests and 4 minutes; the whole
+  run asked 223 (live 70, confirmed 21, today's catch-up 20) with no error. The estimate's median error, each
+  whole bucket the live lane saw against SIP's dollars once they arrived: the market 4.2%, its sectors 7.3%.
+  Memory flat once the priors were in: 276.5 MB at 5 minutes, 277.4 MB at 35 (279 at most); a snapshot
+  69-408 ms.
+- **Tests: 495 pass** (and 1 skipped on a clean copy).
 
 ---
 

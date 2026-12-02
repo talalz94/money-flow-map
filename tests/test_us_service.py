@@ -327,7 +327,8 @@ def test_an_unfinished_day_is_never_written_when_the_trade_date_turns(tmp_path, 
     assert not path.exists()
     run_until_ready(svc)
     head, cols = store.read_day(path)
-    assert sum(cols["gross"][70]) > 0 and sum(cols["gross"][20]) == 0     # its regular session (history's)
+    assert sum(cols["gross"][70]) > 0                                     # history's (its regular session, and
+    assert head["ext"] and sum(cols["gross"][20]) > 0                     # being a newest one, its extended hours)
 
 
 def test_history_leaves_todays_live_estimate_alone(tmp_path, keys, small):
@@ -756,9 +757,64 @@ def test_sector_etfs_before_the_open_read_the_last_session(tmp_path, keys, small
     assert all(r["gross_usd"] > 0 and r["status"] == "final" for r in ea["rows"])
 
 
-def test_the_funds_history_comes_even_when_the_stocks_is_complete(tmp_path, keys, small):
-    """An install whose stocks' history is complete (an upgrade, a restart) still fetches the funds' sessions: the
-    back-fill's later stages start on their own work."""
+# ── the extended hours' history, IEX's priors ────────────────────────────────────────────────────
+def test_extended_hours_history_gives_ext_and_all_their_baselines(tmp_path, keys, small):
+    """History's newest sessions get their pre- and post-market (two requests a session at this size); EXT and ALL
+    then read rvol and flow z against the same clock window of those sessions; no price z for them."""
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    heads = [store.read_head(store.day_path(svc.base, d)) for d in svc._history_dates(svc.book.date)]
+    assert all(h["ext"] for h in heads[:9])
+    ext = svc.snapshot("today", "sector", "us:mkt", "ext", "confirmed")
+    jsonschema.validate(ext, US_SCHEMA)
+    m = ext["market"]
+    assert m["gross_usd"] > 0 and m["rvol"] is not None and m["flow_z"] is not None and m["z"] is None
+    al = svc.snapshot("today", "sector", "us:mkt", "all", "confirmed")["market"]
+    assert al["rvol"] is not None and al["gross_usd"] > m["gross_usd"]
+    pre = [u for u in host.session.calls if "timeframe=5Min" in u and "T09:00:00Z" in u and "end=" in u
+           and "T14:29:59Z" in u]
+    assert len(pre) == 9                                                    # one pre-market request a session
+
+
+def test_iex_priors_teach_each_stock_its_share_before_the_live_lane(tmp_path, keys, small):
+    """The newest 3 sessions' IEX 5-minute bars against SIP's: each stock's IEX share from the start (1% to 2.9%
+    in the synthetic market), kept across a restart."""
+    import us_fake as F
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    svc.activate()
+    run_until_ready(svc)
+    pri = json.loads((svc.base / "iex_priors.json").read_text())
+    assert len(pri["dates"]) == 3
+    for s in ("S000", "S009", "S019"):
+        assert svc.iex_share(svc.sym_index[s]) == pytest.approx(F.iex_share(s), rel=0.15)
+    host2, svc2 = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 5))
+    svc2.activate()
+    run_until_ready(svc2)
+    assert svc2.iex_share(svc2.sym_index["S019"]) == pytest.approx(F.iex_share("S019"), rel=0.15)
+    assert not [u for u in host2.session.calls if "feed=iex" in u and "timeframe=5Min" in u]   # (kept)
+
+
+def test_the_live_estimate_reconciles_with_sip(tmp_path, keys, small):
+    """The nowcast's error as the screen shows it: a group's estimate against its SIP dollars, each whole bucket
+    the live lane saw (the synthetic IEX share is 1-2.9% by stock: learned from the priors)."""
+    t0 = ny_ts(2026, 12, 8, 11, 0)
+    host, svc = make_service(tmp_path, keys, t0)
+    svc.activate("live")
+    run_until_ready(svc)
+    for m in range(1, 41):
+        host.t = t0 + 60 * m
+        svc.activate("live")
+        run_until_ready(svc)
+    f = svc.freshness()
+    assert f["nowcast_buckets"] >= 3 and f["nowcast_median_err_pct"] < 10
+    assert f["nowcast_sector_median_err_pct"] < 25
+
+
+def test_the_later_history_stages_come_even_when_the_stocks_is_complete(tmp_path, keys, small):
+    """An install whose stocks' history is complete (an upgrade, a restart) still fetches the funds' sessions, the
+    extended hours and the IEX priors: the back-fill's later stages start on their own work."""
     import shutil
     from moneyflow.usmarket import store
     host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
@@ -766,7 +822,12 @@ def test_the_funds_history_comes_even_when_the_stocks_is_complete(tmp_path, keys
     run_until_ready(svc)
     shutil.rmtree(svc.etf.base / "days")
     (svc.etf.base / "days").mkdir()
+    (svc.base / "iex_priors.json").unlink()
+    d = svc._history_dates(svc.book.date)[0]
+    head, cols = store.read_day(store.day_path(svc.base, d))
+    store.write_day(svc.base, d, head["symbols"], cols, ext=False)          # (as a regular-only session)
     host2, svc2 = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 5))
     svc2.activate()
     run_until_ready(svc2)
-    assert len(store.days_on_disk(svc2.etf.base)) == 9 and svc2.backfill["state"] == "done"
+    assert len(store.days_on_disk(svc2.etf.base)) == 9 and (svc2.base / "iex_priors.json").exists()
+    assert store.read_head(store.day_path(svc2.base, d))["ext"] and svc2.backfill["state"] == "done"

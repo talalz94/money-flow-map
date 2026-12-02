@@ -25,7 +25,8 @@
         "rvol_at": {"type": "integer"}, "z_at": {"type": "integer"}}},
     "freshness": {"type": "object", "properties": {
       "status": {"type": "string"}, "confirmed_through": {"type": ["string", "null"]}, "live_through": {"type": ["string", "null"]},
-      "lanes": {"type": "object"}, "nowcast_median_err_pct": {"type": ["number", "null"]}}},
+      "lanes": {"type": "object"}, "nowcast_median_err_pct": {"type": ["number", "null"], "description": "the market's live estimate against SIP, the median over today's matched buckets"},
+      "nowcast_sector_median_err_pct": {"type": ["number", "null"]}, "nowcast_buckets": {"type": "integer"}}},
     "taxonomy": {"type": "object", "properties": {"id": {"type": "string"}, "as_of": {"type": ["string", "null"]},
       "unclassified_share": {"type": ["number", "null"]},
       "approx_share": {"type": ["number", "null"], "description": "the share of the dollars in stocks placed approximately (Finnhub: peers or its industry)"}}},

@@ -63,6 +63,11 @@ def price(sym: str, t: float) -> float:
     return 50.0 + i + 2.0 * math.sin(m / 37.0 + i) + 0.4 * math.sin(m / 3.1 + 2 * i)
 
 
+def iex_share(sym: str) -> float:
+    """Each synthetic stock's share of its dollars on IEX: 1% to 2.9%."""
+    return 0.01 + 0.001 * (_ix(sym) % 20)
+
+
 def dollars(sym: str, t: float, step: float) -> float:
     i = _ix(sym)
     return (1.0 + i / 10.0) * 2e5 * (step / 300.0)
@@ -176,7 +181,7 @@ class FakeSession:
                 ok = sess == "regular" or (sess in ("pre", "post") and (feed == "sip" or 8 <= clock.at(t, clock.NY).hour < 17))
                 if ok:
                     p0, p1 = price(s, t), price(s, t + step)
-                    dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (0.025 if feed == "iex" else 1.0)
+                    dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (iex_share(s) if feed == "iex" else 1.0)
                     bars.append({"t": clock.iso(t), "o": p0, "h": max(p0, p1) * 1.001, "l": min(p0, p1) * 0.999,
                                  "c": p1, "v": dv / ((p0 + p1) / 2), "vw": (p0 + p1) / 2, "n": 10})
                 t += step

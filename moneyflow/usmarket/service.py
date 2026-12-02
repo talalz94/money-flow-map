@@ -41,6 +41,8 @@ CONFIRMED_LAG_S = 16 * 60 + 20          # a bucket is asked for 16 min 20 s afte
 BACKFILL_RETRY_S = 120.0                # a history session that failed: the task starts again 2 minutes later
 REFUSED_RETRY_S = 600.0                 # keys Alpaca refused (this module's own requests): asked again 10 min later
 MONTH = 30 * 86400
+EXT_SESSIONS = 10                       # history's newest sessions given their pre- and post-market (EXT baselines)
+PRIOR_SESSIONS = 3                      # ...and IEX's own bars (each stock's IEX share before the live lane matches)
 LABELS_RETRY_S = 3600.0                 # the labels task stopped (the network, a refusal): again an hour later
 NAN = float("nan")
 NOTICES = [
@@ -188,7 +190,9 @@ class UsMarketService:
         self.iex_a: list[float] = []            # matched IEX dollars per stock (the nowcast's numerator)
         self.iex_b: list[float] = []            # ...and SIP dollars (its denominator)
         self.tail: dict[tuple[int, int], dict] = {}    # (stock, bucket) -> {minute: [o, c, dollars]}: IEX 1-min bars
-        self.nowcast_err: deque = deque(maxlen=400)
+        self.nowcast_err: deque = deque(maxlen=400)       # the market's estimate against SIP, bucket by bucket
+        self.nowcast_err_sec: deque = deque(maxlen=2000)  # ...each sector's
+        self.live_since: float | None = None              # the live lane's first minute (earlier buckets: partial)
         self.confirmed_k: int | None = None     # the newest bucket the confirmed lane covered today
         self.live_through: float | None = None
         self.next_confirmed = 0.0
@@ -495,6 +499,7 @@ class UsMarketService:
             self.prev_close = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
             self.anchor_date = _date(u.get("prev_close_date"))
             self.iex_a, self.iex_b = [0.0] * n, [0.0] * n
+            self._apply_priors(store.read_json(self.base / "iex_priors.json"))
         prof = (self.finnhub or {}).get("profiles") or {}
         if prof and ({"peers", "finnhub_label"} & set(self.s["classification"])):
             pc = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
@@ -535,6 +540,7 @@ class UsMarketService:
         """The confirmed lane's SIP bars into today's book, the nowcast learning from them first: each bucket's
         IEX dollars (the live lane's tail) against SIP's."""
         bk = self.book
+        acc: dict[int, dict[int, list]] = {}        # bucket -> group (the market, a sector) -> [estimate, SIP]
         for sym, bs in bars.items():
             i = self.sym_index.get(sym)
             if i is None:
@@ -548,8 +554,19 @@ class UsMarketService:
                 if iex > 0 and d > 0:
                     self.iex_a[i] += iex
                     self.iex_b[i] += d
-                    if bk.state[k][i] == B.EST and bk.gross[k][i] > 0:
-                        self.nowcast_err.append(abs(bk.gross[k][i] - d) / d)
+                if self.live_since is not None and bvc.bucket_start(bk.date, k) >= self.live_since and d > 0:
+                    est = bk.gross[k][i] if bk.state[k][i] == B.EST else 0.0
+                    for g in (0, self.tree.anc[i][1]):
+                        a = acc.setdefault(k, {}).setdefault(g, [0.0, 0.0])
+                        a[0] += est
+                        a[1] += d
+        # the nowcast's error as the screen shows it: a group's estimate (its members' IEX dollars over their IEX
+        # shares, those without an IEX print counting 0) against the group's SIP dollars, each whole bucket the
+        # live lane saw from its start
+        for k, gs in acc.items():
+            for g, (e, s_) in gs.items():
+                if s_ > 0 and e > 0:
+                    (self.nowcast_err if g == 0 else self.nowcast_err_sec).append(abs(e - s_) / s_)
         fill_sip(bk, bars, k_lo, k_hi, self.sym_index, self.symbols, self.s5, self.u, set(self.quarantine))
         self.tail = {key: v for key, v in self.tail.items() if key[1] >= k_hi}
 
@@ -558,7 +575,7 @@ class UsMarketService:
         return int(bvc.day_start(bk.date) // 60)
 
     def _write_day(self, bk: B.TodayBook, symbols: list[str]) -> None:
-        store.write_day(self.base, bk.date, symbols, _day_cols(bk))
+        store.write_day(self.base, bk.date, symbols, _day_cols(bk), ext=True)     # (a whole day: 04:00-20:00)
         self.closed_out.add(bk.date)
         store.prune(self.base, self.s["history_sessions"] + 6)
 
@@ -598,8 +615,14 @@ class UsMarketService:
         self._backfill_task = asyncio.get_running_loop().create_task(self._backfill(), name="us_market history")
 
     def _later_pending(self) -> bool:
-        """History's later stages with work left: the funds' sessions."""
-        return bool(self.etf.missing(self._history_dates(self.book.date)))
+        """History's later stages with work left: the funds' sessions, the extended hours, the IEX priors."""
+        dates = self._history_dates(self.book.date)
+        if self.etf.missing(dates):
+            return True
+        if self.s.get("history_ext_hours", True) and self._ext_todo():
+            return True
+        have = set((store.read_json(self.base / "iex_priors.json") or {}).get("dates") or [])
+        return any(d.isoformat() not in have for d in dates[:PRIOR_SESSIONS])
 
     def _stop_backfill(self) -> None:
         t, self._backfill_task = self._backfill_task, None
@@ -622,6 +645,14 @@ class UsMarketService:
                     for d in self.etf.missing(self._history_dates(self.book.date)):      # (1-2 requests a session)
                         self.backfill["session"] = f"funds {d.isoformat()}"
                         await self.etf.backfill_session(self._etf_bars, d)
+                    if self.s.get("history_ext_hours", True):
+                        for d in self._ext_todo():
+                            self.backfill["session"] = f"extended hours {d.isoformat()}"
+                            if not await self._ext_session(d, snap):
+                                raise OSError(f"the extended hours of {d} failed")
+                            self._tables_stale = True
+                            self._kick()
+                    await self._iex_priors(snap)
                     if self.etf.tables is None or len(self.etf.tables) < len(self._history_dates(self.book.date)):
                         self._tables_stale = True
                     self.backfill.update(state="done", session=None)
@@ -668,6 +699,97 @@ class UsMarketService:
             store.prune(self.base, self.s["history_sessions"] + 6)
         await asyncio.to_thread(build)
         return True
+
+    def _ext_todo(self) -> list[dt.date]:
+        """History's newest EXT_SESSIONS sessions whose day file lacks the pre- and post-market."""
+        out = []
+        for d in self._history_dates(self.book.date)[:EXT_SESSIONS]:
+            h = store.read_head(store.day_path(self.base, d))
+            if h is not None and not h.get("ext"):
+                out.append(d)
+        return out
+
+    async def _ext_session(self, d: dt.date, snap) -> bool:
+        """A history session's pre-market (04:00-09:30) and post-market (from 16:05) merged into its day file."""
+        tree, symbols, sym_index, s5, u, _ = snap
+        path = store.day_path(self.base, d)
+        try:
+            head, cols = await asyncio.to_thread(store.read_day, path)
+        except store.Corrupt:
+            return True                                     # (set aside: history fetches the session again)
+        close, late = bvc.regular_close_k(d) + 1, bvc.late_end_k(d)
+        asked = [s for s in symbols if s not in self.quarantine]
+        got = []
+        for k_lo, k_hi in ((0, bvc.REG_OPEN_K), (close, late)):
+            bars, bad, failed = await A.bars(self.host.session, self.host.keys, asked, timeframe="5Min", feed="sip",
+                                             start=_z(bvc.bucket_start(d, k_lo)), end=_z(bvc.bucket_start(d, k_hi) - 1),
+                                             adjustment="split", gate=self._bars("backfill"),
+                                             note=self.budget.note_headers)
+            for s in bad:
+                self.quarantine[s] = d.isoformat()
+            if failed:
+                return False
+            got.append((bars, k_lo, k_hi))
+        quarantined = set(self.quarantine)
+
+        def build():
+            bk = B.TodayBook(d, tree, len(symbols), sums=False)
+            _load_day_into(bk, head, cols, sym_index)
+            for bars, k_lo, k_hi in got:
+                fill_sip(bk, bars, k_lo, k_hi, sym_index, symbols, s5, u, quarantined)
+            store.write_day(self.base, d, symbols, _day_cols(bk), ext=True)
+        await asyncio.to_thread(build)
+        return True
+
+    async def _iex_priors(self, snap) -> None:
+        """Each stock's IEX share before the live lane has matched anything: the newest PRIOR_SESSIONS sessions'
+        IEX 5-minute bars against SIP's (the day files), bucket by bucket where both traded; kept in
+        iex_priors.json (a restart keeps them) and added into the nowcast's counts."""
+        tree, symbols, sym_index, s5, u, _ = snap
+        pri = store.read_json(self.base / "iex_priors.json") or {}
+        dates = [d for d in self._history_dates(self.book.date)[:PRIOR_SESSIONS] if d.isoformat() not in (pri.get("dates") or [])]
+        if not dates:
+            return
+        a, b = dict(pri.get("a") or {}), dict(pri.get("b") or {})
+        for d in dates:
+            self.backfill["session"] = f"IEX priors {d.isoformat()}"
+            k0, k1 = bvc.REG_OPEN_K, bvc.regular_close_k(d)              # (IEX runs no closing auction)
+            bars, bad, failed = await A.bars(self.host.session, self.host.keys,
+                                             [s for s in symbols if s not in self.quarantine], timeframe="5Min",
+                                             feed="iex", start=_z(bvc.bucket_start(d, k0)),
+                                             end=_z(bvc.bucket_start(d, k1) - 1), gate=self._bars("backfill"),
+                                             note=self.budget.note_headers)
+            if failed:
+                raise OSError(f"IEX priors for {d}: {len(failed)} symbols failed")
+            try:
+                head, cols = await asyncio.to_thread(store.read_day, store.day_path(self.base, d))
+            except store.Corrupt:
+                continue
+            ix = {s: j for j, s in enumerate(head["symbols"])}
+            for sym, bs in bars.items():
+                j = ix.get(sym)
+                if j is None:
+                    continue
+                for bar in bs:
+                    k = bvc.bucket_of(clock.parse_iso(bar["t"]), d)
+                    if k is None or not (k0 <= k < k1):
+                        continue
+                    sip = cols["gross"][k][j]
+                    iex = bar["v"] * bar["vw"]
+                    if sip == sip and sip > 0 and iex > 0:
+                        a[sym] = a.get(sym, 0.0) + iex
+                        b[sym] = b.get(sym, 0.0) + sip
+            pri = {"dates": sorted(set(pri.get("dates") or []) | {d.isoformat()}), "a": a, "b": b}
+            await asyncio.to_thread(store.write_json, self.base / "iex_priors.json", pri)
+        self._apply_priors(pri)
+
+    def _apply_priors(self, pri: dict | None) -> None:
+        pri = pri or {}
+        a, b = pri.get("a") or {}, pri.get("b") or {}
+        for i, s in enumerate(self.symbols):
+            if s in a and s in b and i < len(self.iex_a):
+                self.iex_a[i] = max(self.iex_a[i], a[s])
+                self.iex_b[i] = max(self.iex_b[i], b[s])
 
     async def _job_tables(self) -> None:
         """The tables from the day files before today's trade date, in a worker thread. A day already aggregated
@@ -827,6 +949,9 @@ class UsMarketService:
             est = iex / self.iex_share(i)
             bk.apply(i, k, o, c, est, "live", _sigma5_of(self.s5, self.u, i, k, c, bk.date))
         self.live_through = (last_min + 1) * 60
+        if self.live_since is None:                              # the buckets this lane saw whole: from the one
+            kf = bvc.bucket_of((last_min - 1) * 60, bk.date)      # after its first minute's
+            self.live_since = bvc.bucket_start(bk.date, kf + 1) if kf is not None else (last_min + 5) * 60.0
         self.next_live = (last_min + 2) * 60 + 5               # the next minute's bars, at :05
         self.bump()
         return True
@@ -1199,7 +1324,24 @@ class UsMarketService:
         if tbl is not None and len(tbl) and w.session == "reg":
             ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
             base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret)
+        elif tbl is not None and len(tbl):
+            base = tbl.read_set(g, self._ranges(w), r["gross_usd"], r["net_usd"])
         return self._finish(r, g, w, base)
+
+    def _ranges(self, w) -> list[tuple[int, int]]:
+        """A window's buckets as runs [k0, k1) of its session set (EXT: the pre-market and the post-market)."""
+        keep = self._keep(w)
+        out, start = [], None
+        for k in range(w.k0, w.k1):
+            on = keep is None or keep(k)
+            if on and start is None:
+                start = k
+            elif not on and start is not None:
+                out.append((start, k))
+                start = None
+        if start is not None:
+            out.append((start, w.k1))
+        return out
 
     def _finish(self, r: dict, g: int, w, base: dict) -> dict:
         r.update({k: base.get(k) for k in BASE_KEYS})
@@ -1470,11 +1612,13 @@ class UsMarketService:
     def freshness(self) -> dict:
         bk = self.book
         ck = None if (bk is None or self.confirmed_k is None) else _iso(bvc.bucket_start(bk.date, self.confirmed_k))
-        err = sorted(self.nowcast_err)
+        err, sec = sorted(self.nowcast_err), sorted(self.nowcast_err_sec)
         return {"status": self.state, "confirmed_through": ck, "live_through": _iso(self.live_through),
                 "lanes": {"live": "on" if self.hot() else "off", "confirmed": "on" if self.active else "off",
                           "night": "off"},
-                "nowcast_median_err_pct": (err[len(err) // 2] * 100.0) if err else None}
+                "nowcast_median_err_pct": (err[len(err) // 2] * 100.0) if err else None,
+                "nowcast_sector_median_err_pct": (sec[len(sec) // 2] * 100.0) if sec else None,
+                "nowcast_buckets": len(err)}
 
     def status(self) -> dict:
         return {"schema": CONTRACT_ID, "state": self.state, "detail": self.detail, "active": self.active,

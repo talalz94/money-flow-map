@@ -43,6 +43,8 @@ class DayAgg:
     stock_px: dict = field(default_factory=dict)    # symbol -> array('d') of K carried regular closes
     stock_prev: dict = field(default_factory=dict)  # symbol -> the previous session's regular close
     stock_net: dict = field(default_factory=dict)   # symbol -> its regular session's net
+    ext: bool = False                               # it holds the pre- and post-market too
+    late_k: int = 192                               # the late session's end bucket
 
 
 def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], weights, prev_close: dict) -> DayAgg:
@@ -56,7 +58,7 @@ def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], wei
     syms = head["symbols"]
     gross_b = [array("d", [0.0]) * G for _ in range(K)]
     net_b = [array("d", [0.0]) * G for _ in range(K)]
-    agg = DayAgg(date, close_k)
+    agg = DayAgg(date, close_k, ext=bool(head.get("ext")), late_k=bvc.late_end_k(date))
     num = [array("d", [0.0]) * G for _ in range(K)]
     den = array("d", [0.0]) * G
     priced = []
@@ -189,6 +191,42 @@ class Tables:
         return {"rvol": (gross_today / med) if med else None,
                 "z": (ret_today / sig) if (sig and ret_today is not None) else None,
                 "sigma_pct": (sig * 100.0) if sig else None}
+
+    # ── EXT and ALL: the sessions that hold their extended hours ────────────────────────────────
+    def read_set(self, g: int, ranges: list[tuple[int, int]], gross_today: float, net_today: float) -> dict:
+        """A pre/post-market (or whole-day) window's baselines, from the sessions that hold their extended hours:
+        rvol (3 or more), the usual share, and flow z (8 or more, and only when 70% or more of them traded in the
+        30 minutes before the window's end: thin extended hours otherwise make a yardstick of noise). No price
+        z: the extended hours' prices are indicative only."""
+        days = [d for d in self.days if d.ext]
+        gross, phis, shares, near = [], [], [], 0
+        end = max(k1 for _, k1 in ranges) if ranges else 0
+        for d in days:
+            gr = ne = mg = 0.0
+            for k0, k1 in ranges:
+                k1d = min(k1, d.late_k)
+                if k1d <= k0:
+                    continue
+                gr += d.cum_g[g][k1d] - d.cum_g[g][k0]
+                ne += d.cum_n[g][k1d] - d.cum_n[g][k0]
+                mg += d.cum_g[0][k1d] - d.cum_g[0][k0]
+            e = min(end, d.late_k)
+            if e > 0 and d.cum_g[g][e] - d.cum_g[g][max(0, e - 6)] > 0:
+                near += 1
+            if gr > 0:
+                gross.append(gr)
+                phis.append(ne / gr)
+                if mg > 0:
+                    shares.append(gr / mg)
+        med = _median(gross) if len(gross) >= MIN_RVOL_DAYS else None
+        phi_t = (net_today / gross_today) if gross_today > 0 else None
+        ok_near = bool(days) and near / len(days) >= 0.7
+        rms_phi = stats.robust_rms(phis) if (len(phis) >= MIN_Z_DAYS and ok_near) else None
+        return {"rvol": (gross_today / med) if med else None,
+                "share_usual": _median(shares) if len(shares) >= MIN_RVOL_DAYS else None,
+                "flow_z": (phi_t / rms_phi) if (phi_t is not None and rms_phi) else None,
+                "flow_sigma_method": f"same clock window, {len(phis)} sessions with extended hours" if rms_phi else None,
+                "sigma_pct": None, "z": None, "baseline_sessions": len(gross)}
 
     # ── 1W / 1M: whole regular sessions ─────────────────────────────────────────────────────────
     @staticmethod

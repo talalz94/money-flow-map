@@ -59,8 +59,10 @@ def day_path(base: Path, trade_date: dt.date) -> Path:
     return base / "days" / f"{trade_date.isoformat()}.bin"
 
 
-def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[str, list[array]]) -> Path:
-    """`cols[field][k]`: an array('f') of len(symbols) per bucket k (bucket-major)."""
+def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[str, list[array]],
+              ext: bool = False) -> Path:
+    """`cols[field][k]`: an array('f') of len(symbols) per bucket k (bucket-major). `ext`: it holds the pre- and
+    post-market too (a whole day, or a regular session with its extended hours merged in)."""
     body = bytearray()
     nk = None
     for f in FIELDS:
@@ -70,7 +72,8 @@ def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[st
             a = r if (isinstance(r, array) and r.typecode == "f") else array("f", r)
             body += a.tobytes()
     head = json.dumps({"v": VERSION, "date": trade_date.isoformat(), "symbols": symbols, "fields": list(FIELDS),
-                       "buckets": nk, "crc": zlib.crc32(bytes(body))}, separators=(",", ":")).encode("utf-8")
+                       "buckets": nk, "ext": bool(ext), "crc": zlib.crc32(bytes(body))},
+                      separators=(",", ":")).encode("utf-8")
     path = day_path(base, trade_date)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     with open(tmp, "wb") as fh:
@@ -134,6 +137,16 @@ def read_day(path: Path) -> tuple[dict, dict[str, list[array]]]:
         except OSError:
             pass
         raise Corrupt(str(e)) from None
+
+
+def read_head(path: Path) -> dict | None:
+    """A day file's header alone (None if unreadable)."""
+    try:
+        with open(path, "rb") as fh:
+            (n,) = struct.unpack("<I", fh.read(4))
+            return json.loads(fh.read(n).decode("utf-8"))
+    except (OSError, ValueError, struct.error):
+        return None
 
 
 def days_on_disk(base: Path) -> list[dt.date]:
