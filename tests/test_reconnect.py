@@ -1105,8 +1105,11 @@ def test_housekeeping_goes_on_after_an_error(cfg, keys, tmp_path, caplog):
     eng._housekeep_once = once
 
     async def go():
+        import time
         task = asyncio.create_task(eng._housekeeping())
-        await asyncio.sleep(0.3)
+        deadline = time.monotonic() + 5.0           # (until 3 rounds ran: a loaded PC ran 2 in a fixed 0.3 s)
+        while len(rounds) < 3 and not task.done() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
         assert not task.done()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
