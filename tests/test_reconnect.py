@@ -4380,14 +4380,21 @@ def test_the_legs_pricing_at_a_start_waits_for_finnhub_and_does_not_hold_the_dow
             await asyncio.wait_for(task, timeout=30)
             return
         if case == "refused":
-            eng.FX_START_GRACE_S = 60.0                    # (asked at once: not after the grace)
+            eng.FX_START_GRACE_S = 3600.0                  # (waited through, nothing would be asked in this test)
         await asyncio.wait_for(eng.seed_history(), timeout=60)      # not held back by Yahoo's FX quotes (held
         # back, it never ends: the stand-in Yahoo answers only when released below)
         assert eng.seed_state["state"] == "done" and eng._fx_start_task is not None
-        for _ in range(2000):                              # (silent: after the grace; refused: at once)
-            if len(asked) == len(legs):
-                break
-            await asyncio.sleep(0.01)
+        if case == "refused":
+            # at once: within a few turns of the event loop, no time passing. (Waiting by the clock, a loaded
+            # PC let a copy that waited through a 60 s grace pass: 2000 waits of 10 ms take 31 s and more
+            # on Windows' 15.6 ms timer.)
+            for _ in range(100):
+                await asyncio.sleep(0)
+        else:                                              # after the grace (0.2 s)
+            import time
+            deadline = time.monotonic() + 20.0
+            while len(asked) < len(legs) and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
         assert len(asked) == len(legs) and peak[0] == len(legs)     # every leg asked, all at once
         release["ev"].set()
         await asyncio.wait_for(eng._fx_start_task, timeout=30)
