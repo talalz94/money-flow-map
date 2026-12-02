@@ -208,8 +208,9 @@ def test_clock_helpers_never_raise_on_a_time_out_of_range():
         assert isinstance(clock.iso(ts), str) and clock.at(ts).year in (1970, 3000)
         clock.day_roll(ts), clock.session_date(ts), clock.same_clock_before(ts, 3), clock.to_local(ts)
         clock.roll_n_days_before(clock.day_roll(ts), 2), clock.us_equity_session(ts), clock.market_status(ts)
-        for hours in ("24/7", "fx", "us_regular", "us_extended", "vix", "daily"):
+        for hours in ("24/7", "fx", "us_regular", "us_extended", "us_23x5", "vix", "daily"):
             clock.market_open(hours, ts)
+        clock.us_trade_date(ts), clock.us_session_info(ts)
         for cal in ("all", "weekdays", "us_equity"):
             clock.trading_day(cal, ts)
         for tf in stats.TIMEFRAMES:

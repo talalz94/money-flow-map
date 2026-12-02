@@ -31,6 +31,11 @@
 
   // ── formatting ──────────────────────────────────────────────────────────────────────
   const fmtPct = (v, d = 2) => v == null ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d) + "%";
+  // the US session (the night included, from 23/5's launch), and the trade date the night belongs to
+  const US_SESSION = { pre: "pre-market", regular: "regular", post: "post-market", overnight: "overnight", pause: "paused (20:00–21:00)", closed: "closed" };
+  const usSession = (m) => { const u = m.us_session; if (!u) return m.us_equities;
+    const s = US_SESSION[u.session] || u.session;
+    return (u.session === "overnight" || u.session === "pause") && u.trade_date ? `${s} (trade date ${u.trade_date})` : s; };
   const fmtZ = (v) => v == null ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(1) + "σ";
   const cls = (v) => v == null ? "flat" : v > 0 ? "up" : v < 0 ? "down" : "flat";
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -495,7 +500,7 @@
       return `<span class="pill ${k}" title="${esc(s.title)}: ${esc(s.state)} ${esc(s.detail || "")} ${esc(s.last_error || "")}"><i></i>${esc(s.id)}${lat}${rate}</span>`;
     }).join("");
     const m = d.market, c = d.meta.clock;
-    $("footClock").textContent = `updated ${new Date(d.generated_ts * 1000).toLocaleTimeString()} · PC clock corrected by ${c.offset_ms >= 0 ? "+" : ""}${Math.round(c.offset_ms)} ms (NTP) · US stocks: ${m.us_equities} · FX: ${m.fx} · VIX: ${m.vix}` +
+    $("footClock").textContent = `updated ${new Date(d.generated_ts * 1000).toLocaleTimeString()} · PC clock corrected by ${c.offset_ms >= 0 ? "+" : ""}${Math.round(c.offset_ms)} ms (NTP) · US stocks: ${usSession(m)} · FX: ${m.fx} · VIX: ${m.vix}` +
       (d.meta.process && d.meta.process.cpu_percent != null ? ` · service CPU ${d.meta.process.cpu_percent}% · RAM ${d.meta.process.rss_mb} MB` : "");
   }
 

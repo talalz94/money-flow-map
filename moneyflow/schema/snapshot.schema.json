@@ -26,7 +26,11 @@
     "news": {"type": "array", "items": {"$ref": "#/$defs/news"}},
     "news_version": {"type": "integer"},
     "market": {"type": "object", "properties": {
-      "us_equities": {"enum": ["regular", "pre", "post", "closed"]},
+      "us_equities": {"enum": ["regular", "pre", "post", "closed"], "description": "the US day session (the night reads closed here: see us_session)"},
+      "us_session": {"type": "object", "description": "the US equity session, the night (23/5) included, and the trade date (20:00-to-20:00 New York) while trading", "properties": {
+        "session": {"enum": ["pre", "regular", "post", "overnight", "pause", "closed"]},
+        "trade_date": {"type": ["string", "null"]}, "next_regular_open": {"type": ["string", "null"]},
+        "night_sessions_from": {"type": ["string", "null"], "description": "the night session's first trade date (general.us_23x5_first_trade_date)"}}},
       "fx": {"enum": ["open", "closed"]}, "crypto": {"const": "open"}, "vix": {"type": "string"}}},
     "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}},
     "meta": {"type": "object", "required": ["heuristic", "disclaimer", "clock"], "properties": {

@@ -453,7 +453,8 @@ def trading_day(calendar: str, ts: float) -> bool:
 
 
 def default_calendar(hours: str) -> str:
-    return {"fx": "weekdays", "vix": "weekdays", "us_regular": "us_equity", "us_extended": "us_equity"}.get(hours, "all")
+    return {"fx": "weekdays", "vix": "weekdays", "us_regular": "us_equity", "us_extended": "us_equity",
+            "us_23x5": "us_equity"}.get(hours, "all")
 
 
 @lru_cache(maxsize=16384)   # pure; the stock screen asks the same for all 78 stocks
@@ -462,20 +463,85 @@ def same_clock_before(ts: float, n: int) -> float:
     return (at(ts, NY) - dt.timedelta(days=n)).timestamp()
 
 
+# ── US equity sessions: the day session, and from 23/5's launch the night session ───────────────
+# From trade date 7 Dec 2026 (Sunday 6 Dec, 21:00 New York) Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X
+# trade a night session, 21:00-04:00 on Sunday to Thursday nights before a business day, and the SIPs
+# run Sunday 21:00 to Friday 20:00 with a pause 20:00-21:00 Monday to Thursday. The trade date then
+# rolls at 20:00 (SIP, FINRA, CAT): 21:30 on Sunday belongs to Monday. The launch is conditional (the
+# SIPs' operating committee, the exchanges' readiness): general.us_23x5_first_trade_date moves it, or
+# "" turns the night session off. No night session follows a holiday's eve or an early close (the late
+# session ends at 17:00 then); after a holiday it opens at 21:00 on the holiday itself. IEX does not
+# trade at night (08:00-17:00), nor do NYSE, NYSE American, NYSE National, BZX, BYX or EDGA.
+US_23X5_FIRST_TRADE_DATE: dt.date | None = dt.date(2026, 12, 7)
+US_SESSIONS = ("pre", "regular", "post", "overnight", "pause", "closed")
+
+
+def set_us_23x5_first_trade_date(d: dt.date | None) -> None:
+    """The night session's first trade date (None: no night session), from the config."""
+    global US_23X5_FIRST_TRADE_DATE
+    if d != US_23X5_FIRST_TRADE_DATE:
+        US_23X5_FIRST_TRADE_DATE = d
+        _market_open_minute.cache_clear()           # (us_23x5's minutes depend on it)
+
+
+def us_trade_date(ts: float) -> dt.date:
+    """The US equity trade date of a moment: 20:00-to-20:00 New York (SIP, FINRA, CAT from 6 Dec 2026),
+    so the night session 20:00-04:00 belongs to the next day. A label: every window still rolls at 17:00."""
+    return (at(ts, NY) + dt.timedelta(hours=4)).date()
+
+
 def us_equity_session(ts: float) -> str:
-    """'regular' | 'pre' | 'post' | 'closed' for US-listed stocks/ETFs at epoch `ts`."""
+    """'pre' | 'regular' | 'post' | 'overnight' | 'pause' | 'closed' for US-listed stocks/ETFs at epoch `ts`.
+    The day session (04:00-20:00) by its calendar date; the night (20:00-04:00) by its trade date, the next
+    day's: open (21:00-04:00) or paused (20:00-21:00, after a trading day) only from the 23/5 launch, only
+    before a trading day, and never after an early close (whose late session ends at 17:00)."""
     d = at(ts, NY)
-    if not is_us_trading_day(d.date()):
+    hm, day = d.hour * 60 + d.minute, d.date()
+    if 4 * 60 <= hm < 20 * 60:
+        if not is_us_trading_day(day):
+            return "closed"
+        close, late = (13 * 60, 17 * 60) if day in nyse_early_closes(day.year) else (16 * 60, 20 * 60)
+        if hm < 9 * 60 + 30:
+            return "pre"
+        if hm < close:
+            return "regular"
+        return "post" if hm < late else "closed"
+    td = us_trade_date(ts)
+    eve = td - dt.timedelta(days=1)                 # the evening the night starts on
+    first = US_23X5_FIRST_TRADE_DATE
+    if first is None or td < first or not is_us_trading_day(td) or eve in nyse_early_closes(eve.year):
         return "closed"
-    hm = d.hour * 60 + d.minute
-    close = 13 * 60 if d.date() in nyse_early_closes(d.year) else 16 * 60
-    if 9 * 60 + 30 <= hm < close:
-        return "regular"
-    if 4 * 60 <= hm < 9 * 60 + 30:
-        return "pre"
-    if close <= hm < 20 * 60:
-        return "post"
-    return "closed"
+    if 20 * 60 <= hm < 21 * 60:
+        return "pause" if is_us_trading_day(day) else "closed"     # Sunday or a holiday: not open yet
+    return "overnight"
+
+
+US_SESSION_PHRASE = {"pre": "pre-market", "regular": "in its regular session", "post": "post-market",
+                     "overnight": "in its overnight session", "pause": "in its 20:00-21:00 pause",
+                     "closed": "closed"}
+
+
+def next_us_regular_open(ts: float) -> float | None:
+    """Epoch of the next regular-session open (09:30 New York on a trading day) after `ts`. (A time out of
+    1970-3000, or no number, is clamped, as at() does: None past the year 3000.)"""
+    t0 = at(ts).timestamp()
+    day = at(t0, NY).date()
+    for _ in range(15):
+        if is_us_trading_day(day):
+            t = dt.datetime(day.year, day.month, day.day, 9, 30, tzinfo=NY).timestamp()
+            if t > t0:
+                return t
+        day += dt.timedelta(days=1)
+    return None
+
+
+def us_session_info(ts: float) -> dict:
+    """The API's market.us_session: the six-state session, the trade date while trading (20:00 roll),
+    and the next regular open."""
+    s = us_equity_session(ts)
+    return {"session": s, "trade_date": us_trade_date(ts).isoformat() if s != "closed" else None,
+            "next_regular_open": iso(next_us_regular_open(ts)),      # (None past the year 3000)
+            "night_sessions_from": None if US_23X5_FIRST_TRADE_DATE is None else US_23X5_FIRST_TRADE_DATE.isoformat()}
 
 
 def fx_open(ts: float) -> bool:
@@ -527,8 +593,10 @@ def _market_open(profile: str, ts: float) -> bool:
         return fx_open(ts)
     if profile == "us_regular":
         return us_equity_session(ts) == "regular"
-    if profile == "us_extended":
-        return us_equity_session(ts) != "closed"
+    if profile == "us_extended":                    # the day session (04:00-20:00): never the night
+        return us_equity_session(ts) in ("pre", "regular", "post")
+    if profile == "us_23x5":                        # the day and night sessions (display and coverage only)
+        return us_equity_session(ts) in ("pre", "regular", "post", "overnight")
     if profile == "vix":
         return vix_calc_hours(ts)
     if profile == "daily":
@@ -537,5 +605,9 @@ def _market_open(profile: str, ts: float) -> bool:
 
 
 def market_status(ts: float) -> dict:
-    return {"us_equities": us_equity_session(ts), "fx": "open" if fx_open(ts) else "closed",
+    """The API's `market`. `us_equities` keeps its documented day-session meaning (pre, regular, post,
+    closed: the night reads closed there); `us_session` has the night and the trade date."""
+    s = us_equity_session(ts)
+    return {"us_equities": s if s in ("pre", "regular", "post") else "closed", "us_session": us_session_info(ts),
+            "fx": "open" if fx_open(ts) else "closed",
             "crypto": "open", "vix": "calculating" if vix_calc_hours(ts) else "not calculated"}

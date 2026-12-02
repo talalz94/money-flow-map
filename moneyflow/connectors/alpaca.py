@@ -108,10 +108,18 @@ class AlpacaStream(StreamConnector):
         self.subs[symbol.upper()] = inst
 
     def idle_limit(self) -> float:
-        # overnight and at weekends IEX is silent by design: rely on the heartbeat, not on silence
-        if clock.market_open("us_extended", self.now()):
-            return self.idle_timeout
-        return 3600.0
+        # Outside its feed's own hours the stream is silent by design: rely on the heartbeat, not on silence.
+        # IEX trades 08:00-17:00 New York on trading days, never at night (with the night states, "us_extended
+        # != closed" would have covered the night: a reconnect every 10 minutes all night), nor 04:00-08:00
+        # or 17:00-20:00, where its 600 s limit reconnected it every 10 minutes. The SIP: the day session.
+        now = self.now()
+        if "/iex" in self.url():
+            d = clock.at(now, clock.NY)
+            hm = d.hour * 60 + d.minute
+            on = clock.is_us_trading_day(d.date()) and 8 * 60 <= hm < 17 * 60
+        else:
+            on = clock.market_open("us_extended", now)
+        return self.idle_timeout if on else 3600.0
 
     def available(self):
         if not self.keys.has("ALPACA_KEY_ID", "ALPACA_SECRET"):

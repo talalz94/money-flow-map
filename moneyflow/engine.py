@@ -110,6 +110,7 @@ class Engine:
         self.cfg = cfg
         self.keys = keys
         self.clock = clk or clock.Clock()
+        clock.set_us_23x5_first_trade_date(cfgmod.us_23x5_first_trade_date(cfg))    # (the one session calendar)
         self.data_dir = data_dir or cfgmod.data_dir(cfg)
         self.cache_dir = self.data_dir / "cache"
         self.instruments: dict[str, Instrument] = {}
@@ -1384,8 +1385,11 @@ class Engine:
             a = inst.active_source(now)
             proxy = a is inst.proxy
             p = inst.primary
-            why = (f"{p.symbol} market closed" if not clock.market_open(p.hours, now)
-                   else f"no live {p.symbol} data: Alpaca key missing or stream down")
+            sess = clock.us_equity_session(now) if p.hours == "us_regular" else "closed"
+            why = (f"no live {p.symbol} data: Alpaca key missing or stream down" if clock.market_open(p.hours, now)
+                   else f"{p.symbol} market closed" if sess == "closed"
+                   # (the night session: TLT trades on other venues, not on IEX, and the map reads its regular one)
+                   else f"{p.symbol} outside its regular session ({clock.US_SESSION_PHRASE[sess].removeprefix('in its ')})")
             return {"id": a.source, "name": SOURCE_NAMES.get(a.source, a.source), "short": SOURCE_SHORT.get(a.source, ""),
                     "symbol": a.symbol, "field": a.extra.get("field", "last"), "proxy": proxy,
                     "description": (f"{inst.proxy.symbol} {inst.proxy.extra.get('field', '')} ÷ {inst.beta:g} "
@@ -1589,8 +1593,8 @@ class Engine:
         st = n["status"]
         if n["z"] is None:
             if st == "closed":
-                return {"code": "closed", "text": "No arrow: its market was closed for the whole window, so there "
-                                                  "is no move to read."}
+                return {"code": "closed", "text": "No arrow: its market (the session it is read on) was closed for "
+                                                  "the whole window, so there is no move to read."}
             if st == "no_data":
                 return {"code": "no_data", "text": "No arrow: no data yet."}
             return {"code": "warming_up", "text": "No arrow yet: not enough history to judge a move in this window."}
@@ -1607,11 +1611,14 @@ class Engine:
         eq = [r["label"] for r in reads.values() if r["node"] and r["source"]["id"] == "binance_fut"
               and r["group"] == "equities"]
         if sess != "regular" and eq:
-            cav.append(f"US stock market {'closed' if sess == 'closed' else sess + '-market'}: "
+            cav.append(f"US stock market {clock.US_SESSION_PHRASE[sess]}: "
                        f"{', '.join(eq)} are read from Binance's 24/7 perpetuals.")
         b = reads.get("bonds")
         if b and b["source"].get("proxy"):
+            # (in the pre-, post-market and night sessions US trading goes on: TLT is read on its regular one)
             cav.append("Bonds are read from the TMF perpetual (3× TLT, thin) until US trading resumes."
+                       if sess == "closed" else
+                       "Bonds are read from the TMF perpetual (3× TLT, thin) until the US regular session opens."
                        if sess != "regular" else
                        "Bonds are read from the TMF perpetual (3× TLT, thin): no live TLT data "
                        "(Alpaca key missing or its stream is down).")

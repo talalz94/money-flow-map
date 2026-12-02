@@ -8,6 +8,11 @@ local_timezone = ""               # second clock (Fed countdown, event times): a
                                   # "Asia/Karachi", or "" for this PC's own time zone
 data_dir = "data"                 # caches (history, FOMC calendar); git-ignored
 history_days = 35                 # 5-minute history kept per instrument
+us_23x5_first_trade_date = "2026-12-07"   # the US exchanges' night session (21:00-04:00 New York, Sunday to
+                                  # Thursday nights before a trading day) trades from this trade date; its
+                                  # first night opens at 21:00 the evening before. The launch is still
+                                  # conditional: a later date if it slips, "" for none. Labels only: the
+                                  # map reads ETFs on their regular session either way
 log_level = "INFO"
 
 [server]

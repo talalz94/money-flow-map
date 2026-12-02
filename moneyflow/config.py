@@ -3,6 +3,7 @@ moneyflow.local.toml (in that order), then command-line overrides. [[series]] me
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import tomllib
 from pathlib import Path
 
@@ -13,7 +14,7 @@ USER_FILES = ("moneyflow.toml", "moneyflow.local.toml")
 
 SERIES_KINDS = {"price", "stitched", "dxy", "stable_share"}
 SOURCES = {"binance_spot", "binance_fut", "alpaca", "finnhub", "coinbase", "hyperliquid", "yahoo", "computed"}
-HOURS = {"24/7", "fx", "us_regular", "us_extended", "vix", "daily"}
+HOURS = {"24/7", "fx", "us_regular", "us_extended", "us_23x5", "vix", "daily"}
 DAILY_SOURCES = ("binance_spot", "binance_fut", "alpaca", "yahoo", "hyperliquid")   # a series' `daily` closes
 DEFAULT_HOURS = {"binance_spot": "24/7", "binance_fut": "24/7", "coinbase": "24/7", "hyperliquid": "24/7",
                  "alpaca": "us_regular", "finnhub": "fx", "yahoo": "24/7"}
@@ -142,6 +143,7 @@ def validate(cfg: dict) -> None:
         except Exception:  # noqa: BLE001 - not found, malformed, not a string
             raise ConfigError(f"general.local_timezone {zone!r} is not a time zone: use an IANA name such as "
                               f"\"Asia/Karachi\", or \"\" for this PC's own") from None
+    us_23x5_first_trade_date(cfg)                   # (raises on a malformed date)
     tf = cfg.get("general", {}).get("default_timeframe", "today")
     if tf not in ("1h", "today", "1w", "1m"):
         raise ConfigError(f"general.default_timeframe {tf!r} must be 1h, today, 1w or 1m")
@@ -181,3 +183,17 @@ def data_dir(cfg: dict) -> Path:
         p = Path(cfg.get("_project_dir", PROJECT_DIR)) / p
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def us_23x5_first_trade_date(cfg: dict) -> dt.date | None:
+    """general.us_23x5_first_trade_date: the US exchanges' night session's first trade date (its first
+    night opens at 21:00 New York the evening before), "" for none. The launch is conditional: a later
+    date if it slips."""
+    v = cfg.get("general", {}).get("us_23x5_first_trade_date", "2026-12-07")
+    if v in ("", None):
+        return None
+    try:
+        return dt.date.fromisoformat(str(v))
+    except ValueError:
+        raise ConfigError(f"general.us_23x5_first_trade_date {v!r} must be a date such as \"2026-12-07\", "
+                          f"or \"\" for no night session") from None
