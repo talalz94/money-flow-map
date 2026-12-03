@@ -102,7 +102,7 @@
   }
   function gone() {                                        // a deep link, or a group a regrouping removed
     close(); stale(true);
-    showState(`This group is not in the current classification (it may have been regrouped). <a href="#/us">Back to the US market</a>`);
+    showState(`<div>This group is not in the current classification (it may have been regrouped).<br><a href="#/us">Back to the US market</a></div>`);
   }
   fetch(`/api/v1/us?${q({})}`, { cache: "no-store" }).then((r) => r.json()).then((ix) => {
     const n = ((ix.capabilities || {}).night) || "unverified", b = document.querySelector('#usSess [data-v="night"]');
@@ -191,15 +191,15 @@
     ctx.font = "12px " + (css.getPropertyValue("--sans") || "sans-serif"); ctx.textBaseline = "top";
     for (const t of S.rects) {
       const r = t.r, fill = colour(r); ctx.fillStyle = fill; ctx.fillRect(t.x + 1, t.y + 1, t.w - 2, t.h - 2);
-      const dark = lum(fill) > 0.32;                       // (a bright tile: dark ink; light ink at 1.8:1 before)
+      const lf = lum(fill), dark = (lf + 0.05) / 0.05 >= 1.05 / (lf + 0.05);   // (black or white, the higher contrast: 4.6:1 at least)
       if ((r.est_share || 0) > 0.5) {                      // mostly estimated: hatched
         ctx.save(); ctx.beginPath(); ctx.rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2); ctx.clip(); ctx.strokeStyle = ink(0.12);
         for (let d = -t.h; d < t.w; d += 7) { ctx.beginPath(); ctx.moveTo(t.x + d, t.y + t.h); ctx.lineTo(t.x + d + t.h, t.y); ctx.stroke(); } ctx.restore();
       }
       if (t.w >= 60 && t.h >= 28) {  // (labels; the rotation arrows are drawn over the boxes below)
-        ctx.fillStyle = dark ? "#0a0d11" : "#f1f4f7"; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
+        ctx.fillStyle = dark ? "#000" : "#fff"; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
         ctx.fillText(((r.est_share || 0) > 0.1 ? "≈ " : "") + name, t.x + 5, t.y + 4);
-        if (t.h >= 44) { ctx.fillStyle = dark ? "rgba(10,13,17,.8)" : "rgba(241,244,247,.82)"; ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
+        if (t.h >= 44) { ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
       }
     }
     drawEdges();
@@ -207,7 +207,8 @@
     if (sel) { ctx.save(); ctx.strokeStyle = COL.text; ctx.lineWidth = 2.5; ctx.strokeRect(sel.x + 2, sel.y + 2, sel.w - 4, sel.h - 4); ctx.restore(); }
   }
   // The layout stays while the same groups are shown at about the same shares: the tiles keep their places (only
-  // their colours move); laid out again on a drill, a resize, a new group or one whose share moved by over 10%.
+  // their colours move); laid out again on a drill, a resize, a new group or one whose share moved by over 10% (the
+  // same tiles then in the order they had: each keeps its place in the run, only the sizes move).
   let lay = null;
   function layout(items, w, h) {
     const tot = items.reduce((s, it) => s + it.v, 0) || 1;
@@ -219,8 +220,12 @@
       const byId = Object.fromEntries(items.map((it) => [it.r.id, it.r]));
       return lay.rects.map((t) => ({ ...t, r: byId[t.r.id] }));
     }
+    if (lay && lay.key === key && lay.ids === ids) {
+      const at = Object.fromEntries(items.map((it) => [it.r.id, it]));
+      items = lay.order.map((id) => at[id]);
+    }
     const rects = squarify(items, 0, 0, w, h);
-    lay = { key, ids, share: Object.fromEntries(items.map((it) => [it.r.id, it.v / tot])), rects };
+    lay = { key, ids, order: items.map((it) => it.r.id), share: Object.fromEntries(items.map((it) => [it.r.id, it.v / tot])), rects };
     return rects;
   }
   const lum = (c) => {                                     // a fill's relative luminance (rgb(...) or #hex)
@@ -251,7 +256,9 @@
     const wu = d.warmup || {}, nextOpen = d.window.pinned && d.window.next_regular_open ? new Date(d.window.next_regular_open) : null;
     const parts = [esc(d.window.label)];
     if (nextOpen) parts.push(`next session ${nextOpen.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} your time`);
-    if (live && d.lane === "live" && !d.window.pinned) parts.push(`≈ LIVE est. to ${live}`);
+    const ap = !!d.window.auction_pending;                // (the closing auction's bucket: not estimated, SIP has it ~16:21)
+    if (live && d.lane === "live" && !d.window.pinned) parts.push(`≈ LIVE est. to ${ap ? et(d.window.end) : live}`);
+    if (ap) parts.push(`<b>closing auction pending</b> (its dollars come with SIP's, about 16:21 ET)`);
     if (conf && !d.window.pinned) parts.push(`✓ SIP to ${conf}`);
     if (f.nowcast_median_err_pct != null) parts.push(`estimate's median error ${f.nowcast_median_err_pct.toFixed(1)}%`);
     const h = wu.history || {};
@@ -279,7 +286,7 @@
         : S.sort === "z" ? Math.abs(b.z || 0) - Math.abs(a.z || 0) : (b.gross_usd || 0) - (a.gross_usd || 0));
     $("usTable").innerHTML = `<thead><tr>${head.map((h) => `<th${keyOf[h] ? ` data-sort="${keyOf[h]}" class="sortable"` : ""}>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
       sorted.map((r) => stock
-        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.symbol)}${r.approx ? ' <span class="muted" title="Placed by Finnhub (peers or its industry), not by an S&amp;P list">approx.</span>' : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
+        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.symbol)}${r.approx ? ` <span class="muted" title="${esc(placedBy(r))}">approx.</span>` : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
           `<td>${r.phi == null ? "—" : r.phi.toFixed(3)}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
         : `<tr data-id="${esc(r.id)}" class="drill"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.name)}${r.thin ? ' <span class="muted">thin</span>' : ""}${r.dominance && r.dominance.dominated ? ` <span class="muted">◐ ${esc((r.top[0] || {}).symbol || "")}</span>` : ""}</td>` +
           `<td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
@@ -329,10 +336,17 @@
       if (S.data && S.data.parent === id) box.innerHTML = html;
     } catch { box.innerHTML = ""; }
   }
+  const PLACED = { ssga: "Sector from its SPDR sector fund's holdings, its group by Finnhub's industry (no GICS without a contact)",
+                   finnhub_sector: "Sector and group by Finnhub's industry (no GICS without a contact)" };
+  const placedBy = (r) => PLACED[r.class_source] || "Placed by Finnhub (peers or its industry), not by an S&P list";
   function taxHtml(d) {                                   // how much of the dollars is placed approximately
     const t = d.taxonomy || {}, bits = [];
     const prompt = (t.prompt || t.review) ? `<div class="note us-prompt">${esc(t.prompt || t.review)}</div>` : "";
-    if (t.approx_share) bits.push(`${(t.approx_share * 100).toFixed(1)}% of the dollars in stocks placed approximately (Finnhub)`);
+    if (t.id === "sectors-approx" && t.approx_share) {     // (no contact: the S&P 500 by the SPDR funds, the rest by Finnhub)
+      const f = t.ssga_share || 0;
+      bits.push(`sectors approximate: ${(f * 100).toFixed(1)}% of the dollars placed by the SPDR sector funds' holdings, ` +
+        `${(Math.max(0, t.approx_share - f) * 100).toFixed(1)}% by Finnhub's industry`);
+    } else if (t.approx_share) bits.push(`${(t.approx_share * 100).toFixed(1)}% of the dollars in stocks placed approximately (Finnhub)`);
     if (t.unclassified_share) bits.push(`${(t.unclassified_share * 100).toFixed(1)}% Unclassified`);
     return prompt + (bits.length ? `<div class="note muted">${esc(bits.join(" · "))}</div>` : "");
   }

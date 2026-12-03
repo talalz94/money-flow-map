@@ -108,6 +108,28 @@ def _closes(head: dict, cols: dict, d: dt.date) -> dict[str, float]:
     return out
 
 
+def _rebase(bars: dict, ratio: dict[str, float]) -> None:
+    """Bars fetched after a split's ex-date put back on a day file's older scale, in place: prices x the ratio,
+    shares / it (the dollars unchanged)."""
+    for s, f in ratio.items():
+        b = bars.get(s)
+        if b is None or f == 1.0:
+            continue
+        if isinstance(b, list):                 # (bars as the answer's dicts)
+            for x in b:
+                for k in ("o", "h", "l", "c", "vw"):
+                    if x.get(k) is not None:
+                        x[k] *= f
+                if x.get("v") is not None:
+                    x["v"] /= f
+            continue
+        for a in (b.o, b.h, b.l, b.c, b.vw):
+            for i in range(len(a)):
+                a[i] *= f
+        for i in range(len(b.v)):
+            b.v[i] /= f
+
+
 def _load_day_into(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict[str, int]) -> None:
     """A day file's buckets into a book, as confirmed (SIP)."""
     for j, s in enumerate(head["symbols"]):
@@ -242,6 +264,7 @@ class UsMarketService:
         self.next_live = 0.0
         self.closed_out: set = set()
         self.quarantine: dict[str, str] = {}
+        self._regroup = False               # (a loop task's new grouping: built next round, in the worker)
         self.errors: deque = deque(maxlen=20)
         self.gen = 0
         self._frames: OrderedDict = OrderedDict()
@@ -353,8 +376,13 @@ class UsMarketService:
                 self.state = "warming"
                 self.detail = "ranking the universe failed (the symbol directory or Alpaca): tried again in 10 minutes"
                 return False
-            if self.tree is None:
-                await self._setup()
+            if self.tree is None or self._regroup:
+                self._regroup = False               # (asked by a loop task: the tree is replaced whole, in the
+                try:                                #  worker, never set to None under a read running there)
+                    await self._setup()
+                except BaseException:
+                    self._regroup = True
+                    raise
             await self._ensure_book(sessions.current_trade_date(now))
             if await self._job_splits(now):
                 return True
@@ -523,21 +551,22 @@ class UsMarketService:
         """The SPDR sector funds' members (11 small downloads a week), for the sectors without a contact."""
         self.detail = "fetching the sector funds' holdings (no contact: approximate sectors)"
         try:
-            members = await SX.fetch_members(self.host.session, self.user_agent())
+            members = await SX.fetch_members(self.host.session, self.user_agent(contact=False))   # (no contact)
             self.ssga = {"members": members, "fetched_ts": now, "as_of": _iso(now)[:10], "tried_ts": now}
-            self.tree = None                        # (re-grouped next round)
+            self._regroup = True                    # (re-grouped next round)
         except Exception as e:  # noqa: BLE001 - tried again later; the crosswalk places the stocks meanwhile
             self._err("sector funds (SSGA)", e)
             self.ssga = {**(self.ssga or {}), "tried_ts": now}
         await self.off(store.write_json, self.base / "ssga.json", self.ssga)
 
-    def user_agent(self) -> str:
+    def user_agent(self, contact: bool = True) -> str:
         """For Wikimedia (its robot policy asks for an identifying User-Agent): the client, the library, and the
-        user's own contact only if they set one ([us_market] contact; never filled in automatically)."""
+        user's own contact only if they set one ([us_market] contact; never filled in automatically). The contact
+        goes to Wikipedia only: `contact=False` for any other site (the sector funds' holdings, State Street's)."""
         import aiohttp
         from .. import __version__
-        contact = (self.s.get("contact") or "").strip()
-        return (f"moneyflow/{__version__} (Money Flow Map US stocks view; personal use{'; ' + contact if contact else ''}) "
+        c = (self.s.get("contact") or "").strip() if contact else ""
+        return (f"moneyflow/{__version__} (Money Flow Map US stocks view; personal use{'; ' + c if c else ''}) "
                 f"aiohttp/{aiohttp.__version__}")
 
     async def _job_taxonomy(self, now: float) -> None:
@@ -566,7 +595,7 @@ class UsMarketService:
             self.taxonomy = {**(self.taxonomy or {}), "tried_ts": now}
         await self.off(store.write_json, self.base / "taxonomy.json", self.taxonomy)
         if self.taxonomy.get("fetched_ts") == now:
-            self.tree = None                        # (re-grouped next round: the same stocks keep today's book)
+            self._regroup = True                    # (re-grouped next round: the same stocks keep today's book)
 
     async def _job_listing(self, now: float) -> bool:
         """Once a trade date: the symbol directory (2 small files) against the universe. A stock missing from it (a
@@ -592,9 +621,12 @@ class UsMarketService:
         return True
 
     def _due_universe(self, now: float) -> bool:
-        if (self.universe or {}).get("stale"):
+        """Weekly; or, a member gone from the symbol directory (`stale`), tonight, never sooner than RETRY_S after
+        the last try (a failing re-rank was asked every round, about once a second at night)."""
+        u = self.universe or {}
+        if u.get("stale") and now - u.get("tried_ts", -1e18) >= self.RETRY_S:
             return True
-        return self._due(self.universe, "ranked_ts", now)
+        return self._due(u, "ranked_ts", now)
 
     async def _job_universe(self, now: float) -> None:
         """The symbol directory ranked by its last 20 completed sessions' dollars traded (SIP daily bars ending
@@ -603,15 +635,20 @@ class UsMarketService:
         self.detail = "ranking the universe (20 sessions of daily bars)"
         try:
             cands = U.parse(*await reference.directory(self.host.session))
-            syms = [c["symbol"] for c in cands]
+            listed = {c["symbol"] for c in cands}
             sp500 = ({s for s, v in ((self.taxonomy or {}).get("stocks") or {}).items() if v.get("index") == "sp500"}
                      or set((self.ssga or {}).get("members") or {}))      # (without GICS: the sector funds' members)
-            syms = sorted(set(syms) | sp500)
+            # only the directory's stocks: one gone from it (a delisting Alpaca still has a month of bars for) was
+            # kept by the ranking, and the next day's directory check asked for a re-rank every night
+            sp500 &= listed
+            syms = sorted(listed)
             td = sessions.current_trade_date(now)
             end = bvc.day_start(td) - 4 * 3600 - 1             # 23:59:59 New York before the current trade date
             daily, bad, failed = await A.bars(self.host.session, self.host.keys, syms, timeframe="1Day", feed="sip",
                                               start=_z(now - 45 * 86400), end=_z(end), adjustment="split",
                                               gate=self._bars("reference"), note=self.budget.note_headers)
+            if failed:                      # (not a ranking: every chunk failing saved an empty universe as ranked)
+                raise RuntimeError(f"the daily bars of {len(failed)} of {len(syms)} symbols failed (the last ranking kept)")
             def rank():                     # (in the worker: ~5,000 symbols' daily bars)
                 ranked = U.dollar_volumes(daily)
                 sel = U.select(ranked, self.s["universe_size"], sp500, self.universe)
@@ -632,7 +669,7 @@ class UsMarketService:
             self.universe = {"ranked_ts": now, "as_of": _iso(now)[:10], "symbols": sel["symbols"],
                              "strikes": sel["strikes"], "info": info, "candidates": len(cands), "tried_ts": now,
                              "quarantined": bad, "prev_close_date": max(last).isoformat() if last else None}
-            self.tree = None
+            self._regroup = True
         except (A.AuthRefused, A.RateLimited):
             raise
         except Exception as e:  # noqa: BLE001
@@ -1042,6 +1079,12 @@ class UsMarketService:
         close, late = bvc.regular_close_k(d) + 1, bvc.late_end_k(d)
         asked = [s for s in symbols if s not in self.quarantine]
         got = []
+        # the file's prices are on its fetches' scale (fetched_ts, fetched_by): bars fetched after a split's ex-date
+        # come adjusted for it and are put back on that scale (read on today's, they were divided twice)
+        now, by = self.host.now(), head.get("fetched_by") or {}
+        td = sessions.current_trade_date(now)
+        ratio = ({s: self.splits.factor(s, d, by.get(s, fetched), td) / self.splits.factor(s, d, now, td)
+                  for s in asked if s in self.splits.by_sym} if self.splits else {})
         for k_lo, k_hi in ((0, bvc.REG_OPEN_K), (close, late)):
             bars, bad, failed = await A.bars(self.host.session, self.host.keys, asked, timeframe="5Min", feed="sip",
                                              start=_z(bvc.bucket_start(d, k_lo)), end=_z(bvc.bucket_start(d, k_hi) - 1),
@@ -1051,6 +1094,7 @@ class UsMarketService:
                 self.quarantine[s] = d.isoformat()
             if failed:
                 return False
+            _rebase(bars, ratio)
             got.append((bars, k_lo, k_hi))
         quarantined = set(self.quarantine)
 
@@ -1059,7 +1103,7 @@ class UsMarketService:
             _load_day_into(bk, head, cols, sym_index)
             for bars, k_lo, k_hi in got:
                 fill_sip(bk, bars, k_lo, k_hi, sym_index, symbols, s5, u, quarantined)
-            store.write_day(self.base, d, symbols, _day_cols(bk), ext=True, fetched_ts=fetched)
+            store.write_day(self.base, d, symbols, _day_cols(bk), ext=True, fetched_ts=fetched, fetched_by=by or None)
         await self.off(build)
         return True
 
@@ -1411,8 +1455,11 @@ class UsMarketService:
 
     # ── approximate labels and cap weights (Finnhub) ─────────────────────────────────────────────
     def notices(self) -> list[str]:
-        return (NOTICES + ([LB.NOTICE] if (self.finnhub or {}).get("profiles") else [])
-                + ([SX.NOTICE] if self.fallback() and (self.ssga or {}).get("members") else []))
+        """The sources in use: without GICS from Wikipedia, its notice is not given (nothing came from it)."""
+        fb = self.fallback()
+        return ([n for n in NOTICES if not (fb and n == tx.NOTICE_GICS)]
+                + ([LB.NOTICE] if (self.finnhub or {}).get("profiles") else [])
+                + ([SX.NOTICE] if fb and (self.ssga or {}).get("members") else []))
 
     def _labelled(self, overrides: dict) -> dict[str, str]:
         """Symbol -> code for every stock the taxonomy (or the user) labels, in the universe or not (peers often
@@ -1440,8 +1487,9 @@ class UsMarketService:
                         out[s] = {"code": code, "source": "sec_sic"}
         return out
 
-    def _approx_gross(self, w, lane: str, rd) -> float:
-        idx = [i for i, s in enumerate(self.symbols) if (self.cls.get(s) or {}).get("approx")]
+    def _approx_gross(self, w, lane: str, rd, source: str | None = None) -> float:
+        idx = [i for i, s in enumerate(self.symbols) if (self.cls.get(s) or {}).get("approx")
+               and (source is None or (self.cls.get(s) or {}).get("class_source") == source)]
         if not idx:
             return 0.0
         if w.dates:
@@ -1506,7 +1554,7 @@ class UsMarketService:
             self._sec_after = self.host.now() + LABELS_RETRY_S
         await self.off(store.write_json, self.base / "sec.json", data)
         self.sec = data
-        self.tree = None
+        self._regroup = True
         self._kick()
 
     def _ensure_labels(self, now: float) -> None:
@@ -1550,7 +1598,7 @@ class UsMarketService:
                 if n % 500 == 0 and self.fallback():    # (without GICS the sectors fill in as the profiles come)
                     self.finnhub = {**(self.finnhub or {}), "profiles": dict(fh["profiles"]),
                                     "profiles_ts": dict(fh["profiles_ts"])}
-                    self.tree = None
+                    self._regroup = True
             for s in need_q:
                 j = await self._fh_get("/stock/peers", {"symbol": s, "grouping": "subIndustry"})
                 fh["peers"][s] = [x for x in (j or []) if isinstance(x, str)][:30]
@@ -1587,7 +1635,7 @@ class UsMarketService:
         self.finnhub = fh
         if self.labels["state"] == "running":
             self.labels["state"] = "done"
-        self.tree = None                                    # (re-grouped with the labels and the cap weights)
+        self._regroup = True                                # (re-grouped with the labels and the cap weights)
         self._kick()
 
     # ── webhooks (Phase 3: opt-in on the map's [webhooks] targets) ────────────────────────────────
@@ -1962,7 +2010,9 @@ class UsMarketService:
             ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
             base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac)
         elif tbl is not None and len(tbl):
-            base = tbl.read_set(g, self._ranges(w), r["gross_usd"], r["net_usd"], w.frac)
+            ranges = self._ranges(w)                # (the bucket in progress is the set's only when it ends it: in
+            f = w.frac if ranges and ranges[-1][1] == w.k1 else 1.0     # the regular session, EXT's 09:25 is whole)
+            base = tbl.read_set(g, ranges, r["gross_usd"], r["net_usd"], f)
         return self._finish(r, g, w, base)
 
     def _ranges(self, w) -> list[tuple[int, int]]:
@@ -2128,6 +2178,16 @@ class UsMarketService:
     def _market_gross(self, w, lane: str, ctx) -> float:
         return reads.lane_sums(ctx[0].window(w.k0, w.k1, 0, self._keep(w)), lane)[0]
 
+    def version(self, p: dict) -> tuple:
+        """What a read of `p` follows: the data's generation and its window, which the clock moves without new data
+        (the last session let go at 09:30, a weekend's 1W, the auction's bucket in): the ETag and the pushes."""
+        try:
+            w = self._window(p.get("tf") or "today", p.get("session") or "reg", self.host.now(),
+                             p.get("lane") or self.s["api_default_lane"])
+            return (self.gen, w.trade_date, w.k0, w.k1, round(w.frac, 3), w.pinned, tuple(w.dates), w.auction_pending)
+        except Exception:  # noqa: BLE001 - a read with no window (or the book moving under it): its generation
+            return (self.gen,)
+
     def _window_out(self, w, now: float) -> dict:
         nxt = clock.next_us_regular_open(now) if w.pinned else None
         return {"basis": "us_trade_date", "trade_date": w.trade_date.isoformat(), "start": _iso(w.start),
@@ -2193,7 +2253,9 @@ class UsMarketService:
                "taxonomy": {**self._taxonomy_out(),
                             "unclassified_share": (0.0 if T.UNCLASSIFIED not in self.tree.index
                                                    else (ug / mg) if mg else None),
-                            "approx_share": (self._approx_gross(w, lane, rd) / mg) if mg else None},
+                            "approx_share": (self._approx_gross(w, lane, rd) / mg) if mg else None,
+                            **({"ssga_share": (self._approx_gross(w, lane, rd, "ssga") / mg) if mg else None}
+                               if self.fallback() else {})},
                "market": {k: mkt.get(k) for k in ("gross_usd", "net_usd", "phi", "flow_z", "rvol", "ret_pct", "z",
                                                    "breadth", "est_share", "members", "traded", "baseline_sessions")},
                "parent_group": {k: pg.get(k) for k in ("id", "name", "level", "gross_usd", "net_usd", "phi", "flow_z",

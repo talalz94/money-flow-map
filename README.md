@@ -2673,6 +2673,28 @@ fix above still stayed put: each update rebuilt the crumbs from the server's pat
 were an only child. The path marks them now (`path[].single`), so Escape and a crumb pass them (NVDA's search
 result, four levels down a chain of only children: Escape back to Information Technology).
 
+**The US stocks view: the review of the no-contact round (3 Dec 2026).**
+- The universe: a stock gone from the symbol directory is not ranked again (a delisting Alpaca still had a
+  month of bars for stayed in, and the next day's check asked for a re-rank every night); a failed re-rank is
+  asked again an hour later, not every round; daily bars that failed are not a ranking (the last one is kept).
+- EXT during the regular session: the pre-market's 09:25 bucket is whole in the baselines (the live lane read
+  rvol 1.23 falling to 1.00 every 5 minutes).
+- The ETag and the SSE/WebSocket pushes follow the window as well as the data (at 09:30 a poller kept the last
+  session's final frame; over a weekend, 1W kept Friday's).
+- The extended-hours merge keeps a day file's `fetched_by` and puts bars fetched after a split's ex-date on the
+  file's scale (a new member's closes were divided by the ratio a second time).
+- The contact goes to Wikipedia only: the sector funds' downloads from State Street carry none. A new grouping
+  (the labels, the funds, a ranking) is built by the next round, so a read never sees the tree gone (a 500 or a
+  dropped stream); a read that fails answers the contract's error object.
+- `[us_market] history_ext_hours` must be true or false (a quoted "false" counted as true).
+- The tab: tile labels in black or white, whichever reads better (4.6:1 at least; light ink on mid fills was
+  2.6-4.3:1); **closing auction pending** until SIP has it; without a contact the sources are named as they are
+  (the S&P 500's sectors from the SPDR funds, the rest from Finnhub's industry, `taxonomy.ssga_share`; no
+  Wikipedia notice); a tile whose share moved over 10% lays the map out in the order it had (the tiles keep their
+  places); the news wire fills on a US tab opened directly; links readable in the dark theme; the light theme's
+  green and red at about 5:1.
+- **Tests: 540 pass** (and 1 skipped on a clean copy).
+
 ---
 
 ## 11. Limits: what is real-time and what is not

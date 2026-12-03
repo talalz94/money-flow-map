@@ -28,6 +28,7 @@ import asyncio
 import csv
 import hashlib
 import io
+import logging
 from pathlib import Path
 
 from aiohttp import WSCloseCode, WSMsgType, web
@@ -36,6 +37,8 @@ from .. import jsonutil
 from . import CONTRACT_ID, store
 from .service import CORE_FIELDS, EXPORT_COLUMNS, NotReady
 from .tree import MARKET
+
+_log = logging.getLogger("moneyflow.usmarket")
 
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "schema" / "us.schema.json"
 ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": ("reg", "ext", "all"), "lane": ("live", "confirmed"),
@@ -164,12 +167,13 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         return None
 
     def render(inm, path_qs: str, make, p: dict, rows_key: str | None):
-        """(status, text, content type, ETag): the read and its body, built in the view's worker."""
-        obj = make(p)
-        tag = '"' + hashlib.sha1(f"{service.gen}|{path_qs}".encode()).hexdigest()[:16] + '"'
+        """(status, text, content type, ETag): the read and its body, built in the view's worker. The ETag follows
+        the data's generation and the window (service.version, taken before the read: a tag never names a newer
+        state than its body), so a window the clock moved is sent again."""
+        tag = '"' + hashlib.sha1(f"{service.version(p)}|{path_qs}".encode()).hexdigest()[:16] + '"'
         if inm == tag:
             return 304, None, None, tag
-        obj = trim(obj, p.get("fields"))
+        obj = trim(make(p), p.get("fields"))
         if p.get("format") == "csv" and rows_key:
             return 200, to_csv(obj.get(rows_key) or []), "text/csv", tag
         return 200, _body(obj), "application/json", tag
@@ -197,6 +201,9 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             return _err("us_market_unavailable", f"warming up: {e}", 503, retry_after=10)
         except RuntimeError:                # (the worker let go: the service is stopping)
             return _err("us_market_unavailable", "the service is stopping", 503, retry_after=10)
+        except Exception as e:  # noqa: BLE001 - a read that failed: the contract's error object (and the log)
+            _log.warning("US view: %s failed", request.path, exc_info=True)
+            return _err("us_market_unavailable", f"the read failed ({type(e).__name__}): asked again", 503, retry_after=5)
 
     async def index(request):
         return web.Response(text=_body({
@@ -301,15 +308,15 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             resp.headers["Access-Control-Allow-Origin"] = cors
         await resp.prepare(request)
         idle.stream_opened()
-        sent_gen, last_send, last_beat, sent_why = None, 0.0, 0.0, None
+        sent_ver, last_send, last_beat, sent_why = None, 0.0, 0.0, None
         loop = asyncio.get_running_loop()
         try:
             while not stopping.is_set():
                 t = loop.time()
                 if p.get("lane") == "live":
                     service.activate("live")             # (an open live stream keeps the live lane on)
-                data, why = None, None
-                if service.gen != sent_gen and t - last_send >= SSE_MIN_S:
+                data, why, ver = None, None, None
+                if t - last_send >= SSE_MIN_S and (ver := service.version(p)) != sent_ver:
                     if not service.ready():
                         why = f"warming up: {service.detail}"
                     else:
@@ -322,9 +329,14 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                             body = _body({"code": "not_found", "message": f"unknown id {e.args[0]!r}"})
                             await resp.write(f"event: not_found\ndata: {body}\n\n".encode())
                             break
+                        except (BadParam, RuntimeError):
+                            raise
+                        except Exception as e:  # noqa: BLE001 - a read that failed: said, and asked again
+                            _log.warning("US view stream: the read failed", exc_info=True)
+                            why, last_send = f"the read failed ({type(e).__name__}): asked again", t
                 if data is not None:
                     await resp.write(f"event: {topic}\ndata: {data}\n\n".encode())
-                    sent_gen, last_send, last_beat, sent_why = service.gen, t, t, None
+                    sent_ver, last_send, last_beat, sent_why = ver, t, t, None
                 elif why is not None and why != sent_why:
                     body = _body({"code": "us_market_unavailable", "message": why})
                     await resp.write(f"event: unavailable\ndata: {body}\n\n".encode())
@@ -370,7 +382,10 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                 if any(s["p"].get("lane") == "live" for s in subs.values()):
                     service.activate("live")
                 for sid, s in list(subs.items()):
-                    if service.gen == s["gen"] or loop.time() - s["last"] < SSE_MIN_S:
+                    if loop.time() - s["last"] < SSE_MIN_S:
+                        continue
+                    ver = service.version(s["p"])       # (the data's generation and the window: the clock moves it)
+                    if ver == s["ver"]:
                         continue
                     why = None
                     try:
@@ -385,14 +400,19 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                         await send({"type": "error", "sub": sid, "error": {"code": "not_found" if isinstance(e, KeyError)
                                                                            else "bad_param", "message": str(e)}})
                         continue
+                    except RuntimeError:
+                        raise
+                    except Exception as e:  # noqa: BLE001 - a read that failed: said, and asked again SSE_MIN_S later
+                        _log.warning("US view socket: the read failed", exc_info=True)
+                        why, s["last"] = f"the read failed ({type(e).__name__}): asked again", loop.time()
                     if why is not None:
                         if why != s.get("why"):             # (once a reason: its data follow once they are in)
                             s["why"] = why
                             await send({"type": "unavailable", "sub": sid,
                                         "error": {"code": "us_market_unavailable", "message": why}})
                         continue
-                    await send({"type": s["topic"], "sub": sid, "gen": service.gen, "data": data})
-                    s["gen"], s["last"], s["why"] = service.gen, loop.time(), None
+                    await send({"type": s["topic"], "sub": sid, "gen": ver[0], "data": data})
+                    s["gen"], s["ver"], s["last"], s["why"] = ver[0], ver, loop.time(), None
                 try:
                     await asyncio.wait_for(stopping.wait(), timeout=1.0)
                 except asyncio.TimeoutError:
@@ -434,7 +454,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                                 if not q.get("group"):
                                     raise BadParam("topic=group needs group (the group's id)")
                                 q = {**q, "id": q["group"]}
-                            subs[sid] = {"topic": topic, "p": p, "q": q, "gen": None, "last": 0.0}
+                            subs[sid] = {"topic": topic, "p": p, "q": q, "gen": None, "ver": None, "last": 0.0}
                             service.activate(p.get("lane"))
                             await send({"type": "subscribed", "sub": sid, "topic": topic})
                         except BadParam as e:

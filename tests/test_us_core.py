@@ -717,6 +717,7 @@ def test_bad_us_market_values_are_config_errors_not_crashes():
     from moneyflow.usmarket import config as uscfg
     assert "table" in uscfg.check({"us_market": True})
     assert "enabled" in uscfg.check({"us_market": {"enabled": "false"}}) and not usmarket.enabled({"us_market": {"enabled": "false"}})
+    assert "history_ext_hours" in uscfg.check({"us_market": {"enabled": True, "history_ext_hours": "false"}})
     assert "classification" in uscfg.check({"us_market": {"classification": [["peers"]]}})
     assert "contact" in uscfg.check({"us_market": {"contact": 123}})
     assert "22..60" in uscfg.check({"us_market": {"history_sessions": 20}})

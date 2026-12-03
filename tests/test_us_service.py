@@ -230,12 +230,14 @@ def test_a_refused_reference_fetch_waits_and_the_view_goes_on(tmp_path, keys, sm
     view runs with the sectors it has without GICS (the SPDR funds' members, Finnhub's industries)."""
     now = ny_ts(2026, 12, 8, 11, 0)
     host, svc = make_service(tmp_path, keys, now, contact=contact)
-    real, wiki = host.session.get, []
+    real, wiki, ssga = host.session.get, [], []
 
     def refusing(url, params=None, headers=None, timeout=None):
         if "wikipedia" in url:
             wiki.append(headers)
             return us_fake._Resp(403, "Please respect our robot policy")
+        if "ssga.com" in url:
+            ssga.append((headers or {}).get("User-Agent") or "")
         return real(url, params, headers, timeout)
     host.session.get = refusing
     svc.activate()
@@ -244,6 +246,16 @@ def test_a_refused_reference_fetch_waits_and_the_view_goes_on(tmp_path, keys, sm
     snap = svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")
     assert snap["taxonomy"]["id"] == "sectors-approx" and len(snap["groups"]) >= 11 and snap["market"]["gross_usd"] > 0
     assert (contact in wiki[0]["User-Agent"]) if contact else ("@" not in wiki[0]["User-Agent"])
+    # r23b's review: the contact goes to Wikipedia only (State Street's downloads carry none); without GICS the
+    # notices name the sources in use (not Wikipedia) and the share the SPDR funds placed is said
+    assert ssga and not any("@" in a for a in ssga)
+    assert tx.NOTICE_GICS not in snap["notices"] and 0 < snap["taxonomy"]["ssga_share"] <= snap["taxonomy"]["approx_share"]
+    # F6: a loop task's new grouping is built by the next round (a read in the worker never sees the tree gone)
+    tree0 = svc.tree
+    asyncio.run(svc._job_sectors(host.t + 8 * 86400))
+    assert svc.tree is tree0 and svc._regroup
+    asyncio.run(svc.round())
+    assert svc.tree is not tree0 and not svc._regroup
     if not contact:
         assert any("contact" in e["error"] for e in svc.status()["errors"])
     for _ in range(3):
@@ -1447,6 +1459,11 @@ def test_a_new_member_gets_its_anchor_and_history(tmp_path, keys, small, monkeyp
     assert svc.prev_close[i] == pytest.approx(cols["close"][svcmod.bvc.regular_close_k(newest)][j])
     st = svc.stock("S039", "today", "reg", "confirmed")["stock"]
     assert st["rvol"] is not None and st["z"] is not None
+    # F4 (r23b's review): the extended-hours merge keeps fetched_by (without it S039's closes were divided again)
+    snap = (svc.tree, list(svc.symbols), dict(svc.sym_index), list(svc.s5), list(svc.u), svc._tree_gen)
+    assert asyncio.run(svc._ext_session(newest, snap))
+    head2, _ = store.read_day(store.day_path(svc.base, newest))
+    assert head2["fetched_by"]["S039"] == pytest.approx(now)
 
 
 def test_the_stock_rows_say_how_much_is_estimated(tmp_path, keys, small):
@@ -1573,6 +1590,18 @@ def test_a_stock_missing_from_the_days_directory_is_unknown_and_the_ranking_runs
     host.t += 86400                                                     # (the next trade date: checked again)
     asyncio.run(svc._job_listing(host.t))
     assert "S005" in svc.quarantine and svc.universe.get("stale") and svc._due_universe(host.t)
+    # F1 (r23b's review): the re-rank leaves it out (ranked on Alpaca's last bars, it was kept, and the next day's
+    # check asked for a re-rank every night); a failing re-rank is asked an hour later, not every round
+    asyncio.run(svc._job_universe(host.t))
+    assert "S005" not in svc.universe["symbols"] and not svc.universe.get("stale") and not svc._due_universe(host.t)
+    svc.universe = {**svc.universe, "stale": True}
+
+    async def down(session):
+        raise OSError("the network is down")
+    monkeypatch.setattr(reference, "directory", down)
+    asyncio.run(svc._job_universe(host.t))
+    assert svc.universe.get("stale") and svc.universe["symbols"] and not svc._due_universe(host.t + 60)
+    assert svc._due_universe(host.t + 3601)
 
 
 
@@ -1595,3 +1624,40 @@ def test_finnhubs_rate_limit_pauses_the_labels_minutes_not_an_hour(tmp_path, key
     assert svc.labels["state"] == "waiting" and len(svc.finnhub["profiles"]) == 4
     assert 0 < svc._labels_after - host.t <= svcmod.LABELS_LIMITED_S
     assert any("rate limit" in e["error"] for e in svc.status()["errors"])
+
+
+def test_the_etag_and_the_pushes_follow_the_window_not_only_the_data(tmp_path, keys, small):
+    """Found in review (#32): the ETag and the SSE/WebSocket pushes followed the data's generation only: at 09:30 a
+    poller kept the last session's 'final' frame (304), a weekend's 1W kept Friday's. They follow the window too."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 9, 0))
+    p = {"tf": "today", "session": "reg", "lane": "confirmed"}
+    v0 = svc.version(p)
+    host.t = ny_ts(2026, 12, 8, 9, 31)
+    v1 = svc.version(p)
+    assert v0[0] == v1[0] and v0 != v1 and v0[5] and not v1[5]           # (the last session pinned, then today's)
+
+
+def test_ext_during_the_regular_session_reads_its_pre_market_whole(tmp_path, keys, small):
+    """Found in review (F2): from 09:30 the live lane's EXT window ends with the pre-market, whose 09:25 bucket is
+    whole, but its baselines took that bucket at the in-progress bucket's fraction (rvol 1.23 falling to 1.00 every
+    5 minutes). The live and the confirmed lane read the same."""
+    from moneyflow.usmarket.tree import MARKET
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 1) + 30)
+    svc.activate("live")
+    run_until_ready(svc)
+    a = svc.snapshot("today", "sector", MARKET, "ext", "live")["market"]
+    b = svc.snapshot("today", "sector", MARKET, "ext", "confirmed")["market"]
+    assert a["rvol"] is not None and a["gross_usd"] == pytest.approx(b["gross_usd"])
+    assert a["rvol"] == pytest.approx(b["rvol"]) and a["flow_z"] == pytest.approx(b["flow_z"])
+
+
+def test_bars_fetched_after_an_ex_date_are_put_on_the_files_scale():
+    """F4 (r23b's review): bars merged into a day file fetched before a split's ex-date are put back on its scale
+    (prices x the ratio, shares / it, the dollars unchanged), else the file's split adjustment divides them twice."""
+    from moneyflow.usmarket.sources.alpaca import Bars
+    b = Bars()
+    b.add({"t": "2026-12-03T14:30:00Z", "o": 10.0, "h": 11.0, "l": 9.0, "c": 10.0, "v": 400, "vw": 10.0, "n": 5})
+    dicts = [{"t": "x", "o": 10.0, "h": 11.0, "l": 9.0, "c": 10.0, "v": 400, "vw": 10.0}]
+    svcmod._rebase({"X": b, "Y": dicts}, {"X": 4.0, "Y": 4.0})
+    assert b.c[0] == 40.0 and b.v[0] == 100.0 and b.c[0] * b.v[0] == 4000.0
+    assert dicts[0]["c"] == 40.0 and dicts[0]["v"] == 100.0

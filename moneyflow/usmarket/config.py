@@ -32,8 +32,9 @@ def check(cfg: dict) -> str | None:
     if u is not None and not isinstance(u, dict):
         return "us_market must be a table: [us_market] with enabled = true under it"
     s = settings(cfg)
-    if not isinstance(s["enabled"], bool):
-        return "us_market.enabled must be true or false (not in quotes)"
+    for k in ("enabled", "history_ext_hours"):
+        if not isinstance(s[k], bool):
+            return f"us_market.{k} must be true or false (not in quotes)"
     for k in ("contact", "sec_user_agent"):
         if not isinstance(s[k], str):
             return f"us_market.{k} must be text in quotes"

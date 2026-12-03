@@ -20,8 +20,8 @@
 }
 :root[data-theme="light"] {              /* the light theme (both views): the map's drawing keeps a dark card */
   --bg: #f4f6f9; --bg2: #ffffff; --panel: #ffffff; --line: #e1e6ed; --line2: #cdd5df; --text: #16202b;
-  --muted: #5b6878; --dim: #8693a3; --in: #0d9c5f; --in-soft: rgba(13, 156, 95, .14); --out: #d3324e;
-  --out-soft: rgba(211, 50, 78, .14); --neu: #77838f; --amber: #a87708; --blue: #1d6fd0;
+  --muted: #5b6878; --dim: #8693a3; --in: #087a4b; --in-soft: rgba(8, 122, 75, .14); --out: #c62a46;
+  --out-soft: rgba(198, 42, 70, .14); --neu: #77838f; --amber: #a87708; --blue: #1d6fd0;
 }
 :root[data-theme="light"] body { background: var(--bg); }
 :root[data-theme="light"] .tfs button, :root[data-theme="light"] .ghost { background: var(--panel); color: var(--muted); }
@@ -64,6 +64,7 @@ button { font: inherit; color: inherit; }
 .wi { display: inline-flex; align-items: center; gap: 9px; font-size: 14px; }
 .wi a { color: var(--text); text-decoration: none; }
 .wi a:hover { text-decoration: underline; }
+#usCardBody a, .us-state a { color: var(--blue); }       /* (the browser's blue was about 2:1 on the dark cards) */
 .wi .src { color: var(--muted); font-size: 12px; }
 .tag { font: 600 11px/1 var(--wide); letter-spacing: .14em; padding: 4px 8px; border: 1px solid var(--line2); border-radius: 4px;
   color: #cfd6df; }

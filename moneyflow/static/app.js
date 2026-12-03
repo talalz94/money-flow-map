@@ -588,7 +588,7 @@
 
   // ── news wire ───────────────────────────────────────────────────────────────────────
   function renderWire() {
-    const d = S.data, td = tfData(); if (!d) return;
+    const d = S.data || S.wire, td = S.data ? tfData() : null; if (!d) return;
     const items = [], now = nowServer();
     const flowLines = (td ? td.narrative : []).filter((b) => ["crypto_to_cash", "bonds_bid_safety", "strongest_flow", "dollar_haven", "fear_spike", "broad_liquidation"].includes(b.id)).slice(0, 2);
     for (const b of flowLines) items.push(`<span class="wi"><span class="tag flow">MONEY FLOW</span><span>${esc(b.text)}</span></span>`);
@@ -683,8 +683,9 @@
       const tok = new URLSearchParams(location.search).get("token");
       const r = await fetch("/api/news?limit=25" + (tok ? "&token=" + encodeURIComponent(tok) : ""), { cache: "no-store" });
       const news = r.ok ? await r.json() : null;
-      if (!S.paused || !S.data || !Array.isArray(news)) return;
-      S.data = { ...S.data, news, generated_ts: nowServer() };
+      if (!S.paused || !Array.isArray(news)) return;
+      if (S.data) S.data = { ...S.data, news, generated_ts: nowServer() };
+      else S.wire = { news, generated_ts: nowServer() };     // (the US tab opened directly: no map snapshot yet)
       renderWire();
     } catch { /* the service is not answering: the US view's footer says so */ }
   }
