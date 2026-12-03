@@ -521,11 +521,17 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   11 small downloads a week, runtime only: `data/cache/us/ssga.json`); every other stock its Finnhub
   industry's sector through the view's own crosswalk (`moneyflow/usmarket/sectors.py`; the profiles are
   fetched from the start, biggest stocks first, the sectors filling in as they come); below each sector,
-  its stocks grouped by their Finnhub industry. Checked against GICS on the 1,048 S&P 500/400/600 members
-  of a live universe (2 Dec 2026), the crosswalk put 93.6% of them in their GICS sector (96.0% of their
-  dollars), 92.5% (90.6%) of the S&P 400/600's, the stocks it places itself. The tab says so, with what a
-  contact is for: an email address or a web page of yours, sent only to Wikipedia, in the User-Agent of
-  the view's few requests a week.
+  its stocks grouped by their Finnhub industry. The tab says so, with what a contact is for: an email
+  address or a web page of yours, sent only to Wikipedia, in the User-Agent of the view's few requests a
+  week. **No contact is the setting in use** (the user's choice, 3 Dec 2026).
+- **What a contact would add** (measured on cached data, no request: the 1,500 stocks of 2 Dec 2026, shares
+  of stocks / of dollars traded; also in `/status` as `taxonomy.with_contact`):
+
+  | | Without a contact | With GICS from Wikipedia |
+  |---|---|---|
+  | Sector | 99.8% / 100% (from the SPDR funds 33% / 71%, the rest Finnhub's industry) | 99.7% / 99.9% |
+  | Industry group, industry, sub-industry | none (Finnhub's industries instead: 74% of their stocks in one GICS industry) | 98.9% / 99.7%, 82.1% / 91.5%, 81.9% / 91.5% (the S&P lists alone: 69.9% / 79.6%) |
+  | The sector against GICS (1,048 S&P members) | 96.2% / 99.1% the same (the funds' members 100%, the crosswalk 92.7% / 91.4%) | (GICS itself) |
 - **Approximate labels** (with `FINNHUB_KEY`): the stocks the S&P lists leave out (about 450 of the 1,500)
   are placed by Finnhub's peers of each (the deepest level at which 3 or more labelled peers agree by 60%,
   used only at the levels a weekly leave-one-out test on 150 S&P members passes at 80%), else by Finnhub's

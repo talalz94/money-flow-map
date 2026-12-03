@@ -44,6 +44,20 @@ FINNHUB_SECTOR = {
     "Utilities": "55",
     "Real Estate": "60",
 }
+# What a contact would add, measured once on cached data (no request): the 1,500 stocks of 2 Dec 2026 classified
+# without one and with GICS from Wikipedia (its S&P lists, then the peers' vote and Finnhub's industry for the rest).
+# [share of stocks, share of dollars traded] (aggregates only: no company's classification).
+CONTACT_DIFF = {
+    "measured": "2026-12-02", "stocks": 1500,
+    "with_contact": {"sector": [0.997, 0.999], "industry_group": [0.989, 0.997], "industry": [0.821, 0.915],
+                     "sub_industry": [0.819, 0.915], "from_the_sp_lists": [0.699, 0.796]},
+    "without_contact": {"sector": [0.998, 1.0], "sector_from_the_funds": [0.334, 0.710]},
+    "sector_agreement_with_gics": [0.962, 0.991],
+    "finnhub_groups_in_one_gics_industry": [0.740, 0.728],
+}
+CONTACT_DIFF_TEXT = ("Measured on 2 Dec 2026 (1,500 stocks): these sectors match GICS for 96% of the stocks (99% of the "
+                     "dollars); a contact would add GICS's industry groups, industries and sub-industries (to the "
+                     "sub-industry for 82% of the stocks, 92% of the dollars).")
 INDUSTRIES = sorted(FINNHUB_SECTOR)                   # (each one's group code: its sector, then 10 + its index)
 
 

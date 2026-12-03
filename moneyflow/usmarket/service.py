@@ -504,8 +504,10 @@ class UsMarketService:
                      "For GICS from Wikipedia, set [us_market] contact in moneyflow.local.toml to an email address or a "
                      "web page of yours: it is sent only to Wikipedia (wikipedia.org), in the User-Agent of the view's "
                      "few requests a week, as Wikimedia's policy asks of automated clients. It is never filled in for "
-                     "you."))
-        return {"id": "sectors-approx", "as_of": (self.ssga or {}).get("as_of"), "prompt": prompt}
+                     "you. ")
+                  + SX.CONTACT_DIFF_TEXT)
+        return {"id": "sectors-approx", "as_of": (self.ssga or {}).get("as_of"), "prompt": prompt,
+                "with_contact": SX.CONTACT_DIFF}
 
     def _due_taxonomy(self, now: float) -> bool:
         rec = self.taxonomy or {}

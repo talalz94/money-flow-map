@@ -1477,6 +1477,8 @@ def test_without_a_contact_the_sectors_come_from_the_funds_and_finnhub(tmp_path,
     jsonschema.validate(snap, US_SCHEMA)
     t = snap["taxonomy"]
     assert t["id"] == "sectors-approx" and "[us_market] contact" in t["prompt"] and "wikipedia.org" in t["prompt"]
+    assert t["with_contact"]["measured"] == "2026-12-02" and "sub-industry" in t["prompt"]          # (what one adds)
+    assert svc.status()["taxonomy"]["with_contact"]["sector_agreement_with_gics"][1] > 0.95
     assert len({g["id"] for g in snap["groups"]} - {"us:sec:00"}) == 11
     for i, s in enumerate(us_fake.SYMBOLS):
         c = svc.cls[s]
