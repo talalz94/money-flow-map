@@ -1,6 +1,7 @@
 // The US stocks view (loaded on its first visit): net buying pressure (est.) by sector, industry and stock.
-// A treemap sized by dollars traded and coloured by flow z (how unusual the window's buying or selling pressure is),
-// drill-down by click, a table, the window and lane chips. It reads /api/v1/us/snapshot every 30 s (ETag), the
+// The money flow map's circular view (flowdraw.js): the level's groups on a ring, sized by dollars traded and coloured
+// by flow z (how unusual the window's buying or selling pressure is), the rotation arrows between them, drill-down by
+// click, a table, the window and lane chips. It reads /api/v1/us/snapshot every 30 s (ETag), the
 // map's stream and animation paused meanwhile (app.js: MF.map.stop). Figures are estimates, not cash in or out.
 (function () {
   "use strict";
@@ -26,13 +27,14 @@
       <div class="tfs" id="usTf" role="tablist" aria-label="Window"><button data-v="1h" role="tab">1H</button><button data-v="today" role="tab">TODAY</button><button data-v="1w" role="tab" title="The regular sessions of the last 7 days">1W</button><button data-v="1m" role="tab" title="The regular sessions of the last 30 days">1M</button></div>
       <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button><button data-v="night" role="tab" disabled title="The night session (21:00-04:00): off until the probe has shown this plan's data covers it">NIGHT</button></div>
       <div class="tfs" id="usLane" role="tablist" aria-label="Data"><button data-v="live" role="tab" title="The newest 16-21 minutes estimated from IEX, shaded">LIVE est.</button><button data-v="confirmed" role="tab" title="SIP (every venue) only: 16-21 minutes late">CONFIRMED</button></div>
+      <button class="ghost" id="usMotion" title="The arrows' moving particles (both views)">MOTION ON</button>
       <button class="ghost" id="usTheme" title="Light or dark (both views)">THEME</button>
     </div>
   </div>
   <div class="us-fresh" id="usFresh" aria-live="polite"></div>
   <div class="us-crumbs" id="usCrumbs"></div>
   <div class="us-body">
-    <div class="us-mapwrap" id="usMapWrap"><canvas id="usMap" aria-label="US stocks treemap: size = dollars traded, colour = flow z"></canvas><div id="usTip" class="tip" hidden></div><div class="us-state" id="usState" hidden></div></div>
+    <div class="us-mapwrap" id="usMapWrap"><canvas id="usMap" aria-label="US stocks flow map: circle size = dollars traded, colour = flow z"></canvas><div id="usTip" class="tip" hidden></div><div class="us-state" id="usState" hidden></div></div>
     <div class="us-side panel"><div id="usMarket"></div><div id="usSpark" class="us-spark"></div></div>
   </div>
   <div class="us-sheet" id="usSheet" hidden><div class="us-sheet-body" id="usSheetBody"></div><div class="us-sheet-bar"><button class="ghost" id="usSheetDrill" hidden>OPEN</button><button class="ghost" id="usSheetClose">CLOSE</button></div></div>
@@ -50,6 +52,11 @@
     mark();
   }
   chip("usTf", "tf"); chip("usSess", "session"); chip("usLane", "lane");
+  // MOTION: the arrows' particles, as on the map (the same setting; off when the OS asks for reduced motion)
+  S.motion = U.store.get("motion", !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches));
+  function markMotion() { $("usMotion").textContent = S.motion ? "MOTION ON" : "MOTION OFF"; }
+  $("usMotion").addEventListener("click", () => { S.motion = !S.motion; U.store.set("motion", S.motion); markMotion(); if (S.motion) animate(); else blit(); });
+  markMotion();
   // 1W and 1M add whole regular sessions: EXT and ALL are off for them (the request asks session=reg)
   const SPAN = { "1w": true, "1m": true };
   const sessOf = () => (SPAN[S.tf] ? "reg" : S.session);
@@ -140,7 +147,13 @@
   function showState(html) { const s = $("usState"); s.innerHTML = html; s.hidden = false; }
   function hideState() { $("usState").hidden = true; }
 
-  // ── drawing ────────────────────────────────────────────────────────────────────────────
+  // ── drawing: the map's circular view (flowdraw.js: the drawing the money flow map uses) ─────────────────
+  // Each group (or stock) is a sphere on a ring around the level's own figures: its size the dollars traded, its
+  // colour the flow z's direction (green in, red out, grey no clear flow) and its glow how unusual. The rotation
+  // arrows run between them from red (the source) to green (the destination), solid when net buying pressure
+  // agrees, with the map's particles when MOTION is on. The 15 largest are shown and the rest summed in one
+  // "others" node (the table lists each). The ring keeps the map's dark card in both themes.
+  const D = window.MFDraw, RING_MAX = 15;
   let css = getComputedStyle(document.documentElement), COL = {}, LIGHT = false;
   function readCol() {
     css = getComputedStyle(document.documentElement);
@@ -150,104 +163,126 @@
       text: css.getPropertyValue("--text").trim() || "#e8edf3", line: css.getPropertyValue("--line").trim() || "#1f2731" };
   }
   readCol();
-  const ink = (a) => (LIGHT ? `rgba(22,32,43,${a})` : `rgba(232,237,243,${a})`);
   window.addEventListener("themechange", () => { readCol(); if (S.data && S.visible) render(); });
   $("usTheme").addEventListener("click", () => { const b = document.getElementById("themeBtn"); if (b) b.click(); });
-  const hex = (h) => { h = h.replace("#", ""); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); };
-  const mix = (a, b, t) => { const x = hex(a), y = hex(b); return `rgb(${x.map((v, i) => Math.round(v + (y[i] - v) * t)).join(",")})`; };
-  function colour(r) {
-    const z = r.flow_z;
-    if (z == null) { const p = r.phi || 0; return mix(COL.panel, p >= 0 ? COL.in : COL.out, Math.min(0.35, Math.abs(p) * 6)); }
-    if (Math.abs(z) < 0.5) return mix(COL.panel, COL.neu, 0.25);
-    return mix(COL.panel, z > 0 ? COL.in : COL.out, Math.min(0.95, 0.3 + (Math.abs(z) - 0.5) / 2.5 * 0.65));
+  const idOf = (r) => r.id || r.symbol;
+  const SHORT = { "Information Technology": "TECH", "Health Care": "HLTH", "Financials": "FIN", "Consumer Discretionary": "DISC",
+    "Communication Services": "COMM", "Industrials": "INDU", "Consumer Staples": "STPL", "Energy": "ENGY", "Utilities": "UTIL",
+    "Real Estate": "REAL", "Materials": "MATL", "Unclassified": "?" };
+  function shortName(r) {                                  // inside the sphere: a symbol, a sector's code, initials
+    if (r.symbol) return r.symbol;
+    if (r.others) return "+" + r.others;
+    if (SHORT[r.name]) return SHORT[r.name];
+    const w = String(r.name || "").split(/[\s,&/-]+/).filter((x) => x && !/^(and|of|the|for|in)$/i.test(x));
+    return (w.length === 1 ? w[0].slice(0, 4) : w.slice(0, 4).map((x) => x[0]).join("")).toUpperCase();
   }
-  function squarify(items, x, y, w, h) {                 // Bruls, Huizing, van Wijk: items [{v}] sorted by v desc
-    const out = [], total = items.reduce((s, it) => s + it.v, 0);
-    if (!total || w <= 0 || h <= 0) return out;
-    let rest = items.map((it) => ({ it, a: it.v / total * w * h }));
-    while (rest.length) {
-      const short = Math.min(w, h); let row = [], best = Infinity;
-      for (const r of rest) {
-        const t = row.concat(r), s = t.reduce((a, b) => a + b.a, 0), mx = Math.max(...t.map((b) => b.a)), mn = Math.min(...t.map((b) => b.a));
-        const worst = Math.max(short * short * mx / (s * s), s * s / (short * short * mn));
-        if (worst > best && row.length) break;
-        row = t; best = worst;
-      }
-      const s = row.reduce((a, b) => a + b.a, 0);
-      if (w >= h) { const cw = s / h; let cy = y; for (const r of row) { const ch = r.a / cw; out.push({ ...r.it, x, y: cy, w: cw, h: ch }); cy += ch; } x += cw; w -= cw; }
-      else { const ch = s / w; let cx = x; for (const r of row) { const cw2 = r.a / ch; out.push({ ...r.it, x: cx, y, w: cw2, h: ch }); cx += cw2; } y += ch; h -= ch; }
-      rest = rest.slice(row.length);
-    }
-    return out;
-  }
+  const RG = { nodes: [], order: {}, layer: document.createElement("canvas"), parts: [], L: null };
   function draw() {
-    const rows = (S.data && (S.data.groups || S.data.stocks)) || [];
+    if (!S.data) return;
     const rect = canvas.parentElement.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = Math.max(1, rect.width * dpr); canvas.height = Math.max(1, rect.height * dpr);
-    canvas.style.width = rect.width + "px"; canvas.style.height = rect.height + "px";
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, rect.width, rect.height);
-    const items = rows.filter((r) => r.gross_usd > 0).sort((a, b) => b.gross_usd - a.gross_usd).map((r) => ({ v: r.gross_usd, r }));
-    S.rects = layout(items, rect.width, rect.height);
-    ctx.font = "12px " + (css.getPropertyValue("--sans") || "sans-serif"); ctx.textBaseline = "top";
-    for (const t of S.rects) {
-      const r = t.r, fill = colour(r); ctx.fillStyle = fill; ctx.fillRect(t.x + 1, t.y + 1, t.w - 2, t.h - 2);
-      const lf = lum(fill), dark = (lf + 0.05) / 0.05 >= 1.05 / (lf + 0.05);   // (black or white, the higher contrast: 4.6:1 at least)
-      if ((r.est_share || 0) > 0.5) {                      // mostly estimated: hatched
-        ctx.save(); ctx.beginPath(); ctx.rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2); ctx.clip(); ctx.strokeStyle = ink(0.12);
-        for (let d = -t.h; d < t.w; d += 7) { ctx.beginPath(); ctx.moveTo(t.x + d, t.y + t.h); ctx.lineTo(t.x + d + t.h, t.y); ctx.stroke(); } ctx.restore();
-      }
-      if (t.w >= 60 && t.h >= 28) {  // (labels; the rotation arrows are drawn over the boxes below)
-        ctx.fillStyle = dark ? "#000" : "#fff"; const name = (r.symbol || r.name || "").slice(0, Math.max(3, Math.floor(t.w / 7)));
-        ctx.fillText(((r.est_share || 0) > 0.1 ? "≈ " : "") + name, t.x + 5, t.y + 4);
-        if (t.h >= 44) { ctx.fillText(`${fmtUsd(r.net_usd)} · ${r.flow_z == null ? "—" : fmtZ(r.flow_z)}`, t.x + 5, t.y + 20); }
-      }
-    }
-    drawEdges();
-    const sel = S.rects.find((t) => t.r.id === S.selId);
-    if (sel) { ctx.save(); ctx.strokeStyle = COL.text; ctx.lineWidth = 2.5; ctx.strokeRect(sel.x + 2, sel.y + 2, sel.w - 4, sel.h - 4); ctx.restore(); }
+    const W = Math.max(280, rect.width), H = Math.max(220, rect.height), narrow = W < 560;
+    for (const c of [canvas, RG.layer]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    canvas.style.width = W + "px"; canvas.style.height = H + "px";
+    const Rb = narrow ? 15 : Math.max(17, Math.min(34, Math.min(W * 0.6, H) * 0.046));        // (the map's node size)
+    const rows = D.topN(S.data.groups || S.data.stocks || [], RING_MAX);
+    const key = `${S.parent}|${S.tf}|${sessOf()}`;                       // (one level's order kept while it is shown)
+    const order = D.keepOrder(RG.order[key], rows.map(idOf));
+    RG.order = { [key]: order };
+    const byId = Object.fromEntries(rows.map((r) => [idOf(r), r])), n = order.length;
+    const padX = narrow ? 42 : 70, padTop = Rb * 1.5 + 6, padBot = Rb * 1.3 + (narrow ? 30 : 38);
+    const cx = W / 2, cy = padTop + (H - padTop - padBot) / 2;
+    const rx = Math.max(40, W / 2 - padX), ry = Math.max(40, (H - padTop - padBot) / 2);
+    const spacing = (2 * Math.PI * Math.min(rx, ry)) / Math.max(1, n);
+    const rMax = Math.max(9, Math.min(Rb * 1.45, spacing * 0.36)), rMin = Math.max(6, rMax * 0.36);
+    const vmax = Math.max(1, ...rows.map((r) => r.gross_usd || 0)), P = D.ring(n, cx, cy, rx, ry);
+    RG.L = { W, H, dpr, narrow, R: Rb, cx, cy, rx, ry, cr: Math.max(28, Math.min(rx, ry) * 0.3),
+      labelW: Math.max(44, Math.min(narrow ? 84 : 132, spacing * 0.95)) };
+    RG.nodes = order.map((id, i) => ({ x: P[i].x, y: P[i].y, R: D.radius(byId[id].gross_usd, vmax, rMin, rMax), r: byId[id] }));
+    S.rects = RG.nodes;                                     // (the keys move through them in the ring's order)
+    drawStatic(); blit();
+    if (S.motion) animate();
   }
-  // The layout stays while the same groups are shown at about the same shares: the tiles keep their places (only
-  // their colours move); laid out again on a drill, a resize, a new group or one whose share moved by over 10% (the
-  // same tiles then in the order they had: each keeps its place in the run, only the sizes move).
-  let lay = null;
-  function layout(items, w, h) {
-    const tot = items.reduce((s, it) => s + it.v, 0) || 1;
-    const key = `${S.parent}|${S.tf}|${sessOf()}|${Math.round(w)}x${Math.round(h)}`;
-    const ids = items.map((it) => it.r.id).sort().join(",");
-    const keep = lay && lay.key === key && lay.ids === ids &&
-      items.every((it) => { const s0 = lay.share[it.r.id]; return s0 != null && Math.abs(it.v / tot - s0) <= 0.1 * s0; });
-    if (keep) {
-      const byId = Object.fromEntries(items.map((it) => [it.r.id, it.r]));
-      return lay.rects.map((t) => ({ ...t, r: byId[t.r.id] }));
+  function drawStatic() {
+    const L = RG.L, d = S.data; if (!L || !d) return;
+    const g = RG.layer.getContext("2d");
+    g.setTransform(L.dpr, 0, 0, L.dpr, 0, 0); g.clearRect(0, 0, L.W, L.H);
+    g.strokeStyle = "rgba(140,160,190,0.07)"; g.lineWidth = 1;          // (faint rings, as the map's around the Fed)
+    for (const k of [0.36, 0.64, 1]) { g.beginPath(); g.ellipse(L.cx, L.cy, L.rx * k, L.ry * k, 0, 0, Math.PI * 2); g.stroke(); }
+    const at = Object.fromEntries(RG.nodes.map((nd) => [idOf(nd.r), nd])), E = [];
+    for (const e of (d.stocks ? [] : d.edges || [])) {
+      const a = at[e.from], b = at[e.to]; if (!a || !b) continue;
+      const c = around(a, b, L), share = Math.max(0.05, e.share || 0);
+      D.edge(g, a, b, c, share, !e.flow_confirmed);
+      E.push({ a, b, c, share });
     }
-    if (lay && lay.key === key && lay.ids === ids) {
-      const at = Object.fromEntries(items.map((it) => [it.r.id, it]));
-      items = lay.order.map((id) => at[id]);
-    }
-    const rects = squarify(items, 0, 0, w, h);
-    lay = { key, ids, order: items.map((it) => it.r.id), share: Object.fromEntries(items.map((it) => [it.r.id, it.v / tot])), rects };
-    return rects;
+    RG.parts = D.particles(E);
+    centre(g, L, d);
+    for (const nd of RG.nodes) node(g, L, nd, idOf(nd.r) === S.hover, idOf(nd.r) === S.selId);
   }
-  const lum = (c) => {                                     // a fill's relative luminance (rgb(...) or #hex)
-    const m = c.match(/\d+/g), v = c.startsWith("#") ? hex(c) : (m || [0, 0, 0]).slice(0, 3).map(Number);
-    const ch = v.map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
-    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
-  };
-  function drawEdges() {                                   // rotation: solid = net buying pressure agrees
-    const E = (S.data && S.data.edges) || [], at = {};
-    for (const t of S.rects) at[t.r.id] = [t.x + t.w / 2, t.y + t.h / 2];
-    for (const e of E) {
-      const a = at[e.from], b = at[e.to];
-      if (!a || !b) continue;
-      const x1 = a[0] + (b[0] - a[0]) * 0.18, y1 = a[1] + (b[1] - a[1]) * 0.18;
-      const x2 = a[0] + (b[0] - a[0]) * 0.82, y2 = a[1] + (b[1] - a[1]) * 0.82, ang = Math.atan2(y2 - y1, x2 - x1);
-      ctx.save(); ctx.strokeStyle = ctx.fillStyle = ink(0.9); ctx.lineWidth = 1.5 + 3 * (e.share || 0);
-      if (!e.flow_confirmed) ctx.setLineDash([7, 5]);
-      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.setLineDash([]);
-      ctx.beginPath(); ctx.moveTo(x2, y2); ctx.lineTo(x2 - 11 * Math.cos(ang - 0.45), y2 - 11 * Math.sin(ang - 0.45));
-      ctx.lineTo(x2 - 11 * Math.cos(ang + 0.45), y2 - 11 * Math.sin(ang + 0.45)); ctx.closePath(); ctx.fill(); ctx.restore();
-    }
+  function around(a, b, L) {                               // an edge's curve, bowed around the centre's disc
+    const c = D.curve(a, b, 1, L), q = D.qpt(a, c, b, 0.5), need = L.cr + 14;  // (across the ring it passed under it)
+    let dx = q.x - L.cx, dy = q.y - L.cy, d = Math.hypot(dx, dy);
+    if (d >= need) return c;
+    if (d < 1) { const len = Math.hypot(b.x - a.x, b.y - a.y) || 1; dx = -(b.y - a.y) / len; dy = (b.x - a.x) / len; d = 1; }
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;        // (the curve's middle, (m + c) / 2, put just outside it)
+    return { x: 2 * (L.cx + (dx / d) * need) - mx, y: 2 * (L.cy + (dy / d) * need) - my };
   }
+  function centre(g, L, d) {                                // the level's own figures, where the map has the Fed
+    const pg = d.parent_group || d.market || {}, cr = L.cr, C = D.COL;
+    g.save(); g.shadowColor = "rgba(242,184,75,0.25)"; g.shadowBlur = 22;
+    g.fillStyle = "rgba(14,17,22,0.92)"; g.strokeStyle = "rgba(220,226,234,0.5)"; g.lineWidth = 1.4;
+    g.beginPath(); g.arc(L.cx, L.cy, cr, 0, Math.PI * 2); g.fill(); g.stroke(); g.restore();
+    const fs = Math.max(9, Math.min(13, Math.round(cr * 0.2)));
+    g.textAlign = "center"; g.fillStyle = C.text; g.font = `700 ${fs}px "Segoe UI", sans-serif`;
+    g.fillText(fit(g, ((S.crumbs[S.crumbs.length - 1] || {}).name || "US market").toUpperCase(), cr * 1.8), L.cx, L.cy - fs * 0.55);
+    g.font = `700 ${fs}px Consolas, monospace`;
+    g.fillStyle = pg.net_usd == null ? C.muted : pg.net_usd >= 0 ? C.in : C.out;
+    g.fillText(fit(g, `${fmtUsd(pg.net_usd)}${pg.flow_z != null ? " " + fmtZ(pg.flow_z) : ""}`, cr * 1.85), L.cx, L.cy + fs * 0.75);
+    g.fillStyle = C.muted; g.font = `${Math.max(9, fs - 2)}px "Segoe UI", sans-serif`;
+    g.fillText(fit(g, `${fmtUsd(pg.gross_usd).replace("+", "")} traded`, cr * 1.7), L.cx, L.cy + fs * 2);
+  }
+  function node(g, L, nd, hot, sel) {                      // a sphere, its name, then its flow z and return
+    // a stock (and "others") has no flow z: its colour is its net buying pressure's side (|φ| 2% or more), no glow,
+    // and its net $ is said where a group says its σ
+    const r = nd.r, Rn = nd.R * (hot ? 1.08 : 1), C = D.COL, plain = !!(r.symbol || r.others);
+    const phi = r.phi ?? (r.gross_usd ? (r.net_usd || 0) / r.gross_usd : null);
+    const col = plain ? D.color(phi == null ? null : 0, phi == null ? null : phi >= 0.02 ? "inflow" : phi <= -0.02 ? "outflow" : "neutral")
+      : D.color(r.flow_z, r.direction);
+    D.sphere(g, nd, Rn, { col, z: plain ? null : r.flow_z, dashed: (r.est_share || 0) > 0.5, short: shortName(r) });
+    if (sel) { g.strokeStyle = C.text; g.lineWidth = 2; g.beginPath(); g.arc(nd.x, nd.y, Rn + 5, 0, Math.PI * 2); g.stroke(); }
+    const fs = L.narrow ? 10 : Math.round(Math.max(11, Math.min(13, L.R * 0.4)));
+    g.textAlign = "center"; g.fillStyle = C.text; g.font = `600 ${fs}px "Segoe UI", sans-serif`;
+    const name = fit(g, ((r.est_share || 0) > 0.1 ? "≈ " : "") + (r.symbol || r.name || ""), L.labelW), lw = g.measureText(name).width;
+    const lx = Math.max(lw / 2 + 2, Math.min(L.W - lw / 2 - 2, nd.x));          // (never clipped at the edges)
+    g.fillText(name, lx, nd.y + Rn + fs + 3);
+    g.font = `600 ${fs - 1}px Consolas, monospace`;
+    const zs = plain ? fmtUsd(r.net_usd) : fmtZ(r.flow_z), cs = fmtPct(r.ret_pct), wz = g.measureText(zs).width, wc = g.measureText(cs).width, gap = 7;
+    const x0 = Math.max(2, Math.min(L.W - wz - wc - gap - 2, lx - (wz + wc + gap) / 2)), y2 = nd.y + Rn + 2 * fs + 6;
+    g.textAlign = "left";
+    g.fillStyle = plain ? (r.net_usd == null ? C.muted : r.net_usd >= 0 ? C.in : C.out) : r.flow_z == null ? C.muted : col;
+    g.fillText(zs, x0, y2);
+    g.fillStyle = r.ret_pct == null ? C.muted : r.ret_pct >= 0 ? C.in : C.out; g.fillText(cs, x0 + wz + gap, y2);
+  }
+  function fit(g, s, w) {                                  // a label cut to its room
+    if (g.measureText(s).width <= w) return s;
+    while (s.length > 2 && g.measureText(s + "…").width > w) s = s.slice(0, -1);
+    return s + "…";
+  }
+  function blit() {
+    if (!RG.L) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(RG.layer, 0, 0);
+  }
+  let raf = 0, lastFrame = 0;                               // the particles, as the map's (30 fps at most)
+  function animate() { if (!raf) raf = requestAnimationFrame(frame); }
+  function frame(ts) {
+    raf = 0;
+    if (!S.motion || !S.visible || document.hidden || !RG.parts.length) { blit(); return; }
+    raf = requestAnimationFrame(frame);
+    if (ts - lastFrame < 33) return;
+    lastFrame = ts; blit();
+    ctx.setTransform(RG.L.dpr, 0, 0, RG.L.dpr, 0, 0); D.drawParticles(ctx, RG.parts, ts / 1000);
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && S.visible && S.motion) animate(); });
   function render() {
     const d = S.data, rows = d.groups || d.stocks || [], m = d.market || {}, f = d.freshness || {};
     const et = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" }) + " ET";
@@ -276,8 +311,8 @@
       (pg.breadth_daily ? `<div class="row"><span>52-week highs / lows</span><span>${pg.breadth_daily.new_highs} / ${pg.breadth_daily.new_lows}</span></div>` +
         `<div class="row"><span>Above 50- / 200-day average</span><span>${pg.breadth_daily.above_50dma_pct == null ? "—" : pg.breadth_daily.above_50dma_pct.toFixed(0) + "%"} / ${pg.breadth_daily.above_200dma_pct == null ? "—" : pg.breadth_daily.above_200dma_pct.toFixed(0) + "%"}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
-      taxHtml(d) + edgesHtml(d, rows) +
-      `<div class="note muted">Size: dollars traded. Colour: flow z, how unusual the window's net buying pressure is (green in, red out; grey within ±0.5σ). ≈ estimated; hatched: mostly estimated.</div>`;
+      edgesHtml(d, rows) + taxHtml(d) +
+      `<div class="note muted">Circle size: dollars traded (the 15 largest; the rest in one "others" circle, each in the table). Colour: flow z, how unusual the window's net buying pressure is (green in, red out; grey within ±0.5σ), the glow the stronger the more unusual; a stock's, the side of its net buying pressure. Arrows: rotation from red (the source) to green (the destination). ≈ estimated; a dashed ring: mostly estimated.</div>`;
     const stock = !!d.stocks;
     const head = stock ? ["Stock", "Net $ (est.)", "Dollars", "φ", "Return", "z", "rvol"] : ["Group", "Net $ (est.)", "Flow z", "Dollars", "rvol", "Δ share", "Return", "z", "A / D", "Top (share of net)"];
     const keyOf = { "Net $ (est.)": "net", "Flow z": "flow_z", "Dollars": "gross", "rvol": "rvol", "z": "z" };
@@ -355,7 +390,7 @@
     if (d.stocks) return "";
     const nm = {}; for (const r of rows) nm[r.id] = r.name;
     const basis = d.edges_basis === "flow" ? "by flow z" : d.edges_basis === "absolute" ? "by z" : "relative to " + esc((d.parent_group || {}).name || "the market");
-    if (!E.length) return `<div class="note muted">No rotation arrows (${basis}): hover a box for why.</div>`;
+    if (!E.length) return `<div class="note muted">No rotation arrows (${basis}): hover a circle for why.</div>`;
     return `<h3 style="margin-top:12px">Rotation (${basis})</h3>` + E.map((e) =>
       `<div class="row"><span>${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}</span><span>${e.weight.toFixed(2)}${e.flow_confirmed ? " · flow-confirmed" : " · price only"}</span></div>`).join("") +
       `<div class="note muted">Inferred, never observed: solid when net buying pressure agrees (the source sold, the destination bought), dashed when only prices say so.</div>`;
@@ -388,12 +423,12 @@
   });
   function sheet(r) {                                      // phones: a row's figures in a sheet from the bottom
     $("usSheetBody").innerHTML = tipHtml(r);
-    const drillBtn = $("usSheetDrill"); drillBtn.hidden = !!r.symbol;
+    const drillBtn = $("usSheetDrill"); drillBtn.hidden = !!r.symbol || !!r.others;
     drillBtn.onclick = () => { $("usSheet").hidden = true; drill(r.id, r.name); };
     $("usSheet").hidden = false;
   }
   $("usSheetClose").addEventListener("click", () => { $("usSheet").hidden = true; });
-  // keys: "/" search, Escape up, arrows move between the boxes, Enter opens one
+  // keys: "/" search, Escape up, arrows move between the circles, Enter opens one
   document.addEventListener("keydown", (e) => {
     if (!S.visible || e.ctrlKey || e.metaKey || e.altKey) return;
     const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA");
@@ -401,12 +436,12 @@
     if (typing) return;
     if (e.key === "Escape") { if (!$("usSheet").hidden) { $("usSheet").hidden = true; return; } if (S.crumbs.length > 1) back(); return; }
     if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && S.rects.length) {     // (the selection is a group's id)
-      e.preventDefault(); const at = S.rects.findIndex((t) => t.r.id === S.selId);
+      e.preventDefault(); const at = S.rects.findIndex((t) => idOf(t.r) === S.selId);
       const n = ((at < 0 ? -1 : at) + (e.key === "ArrowRight" ? 1 : -1) + S.rects.length) % S.rects.length;
-      S.selId = S.rects[n].r.id; draw(); return;
+      S.selId = idOf(S.rects[n].r); drawStatic(); blit(); return;
     }
-    const st = S.rects.find((t) => t.r.id === S.selId);
-    if (e.key === "Enter" && st && !st.r.symbol) { S.selId = null; drill(st.r.id, st.r.name); }
+    const st = S.rects.find((t) => idOf(t.r) === S.selId);
+    if (e.key === "Enter" && st && !st.r.symbol && !st.r.others) { S.selId = null; drill(st.r.id, st.r.name); }
   });
   let searchTimer = null, results = [];
   $("usSearch").addEventListener("input", () => { results = []; clearTimeout(searchTimer); searchTimer = setTimeout(search, 200); });
@@ -438,23 +473,30 @@
     if (x.kind === "stock") { S.focus = x.symbol; location.hash = "#/us/" + x.path[x.path.length - 1]; }
     else location.hash = "#/us/" + x.id;
   }
-  const prefetched = new Set();                            // hovering a box warms its next level (the server's cache)
+  const prefetched = new Set();                            // hovering a circle warms its next level (the server's cache)
   function prefetch(r) {
-    if (!r || r.symbol || !S.data) return;
+    if (!r || r.symbol || r.others || !S.data) return;
     const k = `${S.data.gen}|${r.id}|${S.tf}|${S.lane}`;
     if (prefetched.has(k)) return;
     if (prefetched.size > 500) prefetched.clear();           // (a tab left open for days: bounded)
     prefetched.add(k);
     fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level: NEXT[LEVEL_OF(r.id)] || "stock", parent: r.id, session: sessOf(), lane: S.lane, fields: "core" })}`).catch(() => {});
   }
-  const hit = (x, y) => S.rects.find((t) => x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h);
+  function hit(x, y, touch) {                              // the nearest circle under the pointer (a finger: wider)
+    let best = null, bd = Infinity;
+    for (const nd of RG.nodes) { const dd = Math.hypot(nd.x - x, nd.y - y); if (dd < nd.R + (touch ? 16 : 6) && dd < bd) { best = nd; bd = dd; } }
+    return best;
+  }
   canvas.addEventListener("click", (e) => {
-    const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top);
+    const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top, PHONE.matches);
     if (!t) return;
-    if (PHONE.matches) sheet(t.r); else if (!t.r.symbol) drill(t.r.id, t.r.name);
+    if (PHONE.matches) sheet(t.r);
+    else if (t.r.others) $("usTable").scrollIntoView({ behavior: "smooth", block: "start" });   // (each one is in the table)
+    else if (!t.r.symbol) drill(t.r.id, t.r.name);
   });
   canvas.addEventListener("mousemove", (e) => {
-    const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top);
+    const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top), id = t ? idOf(t.r) : null;
+    if (id !== S.hover) { S.hover = id; drawStatic(); if (!S.motion) blit(); }
     if (!t) { tip.hidden = true; return; }
     const r = t.r;
     prefetch(r);
@@ -473,15 +515,17 @@
       (r.top && r.top.length ? `<div class="row"><span>Top by net</span><span>${r.top.map((x) => `${esc(x.symbol)} ${fmtUsd(x.net_usd)}`).join(", ")}</span></div>` : "") +
       ((r.est_share || 0) > 0 ? `<div class="note muted">${(r.est_share * 100).toFixed(0)}% of its dollars are the live estimate (IEX), replaced by full-market data 16-21 min later.</div>` : "") +
       (r.rel_z != null ? `<div class="row"><span>Against ${esc((S.data.parent_group || {}).name || "its parent")}</span><span>${fmtZ(r.rel_z)}</span></div>` : "") +
-      (S.data.no_edge && S.data.no_edge[r.id] ? `<div class="note muted">${esc(S.data.no_edge[r.id].text)}</div>` : "");
+      (S.data.no_edge && S.data.no_edge[r.id] ? `<div class="note muted">${esc(S.data.no_edge[r.id].text)}</div>` : "") +
+      (r.others ? `<div class="note muted">The smaller ones summed: the table below lists each.</div>` : "");
   }
-  canvas.addEventListener("mouseleave", () => { tip.hidden = true; });
+  canvas.addEventListener("mouseleave", () => { tip.hidden = true; if (S.hover) { S.hover = null; drawStatic(); blit(); } });
   let rt = null;
   window.addEventListener("resize", () => { if (!S.visible) return; clearTimeout(rt); rt = setTimeout(draw, 120); });
 
   window.MFUS = {
     show(hash) {
       S.visible = true;
+      S.motion = U.store.get("motion", S.motion); markMotion();           // (the map's MOTION button shares it)
       const id = (hash || "").replace(/^#\/us\/?/, "");
       if (id && id !== S.parent && id.startsWith("us:")) {
         const i = S.crumbs.findIndex((c) => c.id === id);

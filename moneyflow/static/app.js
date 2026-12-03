@@ -17,7 +17,7 @@
     particles: [], lastFrame: 0, newsVersion: -1, lastPanel: 0, receivedAt: 0,
     wirePending: false, wirePendingSince: 0, wireLoopS: 40,
   };
-  const COL = { in: "#22d38a", out: "#ff4d6d", neu: "#8b97a8", amber: "#f2b84b", text: "#e8edf3", muted: "#8592a3" };
+  const D = window.MFDraw, COL = D.COL;          // (flowdraw.js: the drawing the US stocks view shares)
   const canvas = $("map"), ctx = canvas.getContext("2d");
   // self-measurement (read with window.__mfPerf in the console): time spent in our own code
   const perf = window.__mfPerf = { since: performance.now(), frames: 0, frameMs: 0, statics: 0, staticMs: 0, panels: 0, panelMs: 0, msgs: 0, parseMs: 0,
@@ -180,25 +180,8 @@
     }
     return { x: L.padX + x * (L.W - 2 * L.padX), y: L.padTop + y * (L.H - L.padTop - L.padBot) };
   }
-  function nodeColor(n) {
-    if (n.z == null) return COL.neu;
-    return n.direction === "inflow" ? COL.in : n.direction === "outflow" ? COL.out : COL.neu;
-  }
-  function curve(a, b, k) {
-    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, dx = b.x - a.x, dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1, nx = -dy / len, ny = dx / len;
-    const c = S.layout, cx = c.W / 2, cy = c.H / 2;
-    let side = ((mx - cx) * nx + (my - cy) * ny) > 0 ? 1 : -1;       // bow away from the centre
-    let off = Math.min(90, len * 0.16);
-    if (Math.abs(dx) < c.R * 2) {        // one above the other (a column): a near-straight line would hide
-      side = -side;                      // under the spheres and labels between them, so bow inwards, clear
-      off = Math.max(off, c.R * (c.narrow ? 4.2 : 2.4));   // (phones: past the labels under each node)
-    }
-    off *= side * k;
-    return { x: mx + nx * off, y: my + ny * off };
-  }
-  const qpt = (a, c, b, t) => ({ x: (1 - t) * (1 - t) * a.x + 2 * (1 - t) * t * c.x + t * t * b.x,
-                                 y: (1 - t) * (1 - t) * a.y + 2 * (1 - t) * t * c.y + t * t * b.y });
+  function nodeColor(n) { return D.color(n.z, n.direction); }
+  function curve(a, b, k) { return D.curve(a, b, k, S.layout); }          // (bowed away from the centre)
 
   // ── static layer: rings, edges, nodes, labels ───────────────────────────────────────
   const drawStatic = timed("static", drawStatic_);
@@ -216,11 +199,7 @@
     for (const e of td.edges) {
       const a = byId[e.from], b = byId[e.to]; if (!a || !b) continue;
       const pa = pos(a), pb = pos(b), c = curve(pa, pb, 1);
-      const grad = g.createLinearGradient(pa.x, pa.y, pb.x, pb.y);
-      const al = 0.4 + 0.5 * Math.min(1, e.share * 4);              // even a minor flow stays readable
-      grad.addColorStop(0, `rgba(255,77,109,${al})`); grad.addColorStop(1, `rgba(34,211,138,${al})`);
-      g.strokeStyle = grad; g.lineWidth = 2 + 11 * e.share; g.lineCap = "round";
-      g.beginPath(); g.moveTo(pa.x, pa.y); g.quadraticCurveTo(c.x, c.y, pb.x, pb.y); g.stroke();
+      D.edge(g, pa, pb, c, e.share, false);
     }
     // the Fed in the centre
     const fed = S.data.fed;
@@ -251,24 +230,9 @@
 
   function drawNode(g, n, p, hot) {
     const L = S.layout, R = L.R * (hot ? 1.08 : 1);
-    const col = nodeColor(n), mag = Math.min(4, Math.abs(n.z ?? 0));
     const dimmed = ["stale", "no_data", "warming_up"].includes(n.status);
-    // glow
-    if (n.z != null && mag > 0.3) {
-      const gl = g.createRadialGradient(p.x, p.y, R * 0.6, p.x, p.y, R * (1.6 + mag * 0.35));
-      gl.addColorStop(0, hexA(col, 0.30 + 0.12 * mag)); gl.addColorStop(1, hexA(col, 0));
-      g.fillStyle = gl; g.beginPath(); g.arc(p.x, p.y, R * (1.6 + mag * 0.35), 0, Math.PI * 2); g.fill();
-    }
-    // sphere
-    const body = g.createRadialGradient(p.x - R * 0.35, p.y - R * 0.45, R * 0.1, p.x, p.y, R);
-    body.addColorStop(0, "#e9edf2"); body.addColorStop(0.35, "#8d96a2"); body.addColorStop(0.8, "#2c333c"); body.addColorStop(1, "#15191e");
-    g.fillStyle = body; g.beginPath(); g.arc(p.x, p.y, R, 0, Math.PI * 2); g.fill();
-    g.lineWidth = 2.4; g.strokeStyle = dimmed ? "rgba(139,151,168,0.6)" : col;
-    if (dimmed) g.setLineDash([4, 4]);
-    g.beginPath(); g.arc(p.x, p.y, R + 1, 0, Math.PI * 2); g.stroke(); g.setLineDash([]);
-    // short name
-    g.textAlign = "center"; g.fillStyle = "#0d1014"; g.font = `800 ${Math.round(R * 0.36)}px "Segoe UI", sans-serif`;
-    g.fillText(n.short, p.x, p.y + R * 0.13);
+    D.sphere(g, p, R, { col: nodeColor(n), z: n.z, dim: dimmed, short: n.short });     // (glow, sphere, ring, short name)
+    g.textAlign = "center";
     // label; then sigma, change and an inline sparkline on one line (keeps the block short)
     const fs = Math.round(Math.max(11, Math.min(14, R * 0.40)));
     g.fillStyle = COL.text; g.font = `600 ${fs}px "Segoe UI", sans-serif`;
@@ -350,19 +314,18 @@
   }
   function roundRect(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
     g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
-  function hexA(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; }
 
   // ── particles ───────────────────────────────────────────────────────────────────────
   function buildParticles() {
     const td = tfData(); if (!td || !S.layout) return;
     const byId = Object.fromEntries(td.nodes.map((n) => [n.id, n]));
-    S.particles = [];
+    const E = [];
     for (const e of td.edges) {
       const a = byId[e.from], b = byId[e.to]; if (!a || !b) continue;
-      const pa = pos(a), pb = pos(b), c = curve(pa, pb, 1);
-      const count = 2 + Math.round(Math.min(1, e.share * 3) * 7), speed = 0.10 + 0.25 * Math.min(1, e.share * 3);
-      for (let i = 0; i < count; i++) S.particles.push({ a: pa, b: pb, c, t0: i / count, speed, size: 1.6 + 2.2 * Math.min(1, e.share * 3) });
+      const pa = pos(a), pb = pos(b);
+      E.push({ a: pa, b: pb, c: curve(pa, pb, 1), share: e.share });
     }
+    S.particles = D.particles(E);
   }
   function blit() {
     if (!S.layout) return;
@@ -382,12 +345,7 @@
     if (!S.particles.length) return;
     const L = S.layout, t = performance.now() / 1000;
     ctx.setTransform(L.dpr, 0, 0, L.dpr, 0, 0);
-    for (const p of S.particles) {
-      const u = (p.t0 + t * p.speed) % 1, q = qpt(p.a, p.c, p.b, u);
-      const r = Math.round(255 * (1 - u) + 34 * u), gg = Math.round(77 * (1 - u) + 211 * u), bb = Math.round(109 * (1 - u) + 138 * u);
-      ctx.fillStyle = `rgba(${r},${gg},${bb},0.35)`; ctx.beginPath(); ctx.arc(q.x, q.y, p.size * 2.2, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "rgba(255,255,255,0.92)"; ctx.beginPath(); ctx.arc(q.x, q.y, p.size, 0, Math.PI * 2); ctx.fill();
-    }
+    D.drawParticles(ctx, S.particles, t);
   });
 
   // ── hover tooltip ───────────────────────────────────────────────────────────────────
@@ -697,6 +655,7 @@
   }
   function mapStart() {
     if (!S.paused) return;
+    S.motion = store.get("motion", S.motion); markMotion();       // (the US view's MOTION button shares it)
     S.paused = false; clearInterval(newsTimer); newsTimer = null; connect(); window.dispatchEvent(new Event("resize"));
     if (S.motion) requestAnimationFrame(loop);
   }

@@ -431,10 +431,14 @@ traded in US stocks and which way they leaned, from the market down to 11 sector
 then for the rest of that run. The map's stream, history and saves are untouched: the view has its own
 requests, budget and cache folder, and the map pauses its stream while the tab shows.
 
-- **What a box shows.** Size: dollars traded in the window. Colour: **flow z**, how unusual the window's
-  net buying pressure is against the same clock window of the previous sessions (green in, red out, grey
-  within ±0.5σ). Click to drill down (a level with a single group is skipped); the breadcrumb or Back goes
-  up. Beside it, the group's own figures and the market's; below, a table: the net dollars, flow z,
+- **What the map shows.** The money flow map's own view: a level's groups are circles on a ring around its
+  own figures (its name, net dollars and σ, dollars traded). Size: dollars traded in the window. Colour:
+  **flow z**, how unusual the window's net buying pressure is against the same clock window of the previous
+  sessions (green in, red out, grey within ±0.5σ), the glow the stronger the more unusual; a stock has no z
+  of its own, so its colour is the side of its net buying pressure (|φ| 2% or more) and its label says its
+  net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each);
+  the ring keeps its order while the level shows. Click to drill down (a level with a single group is
+  skipped); the breadcrumb, Back or Escape goes up. Beside it, the group's own figures and the market's; below, a table: the net dollars, flow z,
   dollars traded and their ratio to usual (rvol), the change in its share of the market's dollars, the
   return (weighted and equal), its z, advancers and decliners, and the stocks that carry the net.
 - **Net buying pressure is an estimate.** Every trade has a buyer and a seller: nothing here is cash
@@ -454,14 +458,14 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   RMS ÷ √sessions: an iid approximation, which persistent flow makes understate σ (it says so). rvol
   compares the earlier blocks of as many sessions, each cut at the same clock time on its last (1M: a year
   of daily bars, completed sessions); z divides by the daily returns' RMS × √sessions (1M: a year's).
-- **Beside the treemap**: the group's own figures with the market's, its members at a 52-week high and low
+- **Beside the ring**: the group's own figures with the market's, its members at a 52-week high and low
   and the share above their 50- and 200-day averages (as of the last session, from the daily bars), and on
   TODAY a strip of today's 5-minute net buying pressure under today's line against its usual range (the
   same clock's p10-p90 over the past sessions).
 - **Finding your way**: `/` searches stocks and groups by symbol or name (a stock opens its sub-industry, its
-  row marked); Escape goes up a level; the arrow keys move between the boxes and Enter opens one. Hovering a
-  box fetches its next level ahead. A light theme for both views (THEME; the map's own drawing keeps its dark
-  card). On a phone, a shorter treemap above the table, and a tap opens a box's figures in a sheet from the
+  row marked); Escape goes up a level; the arrow keys move between the circles and Enter opens one. Hovering a
+  circle fetches its next level ahead. A light theme for both views (THEME; both rings keep the map's dark
+  card). On a phone, the ring above the table, and a tap opens a circle's figures in a sheet from the
   bottom (no sideways scrolling at 375 px). The map's side column has a US STOCKS card: the view's figures
   while it runs (reading it would start it), else a link.
 - **The night session** (from 7 Dec): its NIGHT chip stays off, and the API says `unverified`, until the
@@ -473,14 +477,15 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
   requests a session). A fund's trading is not its creations and redemptions; never added into the stock
   groups; leveraged and inverse funds left out.
-- **Rotation arrows** between the boxes of a level (the 11 sectors, or a group's children), as the map draws
-  its own (section 3.4's rule, unchanged): from groups that fell against their parent to groups that rose
+- **Rotation arrows** between the circles of a level (the 11 sectors, or a group's children), as the map draws
+  its own (red at the source to green at the destination, wider with the weight, the map's particles when
+  MOTION is on; an arrow to a group summed in "others" is listed under the ring, not drawn) (section 3.4's rule, unchanged): from groups that fell against their parent to groups that rose
   against it, each group's move in its own σ (`rel_z`: its return less the parent's, over that excess's
   typical move in the same window), weighted by how oppositely they moved step by step (5-minute steps for
   TODAY and 1H, 30-minute for 1W, whole sessions for 1M); at most 8, 3 a group. **Solid** when net buying
   pressure agrees (the source's net negative, the destination's positive), **dashed** when only prices say
   so. Left out: Unclassified and "other" groups, a group whose top stock carries over 80% of its dollars,
-  one priced under 80% of its weight. A box without an arrow says why. Inferred, never observed.
+  one priced under 80% of its weight. A circle without an arrow says why. Inferred, never observed.
 - **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
   *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
@@ -2694,6 +2699,21 @@ result, four levels down a chain of only children: Escape back to Information Te
   places); the news wire fills on a US tab opened directly; links readable in the dark theme; the light theme's
   green and red at about 5:1.
 - **Tests: 540 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: the map's circular view (3 Dec 2026).** The treemap was hard to read, so the tab now
+draws as the money flow map does, from one shared drawing (`static/flowdraw.js`, loaded by both pages):
+
+- A level's groups are circles on a ring: the 11 sectors (and Unclassified while some stocks are unplaced), a
+  sector's industries, an industry's 15 largest stocks and one "others" circle. Size by dollars traded (area),
+  colour and glow by flow z as on the map, the level's own figures in the centre where the map has the Fed.
+- The rotation arrows are the map's flows: red to green, wider with the weight, dashed when net buying pressure
+  does not confirm them, bowed around the centre, with the map's particles. One MOTION setting for both views
+  (off by default with reduced motion).
+- Kept: the windows (1H, TODAY, 1W, 1M), REG, EXT and ALL, the LIVE est. and SIP lanes, search, the hover
+  figures, the drill-down and breadcrumb, the table (sortable, every member), the themes and the phone layout
+  (no sideways scrolling at 375 px). The rotation list now comes before the sources note. The API and the data
+  are unchanged.
+- **Tests: 543 pass** (and 1 skipped on a clean copy).
 
 ---
 
