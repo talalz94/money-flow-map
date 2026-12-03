@@ -561,7 +561,7 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
 - **Budget**: its own, 40 Alpaca requests a minute at most (of the key's 200), nothing before the map's
   history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
   you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
-  one. **A first run is about 1,300-1,400 requests, about 35 minutes at 40 a minute**: the view is usable after
+  one. **A first run is about 1,500 requests, about 40 minutes at 40 a minute** (measured live): the view is usable after
   about 2 minutes (today first), rvol after about 4, z after about 12, 1W and 1M once history is in; later
   starts take seconds.
 - **Beside the map**: all of its CPU work (its reads, the lanes' updates, the tables, Alpaca's pages) runs in a

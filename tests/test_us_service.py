@@ -1571,3 +1571,25 @@ def test_a_stock_missing_from_the_days_directory_is_unknown_and_the_ranking_runs
     host.t += 86400                                                     # (the next trade date: checked again)
     asyncio.run(svc._job_listing(host.t))
     assert "S005" in svc.quarantine and svc.universe.get("stale") and svc._due_universe(host.t)
+
+
+
+def test_finnhubs_rate_limit_pauses_the_labels_minutes_not_an_hour(tmp_path, keys, small, monkeypatch):
+    """Found in the live first run: Finnhub's rate limit (a 429 after ~950 profile calls: its 60 a minute is shared
+    with the map) stopped the labels for an hour, and without a contact the sectors wait on those profiles. A rate
+    limit is asked again 2 minutes later, what came kept."""
+    from moneyflow.usmarket import labels as LB
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0))
+    real, n = host.session._finnhub, {"k": 0}
+
+    def limited(path, q, h):
+        n["k"] += 1
+        if n["k"] == 5:
+            return us_fake._Resp(429, '{"error":"API limit reached"}')
+        return real(path, q, h)
+    host.session._finnhub = limited
+    svc.activate()
+    asyncio.run(svc._labels_job(["S000", "S001", "S002", "S003", "S004", "S005"], []))
+    assert svc.labels["state"] == "waiting" and len(svc.finnhub["profiles"]) == 4
+    assert 0 < svc._labels_after - host.t <= svcmod.LABELS_LIMITED_S
+    assert any("rate limit" in e["error"] for e in svc.status()["errors"])

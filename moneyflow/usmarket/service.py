@@ -47,6 +47,7 @@ MONTH = 30 * 86400
 EXT_SESSIONS = 10                       # history's newest sessions given their pre- and post-market (EXT baselines)
 PRIOR_SESSIONS = 3                      # ...and IEX's own bars (each stock's IEX share before the live lane matches)
 LABELS_RETRY_S = 3600.0                 # the labels task stopped (the network, a refusal): again an hour later
+LABELS_LIMITED_S = 120.0                # ...Finnhub's rate limit (a 429, its 60 a minute shared with the map): 2 minutes
 NAN = float("nan")
 NOTICES = [
     "Derived figures only; net buying pressure is an estimate (every trade has a buyer and a seller); not advice.",
@@ -1562,12 +1563,13 @@ class UsMarketService:
             self._err("labels (Finnhub)", e)
             self.labels["state"] = "refused"
             self._labels_after = self.host.now() + 24 * 3600.0
-        except Exception as e:  # noqa: BLE001 - the network, a 429: again in an hour (kept what came)
-            if isinstance(e, LB.Limited):
+        except Exception as e:  # noqa: BLE001 - the network: again in an hour; a 429: in 2 minutes (kept what came)
+            limited = isinstance(e, LB.Limited)
+            if limited:
                 self.fh_budget.note_429(None)
             self._err("labels (Finnhub)", e)
             self.labels["state"] = "waiting"
-            self._labels_after = self.host.now() + LABELS_RETRY_S
+            self._labels_after = self.host.now() + (LABELS_LIMITED_S if limited else LABELS_RETRY_S)
         overrides = tx.read_overrides(Path(self.host.data_dir) / "us" / "overrides.csv")
 
         def gate():                         # (in the worker: the leave-one-out votes)
