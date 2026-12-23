@@ -21,10 +21,11 @@ from __future__ import annotations
 import math
 from array import array
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 from .. import stats
 from . import bvc
-from .tree import Tree
+from .tree import Tree, plus
 
 NAN = float("nan")
 MIN_RVOL_DAYS, MIN_Z_DAYS = 3, 8
@@ -152,6 +153,21 @@ class DayAgg:
     late_k: int = 192                               # the late session's end bucket
 
 
+def traded(gs, ns) -> tuple[list, list]:
+    """A stock's dollars and net by bucket, 0 where it did not trade (NaN > 0 is false)."""
+    return [g if g > 0 else 0.0 for g in gs], [n if g > 0 and n == n else 0.0 for g, n in zip(gs, ns)]
+
+
+def cumulative(cols: list, K: int) -> Rows:
+    """Each group's series (None: nothing) as K + 1 cumulative values, from 0."""
+    out = array("f", [0.0]) * (len(cols) * (K + 1))
+    for g, row in enumerate(cols):
+        if row is not None:
+            b = g * (K + 1) + 1
+            out[b:b + K] = array("f", accumulate(row))
+    return Rows(out, K + 1)
+
+
 def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], weights, prev_close: dict) -> DayAgg:
     """A day file (store.read_day) on the current tree. `sym_index`: symbol -> stock index in the tree;
     `weights[i]`: index weights; `prev_close`: symbol -> the previous session's regular close."""
@@ -163,72 +179,40 @@ def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int], wei
     close_k = bvc.regular_close_k(date)
     lo = bvc.REG_OPEN_K
     R = max(0, min(close_k + 1, K) - lo)            # the regular session's buckets (the auction's included)
-    syms = head["symbols"]
-    gross_b = [array("d", [0.0]) * G for _ in range(K)]
-    net_b = [array("d", [0.0]) * G for _ in range(K)]
-    num = [array("d", [0.0]) * G for _ in range(K)]
-    den = array("d", [0.0]) * G
+    gross, net, num, den = [None] * G, [None] * G, [None] * G, [0.0] * G    # (at the last groups, then rolled up)
     s_cum = array("f", [0.0]) * (S * (R + 1))       # each stock: cumulative regular dollars, from 09:30 (0 there)
     s_px = array("f", [NAN]) * (S * R)              # ...and its carried regular close
     s_prev, s_net = array("d", [NAN]) * S, array("d", [0.0]) * S
     have = bytearray(S)
-    priced = []
-    for j, s in enumerate(syms):
-        i = sym_index.get(s)
+    for s, gs, ns, cs in zip(head["symbols"], zip(*cols["gross"]), zip(*cols["net"]), zip(*cols["close"])):
+        i = sym_index.get(s)                        # (the columns are by bucket: zip(*) gives each stock's own)
         if i is None:
             continue
-        have[i] = 1
-        anc = tree.anc[i]
-        last = prev_close.get(s, NAN)
-        s_prev[i] = last
-        run = nreg = 0.0
-        base_c, base_p = i * (R + 1), i * R
-        for k in range(K):
-            g = cols["gross"][k][j]
-            n = cols["net"][k][j]
-            if g == g and g > 0:
-                for a in anc:
-                    gross_b[k][a] += g
-                    if n == n:
-                        net_b[k][a] += n
-                if lo <= k <= close_k:
-                    run += g
-                    if n == n:
-                        nreg += n
-            if lo <= k < lo + R:
-                c = cols["close"][k][j]
-                if c == c and c > 0:
-                    last = c
-                s_cum[base_c + k - lo + 1] = run
-                s_px[base_p + k - lo] = last
-        s_net[i] = nreg
-        p0 = prev_close.get(s)
+        have[i], leaf = 1, tree.anc[i][-1]
+        gv, nv = traded(gs, ns)
+        plus(gross, leaf, gv)
+        plus(net, leaf, nv)
+        s_cum[i * (R + 1) + 1:(i + 1) * (R + 1)] = array("f", accumulate(gv[lo:lo + R]))
+        s_net[i] = sum(nv[lo:lo + R])
+        s_prev[i] = last = p0 = prev_close.get(s, NAN)
+        px = [last := c if c > 0 else last for c in cs[lo:lo + R]]          # (the close carried; NaN > 0 is false)
+        s_px[i * R:(i + 1) * R] = array("f", px)
         w = weights[i] if i < len(weights) else 0.0
-        if p0 and p0 > 0 and w and w > 0:
-            priced.append((anc, w, p0, base_p))
-            for a in anc:
-                den[a] += w
-    for anc, w, p0, base_p in priced:               # the index: sum of w * P(k)/P(prev close), per group
-        for k in range(K):
-            if k < lo:
-                r = 1.0
-            else:
-                p = s_px[base_p + min(k, lo + R - 1) - lo] if R else NAN
-                r = (p / p0) if p == p else 1.0
-            for a in anc:
-                num[k][a] += w * r
-    cg, cn, ix = array("f", [0.0]) * (G * (K + 1)), array("f", [0.0]) * (G * (K + 1)), array("f", [NAN]) * (G * K)
+        if p0 > 0 and w and w > 0:                  # the index: sum of w * P(k)/P(prev close), per group
+            f = w / p0
+            plus(num, leaf, [p * f for p in px])
+            den[leaf] += w
+    for x in (gross, net, num):
+        tree.roll_up(x)
+    for g, p in tree.up:
+        den[p] += den[g]
+    ix = array("f", [NAN]) * (G * K)
     for g in range(G):
-        rg = rn = 0.0
-        b = g * (K + 1)
-        for k in range(K):
-            rg += gross_b[k][g]
-            rn += net_b[k][g]
-            cg[b + k + 1], cn[b + k + 1] = rg, rn
-            if den[g] > 0:
-                ix[g * K + k] = num[k][g] / den[g]
+        if den[g] > 0:                              # (1.0 before 09:30; the close carried after the session)
+            row = [x / den[g] for x in num[g]]
+            ix[g * K:(g + 1) * K] = array("f", ([1.0] * lo + row + [row[-1] if row else 1.0] * K)[:K])
     agg = DayAgg(date, close_k, ext=bool(head.get("ext")), late_k=bvc.late_end_k(date))
-    agg.cum_g, agg.cum_n, agg.idx = Rows(cg, K + 1), Rows(cn, K + 1), Rows(ix, K)
+    agg.cum_g, agg.cum_n, agg.idx = cumulative(gross, K), cumulative(net, K), Rows(ix, K)
     agg.stock_cum = StockRows(sym_index, s_cum, R + 1, have, lo)
     agg.stock_px = StockRows(sym_index, s_px, R, have, lo, before=s_prev)
     agg.stock_prev, agg.stock_net = StockVals(sym_index, s_prev, have), StockVals(sym_index, s_net, have)

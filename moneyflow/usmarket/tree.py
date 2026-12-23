@@ -9,6 +9,7 @@ ending in x, us:stk:<SYM>."""
 from __future__ import annotations
 
 from array import array
+from operator import add
 
 LEVELS = ("sector", "industry_group", "industry", "sub_industry")
 PREFIX = {"sector": "us:sec:", "industry_group": "us:igp:", "industry": "us:ind:", "sub_industry": "us:sub:"}
@@ -71,9 +72,26 @@ class Tree:
         for i, a in enumerate(self.anc):
             for g in a:
                 self.members[g].append(i)
+        # (group, parent), the children before their parents. A total over many buckets is added up at each stock's
+        # last group alone (its sub-industry: anc[i][-1]) and rolled up once: a tenth of the time of adding every
+        # bucket of every stock to its five groups
+        depth = {lv: n for n, lv in enumerate(("market",) + LEVELS)}
+        self.up = sorted(((g, p) for g, p in enumerate(self.parent) if p is not None),
+                         key=lambda x: -depth[self.level[x[0]]])
 
     def __len__(self) -> int:
         return len(self.ids)
+
+    def roll_up(self, cols: list) -> None:
+        """`cols[g]`: a series (a list) at the stocks' last groups, None elsewhere. In place: every group's own."""
+        for g, p in self.up:
+            if cols[g] is not None:
+                plus(cols, p, cols[g])
+
+
+def plus(cols: list, g: int, row: list) -> None:
+    """A series added to group g's (None: none yet). A new list each time: a child's can be its parent's too."""
+    cols[g] = row if cols[g] is None else list(map(add, cols[g], row))
 
 
 def _level_of(g: str) -> str:

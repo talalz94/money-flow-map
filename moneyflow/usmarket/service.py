@@ -132,19 +132,19 @@ def _rebase(bars: dict, ratio: dict[str, float]) -> None:
 
 def _load_day_into(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict[str, int]) -> None:
     """A day file's buckets into a book, as confirmed (SIP)."""
-    for j, s in enumerate(head["symbols"]):
-        i = sym_index.get(s)
-        if i is None:
-            continue
-        for k in range(min(head["buckets"], bk.K)):
-            g, c, n = cols["gross"][k][j], cols["close"][k][j], cols["net"][k][j]
-            if c == c:
-                bk.o[k][i] = bk.c[k][i] = c
-            if g == g and g > 0:
-                n = n if n == n else 0.0
-                bk.gross[k][i], bk.net[k][i], bk.state[k][i] = g, n, B.SIP
-                if bk.groups is not None:
-                    bk.groups[k].add(i, gross=g, net=n, auction=g if k == bk.auction_k else 0.0)
+    at = [(j, i) for j, s in enumerate(head["symbols"]) if (i := sym_index.get(s)) is not None]
+    for k in range(min(head["buckets"], bk.K)):
+        gs, cs, ns = cols["gross"][k], cols["close"][k], cols["net"][k]
+        o, c, gross, net, state = bk.o[k], bk.c[k], bk.gross[k], bk.net[k], bk.state[k]
+        for j, i in at:
+            x, g = cs[j], gs[j]
+            if x == x:
+                o[i] = c[i] = x
+            if g > 0:                               # (NaN > 0 is false)
+                n = ns[j]
+                gross[i], net[i], state[i] = g, n if n == n else 0.0, B.SIP
+    if bk.groups is not None:
+        bk.sum_groups()
 
 
 def _day_cols(bk: B.TodayBook) -> dict:
@@ -180,21 +180,27 @@ def fill_sip(bk: B.TodayBook, bars: dict, k_lo: int, k_hi: int, sym_index: dict[
     """SIP 5-minute bars into buckets [k_lo, k_hi) of a book. A stock asked for with no bar in a covered bucket
     did not trade there (SIP_ZERO); one not asked (quarantined: Alpaca refused it) stays unknown. `u`: the regular
     session's time-of-day profile ([]: none, every bucket at the stock's own level, as at night)."""
-    seen = set()
+    at: dict[str, int | None] = {}                  # a bar's time -> its bucket (the same few times in every stock)
+    slot = [u[k - bvc.REG_OPEN_K] if g == bvc.REG and k - bvc.REG_OPEN_K < len(u) else 1.0 for k, g in enumerate(bk.segs)]
+    seen: dict[int, set] = {}
     for sym, bs in bars.items():
         i = sym_index.get(sym)
         if i is None:
             continue
-        for b in bs:
-            k = bk.bucket_of(clock.parse_iso(b["t"]))
+        ks, s = seen.setdefault(i, set()), s5[i]
+        for t, o, c, v, vw in (zip(bs.t, bs.o, bs.c, bs.v, bs.vw) if isinstance(bs, A.Bars) else
+                               ((b["t"], b["o"], b["c"], b["v"], b["vw"]) for b in bs)):
+            if t not in at:
+                at[t] = bk.bucket_of(clock.parse_iso(t))
+            k = at[t]
             if k is None or not (k_lo <= k < k_hi):
                 continue
-            bk.apply(i, k, b["o"], b["c"], b["v"] * b["vw"], "sip", _sigma5_of(s5, u, i, k, b["c"], bk.date))
-            seen.add((i, k))
+            bk.apply(i, k, o, c, v * vw, "sip", bvc.sigma5(s, slot[k], c))
+            ks.add(k)
     for i, s in enumerate(symbols):
-        q = s in quarantined
+        q, ks = s in quarantined, seen.get(i, ())
         for k in range(k_lo, k_hi):
-            if (i, k) not in seen and bk.state[k][i] != B.SIP:
+            if k not in ks and bk.state[k][i] != B.SIP:
                 if q:
                     bk.unknown(i, k)
                 else:
@@ -214,8 +220,8 @@ class UsMarketService:
         self.base = store.us_dir(host.data_dir)
         self.budget = Budget(per_min=self.s["alpaca_max_per_min"])
         self.budget.ready = host.map_ready
-        self.state, self.detail = "idle", "not used yet this run"
         self.active = self.s["activate"] == "always"
+        self.state, self.detail = ("warming", "starting") if self.active else ("idle", "not used yet this run")
         self.hot_until = 0.0
         self.universe = store.read_json(self.base / "universe.json")
         self.taxonomy = store.read_json(self.base / "taxonomy.json")
@@ -1174,8 +1180,9 @@ class UsMarketService:
                 self.iex_b[i] = max(self.iex_b[i], b[s])
 
     async def _job_tables(self) -> None:
-        """The tables from the day files before today's trade date, in a worker thread. A day already aggregated
-        on the same tree, anchored on the same previous file, is reused (history arrives a session at a time). A
+        """The tables from the day files before today's trade date, in the worker, a day at a time (a read gets
+        its turn between). A day already aggregated on the same tree, anchored on the same previous file, is reused
+        (history arrives a session at a time). A
         session is anchored on the one before it only when that is the previous trading day (a gap: no anchor)."""
         self._tables_stale = False
         tree, sym_index, weights, tg = self.tree, dict(self.sym_index), list(self.weights), self._tree_gen
@@ -1184,33 +1191,31 @@ class UsMarketService:
         keep = self.s["history_sessions"] + 1
         cache = dict(self._agg_cache)
 
-        def build():
-            days = [d for d in store.days_on_disk(self.base) if d < today][-keep:]
-            aggs, out, prev, prev_d, prev_key = [], {}, {}, None, None
-            for d in days:
-                p = store.day_path(self.base, d)
-                try:
-                    m = p.stat().st_mtime_ns
-                except OSError:
-                    continue
-                anchored = prev_d is not None and prev_d == sessions.trading_date_on_or_before(d - dt.timedelta(days=1))
-                key = (m, prev_key if anchored else None, tg, sg)
-                hit = cache.get(d)
-                if hit is not None and hit[0] == key:
-                    agg, closes = hit[1], hit[2]
-                else:
-                    try:
-                        head, cols = self._read_day(p, d)
-                    except store.Corrupt:
-                        continue
-                    agg = tables.aggregate(head, cols, tree, sym_index, weights, dict(prev) if anchored else {})
-                    closes = _closes(head, cols, d)
-                out[d] = (key, agg, closes)
-                aggs.append(agg)
-                prev = {**prev, **closes} if anchored else dict(closes)
-                prev_d, prev_key = d, (m, d)
-            return aggs, out, prev, prev_d
-        aggs, out, prev, prev_d = await self.off(build)
+        def one(d, prev, prev_key):                 # a day's (key, DayAgg, closes); prev_key None: no anchor
+            p = store.day_path(self.base, d)
+            try:
+                key = (p.stat().st_mtime_ns, prev_key, tg, sg)
+            except OSError:
+                return None
+            hit = cache.get(d)
+            if hit is not None and hit[0] == key:
+                return hit
+            try:
+                head, cols = self._read_day(p, d)
+            except store.Corrupt:
+                return None
+            agg = tables.aggregate(head, cols, tree, sym_index, weights, prev if prev_key is not None else {})
+            return key, agg, _closes(head, cols, d)
+        aggs, out, prev, prev_d, prev_key = [], {}, {}, None, None
+        for d in [x for x in await self.off(store.days_on_disk, self.base) if x < today][-keep:]:
+            anchored = prev_d is not None and prev_d == sessions.trading_date_on_or_before(d - dt.timedelta(days=1))
+            got = await self.off(one, d, prev, prev_key if anchored else None)
+            if got is None:
+                continue
+            out[d] = got
+            aggs.append(got[1])
+            prev = {**prev, **got[2]} if anchored else dict(got[2])
+            prev_d, prev_key = d, (got[0][0], d)
         try:
             dkey = (DY.path(self.base).stat().st_mtime_ns, tg)
         except OSError:

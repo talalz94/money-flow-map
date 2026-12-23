@@ -17,13 +17,12 @@ own files (data/cache/us/nights/days/): the day's figures, baselines and exports
 from __future__ import annotations
 
 import datetime as dt
-from array import array
 from pathlib import Path
 
 from .. import clock
 from . import book as B, bvc, sessions, splits as SP, store, tables
 from .sources import alpaca as A
-from .tree import Tree
+from .tree import Tree, plus
 
 K = sessions.NIGHT_BUCKETS
 SPAN_S = K * bvc.BUCKET_S               # 7 hours
@@ -44,8 +43,8 @@ class NightBook(B.TodayBook):
         k = int((ts - self.t0) // bvc.BUCKET_S)
         return k if 0 <= k < K else None
 
-    def seg(self, k: int) -> str:
-        return "night"
+    def segments(self) -> list[str]:
+        return ["night"] * K
 
     def closing_k(self) -> int:
         return -1
@@ -53,27 +52,17 @@ class NightBook(B.TodayBook):
 
 def aggregate(head: dict, cols: dict, tree: Tree, sym_index: dict[str, int]) -> tables.DayAgg:
     """A night's file on the current tree: each group's cumulative dollars and net (what tables.read_set reads)."""
-    n, G = head["buckets"], len(tree)
-    cg, cn = array("d", [0.0]) * (G * (n + 1)), array("d", [0.0]) * (G * (n + 1))
-    for j, s in enumerate(head["symbols"]):
+    n, gross, net = head["buckets"], [None] * len(tree), [None] * len(tree)
+    for s, gs, ns in zip(head["symbols"], zip(*cols["gross"]), zip(*cols["net"])):
         i = sym_index.get(s)
-        if i is None:
-            continue
-        anc = tree.anc[i]
-        for k in range(n):
-            g, x = cols["gross"][k][j], cols["net"][k][j]
-            if g == g and g > 0:
-                for a in anc:
-                    cg[a * (n + 1) + k + 1] += g
-                    if x == x:
-                        cn[a * (n + 1) + k + 1] += x
-    for col in (cg, cn):
-        for g in range(G):
-            b = g * (n + 1)
-            for k in range(1, n + 1):
-                col[b + k] += col[b + k - 1]
+        if i is not None:
+            gv, nv = tables.traded(gs, ns)
+            plus(gross, tree.anc[i][-1], gv)
+            plus(net, tree.anc[i][-1], nv)
+    tree.roll_up(gross)
+    tree.roll_up(net)
     agg = tables.DayAgg(dt.date.fromisoformat(head["date"]), -1, ext=True, late_k=n)
-    agg.cum_g, agg.cum_n = tables.Rows(array("f", cg), n + 1), tables.Rows(array("f", cn), n + 1)
+    agg.cum_g, agg.cum_n = tables.cumulative(gross, n), tables.cumulative(net, n)
     return agg
 
 

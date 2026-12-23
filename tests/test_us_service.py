@@ -477,6 +477,30 @@ def test_week_and_month_add_whole_sessions(tmp_path, keys, small):
     assert len(mv["top"]) == 3 and mv["top"][0]["net_usd"] >= mv["top"][-1]["net_usd"] >= mv["bottom"][0]["net_usd"]
 
 
+def test_a_view_always_on_never_shows_an_empty_market_while_it_loads(tmp_path, keys, small):
+    """activate = "always": after a start in market hours the view answered "$0 traded since 09:30" until today's
+    bars were in (its state was "idle", not "warming")."""
+    from moneyflow.usmarket.service import NotReady
+    _host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0), activate="always")
+    assert svc.active and svc.state == "warming"
+    loading = 0
+
+    async def go():
+        nonlocal loading
+        for _ in range(60):
+            await svc.round()
+            if svc.ready():
+                try:
+                    assert svc.snapshot("today", "sector")["market"]["gross_usd"] > 0
+                    return
+                except NotReady:
+                    loading += 1
+            if svc._backfill_task is not None and not svc._backfill_task.done():
+                await svc._backfill_task
+    asyncio.run(go())
+    assert loading and svc.snapshot("today", "sector")["market"]["gross_usd"] > 0
+
+
 def test_week_and_month_through_the_api(tmp_path, keys, small):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer

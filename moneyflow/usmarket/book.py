@@ -40,15 +40,16 @@ class TodayBook:
         self.sig = [array("f", [0.0]) * n for _ in range(K)]        # the sigma5 each bucket's net was measured by
         self.state = [bytearray(n) for _ in range(K)]
         self.groups = [Sums(tree, FIELDS) for _ in range(K)] if sums else None    # per-bucket group sums
-        self.auction_k = self.closing_k()
+        self.auction_k, self.segs = self.closing_k(), self.segments()
         self.gen = 0
 
     # ── its clock ─────────────────────────────────────────────────────────────────
     def bucket_of(self, ts: float) -> int | None:
         return bvc.bucket_of(ts, self.date)
 
-    def seg(self, k: int) -> str | None:
-        return bvc.segment(self.date, k)
+    def segments(self) -> list[str | None]:
+        """Each bucket's segment (asked twice a bar: worked out once)."""
+        return [bvc.segment(self.date, k) for k in range(self.K)]
 
     def closing_k(self) -> int:
         """The closing auction's bucket (-1: none)."""
@@ -60,26 +61,42 @@ class TodayBook:
         nb = object.__new__(type(self))
         nb.__dict__.update(self.__dict__)
         nb.tree = tree
-        nb.groups = [Sums(tree, FIELDS) for _ in range(self.K)]
-        for k in range(self.K):
-            st, gr, ne, add = self.state[k], self.gross[k], self.net[k], nb.groups[k].add
-            auction = k == self.auction_k
-            for i in range(self.n):
-                s = st[i]
-                if s in (EST, SIP) and gr[i] > 0:
-                    g, n = gr[i], ne[i]
-                    est = s == EST
-                    add(i, gross=g, net=n, est=g if est else 0.0, net_est=n if est else 0.0,
-                        auction=g if auction else 0.0)
+        nb.sum_groups()
         nb.gen = self.gen + 1
         return nb
+
+    def sum_groups(self) -> None:
+        """Every bucket's group sums, from the stocks' columns (what adding each change gives): at the stocks' last
+        groups, then rolled up."""
+        leaf, up, self.groups = [a[-1] for a in self.tree.anc], self.tree.up, []
+        for k in range(self.K):
+            sums = Sums(self.tree, FIELDS)
+            G, N, E, NE, A = (sums.f[f] for f in FIELDS)
+            auction = k == self.auction_k
+            for st, g, n, a in zip(self.state[k], self.gross[k], self.net[k], leaf):
+                if g > 0 and (st == SIP or st == EST):
+                    G[a] += g
+                    N[a] += n
+                    if st == EST:
+                        E[a] += g
+                        NE[a] += n
+                    if auction:
+                        A[a] += g
+            for g, p in up:
+                if G[g]:
+                    G[p] += G[g]
+                    N[p] += N[g]
+                    E[p] += E[g]
+                    NE[p] += NE[g]
+                    A[p] += A[g]
+            self.groups.append(sums)
 
     # ── reading ──────────────────────────────────────────────────────────────────────────────────
     def last_close(self, i: int, k: int) -> tuple[float | None, int | None]:
         """The stock's last close before bucket k in the same segment within 30 minutes (the gap rule)."""
-        seg = self.seg(k)
+        segs = self.segs
         for j in range(k - 1, max(-1, k - 1 - bvc.SEGMENT_GAP_S // bvc.BUCKET_S), -1):
-            if self.seg(j) != seg:
+            if segs[j] != segs[k]:
                 break
             c = self.c[j][i]
             if c == c:
@@ -122,7 +139,11 @@ class TodayBook:
 
     def zero(self, i: int, k: int) -> None:
         """The confirmed lane covered bucket k and stock i had no bar: no trade."""
-        if self.state[k][i] != SIP_ZERO:
+        st = self.state[k][i]
+        if st in (PENDING, UNKNOWN):                # (nothing booked there: its state alone changes)
+            self.state[k][i] = SIP_ZERO
+            self.gen += 1
+        elif st != SIP_ZERO:
             self.o[k][i] = self.c[k][i] = NAN
             self._set(i, k, 0.0, SIP_ZERO, None)
 

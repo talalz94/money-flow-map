@@ -585,10 +585,11 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
   you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
   one. **A first run is about 1,500 requests, about 40 minutes at 40 a minute** (measured live): the view is usable after
-  about 2 minutes (today first), rvol after about 4, z after about 12, 1W and 1M once history is in; later
-  starts take seconds.
+  about 2 minutes (today first), rvol after about 4, z after about 12, 1W and 1M once history is in; a
+  later start takes seconds, and in market hours the download of today's bars so far (33 requests at 13:00).
 - **Beside the map**: all of its CPU work (its reads, the lanes' updates, the tables, Alpaca's pages) runs in a
-  worker thread of its own, never on the map's event loop; its tasks stop with the map. Measured at full size
+  worker thread of its own, never on the map's event loop, one short job at a time (a history session each: a read
+  waits for the one under way); its tasks stop with the map. Measured at full size
   offline (1,500 stocks, 22 sessions, 298 groups; the map's engine with 35 days in every instrument, its
   snapshot computed each second): the map's tick was at most 22 ms late alone, 91 ms (p99 72 ms) during the
   view's first run and 29 ms with the lanes and the tab's reads. Memory: the view adds about 115 MB once
@@ -2765,6 +2766,21 @@ draws as the money flow map does, from one shared drawing (`static/flowdraw.js`,
 - Two of the US service's tests failed on a busy PC and are fixed (a socket nothing read from, closed by the
   server's ping; a limit on the event loop's lag under what a PC at 100% CPU gives).
 - **Tests: 552 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: its start and its clicks, faster (23 Dec 2026).** Measured on a PC kept at 80-100% CPU by
+other programs, on the real data (1,502 stocks, 23 sessions):
+
+- After a start the history's tables were one job of 51 s of CPU, and the page's first read waited 59 s behind it.
+  Each stock's buckets are now added up at its sub-industry and rolled up once (they were added to its five
+  groups one by one), a session at a time: 13 s of CPU, and no read waits more than about 2 s. The day's
+  catch-up took 5.1 s and takes 2.2 s, the year of daily bars 3.8 and 1.0 s. The figures are the same: the tests
+  compare every table with the plain sums.
+- A click opens its level in one read (`level=next`). Without Wikipedia's industries each industry group is a
+  chain of only children, and the page read them one after the other; the hover's read ahead warmed the first.
+- With `activate = "always"`, a start in market hours answered with an empty market ("$0 traded") until today's
+  bars were in; it says that it is loading, as a first use does.
+- As CSV, a level with no groups below its parent gives its stocks (the file was empty).
+- **Tests: 559 pass** (and 1 skipped on a clean copy).
 
 ---
 

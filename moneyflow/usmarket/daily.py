@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .. import clock
 from . import store
-from .tree import Tree
+from .tree import Tree, plus
 
 NAN = float("nan")
 YEAR_DAYS = 370                     # calendar days fetched (about 252 sessions)
@@ -85,61 +85,43 @@ class DailyTable:
     def __init__(self, tree: Tree, head: dict, cols: dict, sym_index: dict[str, int], weights):
         self.dates = [dt.date.fromisoformat(d) for d in head.get("dates") or []]
         K, G = len(self.dates), len(tree)
-        gross = [array("d", [0.0]) * K for _ in range(G)]
-        num = [array("d", [0.0]) * K for _ in range(G)]
-        den = [array("d", [0.0]) * K for _ in range(G)]
-        for j, s in enumerate(head["symbols"]):
-            i = sym_index.get(s)
+        gross, num, den, acc = [None] * G, [None] * G, [None] * G, [None] * G   # (at the last groups, then rolled up)
+        for s, cs, vs in zip(head["symbols"], zip(*cols["close"]), zip(*cols["dollars"])):
+            i = sym_index.get(s)                    # (the columns are by session: zip(*) gives each stock's own)
             if i is None:
                 continue
-            anc = tree.anc[i]
+            leaf = tree.anc[i][-1]
             w = weights[i] if i < len(weights) and weights[i] and weights[i] > 0 else 0.0
-            prev = NAN
-            for d in range(K):
-                c, v = cols["close"][d][j], cols["dollars"][d][j]
-                if v == v and v > 0:
-                    for a in anc:
-                        gross[a][d] += v
-                if c == c and c > 0:
-                    if prev == prev and w > 0:
-                        r = c / prev - 1.0
-                        for a in anc:
-                            num[a][d] += w * r
-                            den[a][d] += w
-                    prev = c
-        self.gross = gross
-        self.ret_day = [array("d", [(num[g][d] / den[g][d]) if den[g][d] > 0 else NAN for d in range(K)])
-                        for g in range(G)]
+            plus(gross, leaf, [v if v > 0 else 0.0 for v in vs])         # (NaN > 0 is false)
+            if w > 0:
+                wr, ww, prev = [0.0] * K, [0.0] * K, NAN
+                for d, c in enumerate(cs):
+                    if c > 0:
+                        if prev == prev:
+                            wr[d], ww[d] = w * (c / prev - 1.0), w
+                        prev = c
+                plus(num, leaf, wr)
+                plus(den, leaf, ww)
+            # 52-week highs and lows, moving-average breadth, as of the last session: priced, at a high, at a low,
+            # with a 50-day average, above it, with a 200-day one, above it
+            last = cs[-1]
+            if last > 0:
+                valid, prior = [c for c in cs if c > 0], [c for c in cs[-252:-1] if c > 0]
+                year, n = len(prior) >= 200, len(valid)
+                plus(acc, leaf, [1, int(year and last >= max(prior)), int(year and last <= min(prior)),
+                                 int(n >= 50), int(n >= 50 and last > sum(valid[-50:]) / 50.0),
+                                 int(n >= 200), int(n >= 200 and last > sum(valid[-200:]) / 200.0)])
+        for x in (gross, num, den, acc):
+            tree.roll_up(x)
+        self.gross = [array("d", x or [0.0] * K) for x in gross]
+        self.ret_day = [array("d", [NAN] * K if den[g] is None else
+                              [x / w if w > 0 else NAN for x, w in zip(num[g], den[g])]) for g in range(G)]
         self.ret = [[r for r in self.ret_day[g] if r == r] for g in range(G)]
-        # 52-week highs and lows, moving-average breadth: per group, as of the last session
-        acc = [[0, 0, 0, 0, 0, 0] for _ in range(G)]      # priced, at a high, at a low, 50-day n, above, 200-day above
-        n200 = [0] * G
-        for j, s in enumerate(head["symbols"]):
-            i = sym_index.get(s)
-            if i is None or K == 0:
-                continue
-            closes = [cols["close"][d][j] for d in range(K)]
-            last = closes[-1]
-            if not (last == last and last > 0):
-                continue
-            valid = [c for c in closes if c == c and c > 0]
-            prior = [c for c in closes[-252:-1] if c == c and c > 0]
-            for a in tree.anc[i]:
-                acc[a][0] += 1
-                if len(prior) >= 200:
-                    acc[a][1] += int(last >= max(prior))
-                    acc[a][2] += int(last <= min(prior))
-                if len(valid) >= 50:
-                    acc[a][3] += 1
-                    acc[a][4] += int(last > sum(valid[-50:]) / 50.0)
-                if len(valid) >= 200:
-                    n200[a] += 1
-                    acc[a][5] += int(last > sum(valid[-200:]) / 200.0)
         self.as_of = self.dates[-1].isoformat() if self.dates else None
         self.breadth = [{"as_of": self.as_of, "priced": a[0], "new_highs": a[1], "new_lows": a[2],
                          "above_50dma_pct": (a[4] / a[3] * 100.0) if a[3] else None,
-                         "above_200dma_pct": (a[5] / n200[g] * 100.0) if n200[g] else None}
-                        for g, a in enumerate(acc)]
+                         "above_200dma_pct": (a[6] / a[5] * 100.0) if a[5] else None}
+                        for a in (x or [0] * 7 for x in acc)]
 
     def __len__(self) -> int:
         return len(self.dates)
