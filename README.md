@@ -469,8 +469,9 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   over an hour or a session this sample does not settle it.
   Eight other formulas from the same bars (the close's place in the range, one-minute moves and others), all nine
   fitted together, and a σ learned per stock and time of day did hardly better: a correlation of 0.36 at most over
-  5 minutes, against 0.33 on the same windows; six other ways to add up an hour or a session (the move itself among
-  them) did no better. Dollars traded, returns, rvol and breadth are not estimates of this kind.
+  5 minutes, against 0.33 on the same windows; six other ways to add up an hour or a session did no better, and for
+  sums of stocks the price move alone does worse (0.29 against 0.46 over an hour). Dollars traded, returns, rvol and
+  breadth are not estimates of this kind.
   `python -m moneyflow.usmarket tape` measures it again on other stocks and sessions, and adds to its own sample.
 - **Windows.** TODAY follows the US trade date: REG (09:30 to the close, the auction included), EXT
   (pre- and post-market) or ALL (04:00-20:00). Outside its hours a window shows its last session, marked

@@ -17,7 +17,6 @@ quotes are many), up to 200 for the largest. The answers are summed and dropped;
 (git-ignored) and a later run adds to them."""
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import json
 import math
