@@ -28,7 +28,7 @@ def stock_return(book: TodayBook, i: int, k0: int, k1: int, prev_close: float, r
     end = book.price_at(i, k1 - 1, lo)
     if end != end:
         end = prev_close
-    start = book.price_at(i, k0 - 1, lo) if k0 > bvc.REG_OPEN_K else float("nan")
+    start = book.price_at(i, k0 - 1, lo) if k0 > book.open_k else float("nan")
     if start != start:
         start = prev_close
     if not start or start != start or start <= 0:

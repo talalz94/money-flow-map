@@ -14,8 +14,6 @@ groups' excess step returns, and their net buying pressure. Inferred, never obse
 from __future__ import annotations
 
 from .. import flow, stats
-from . import bvc
-
 THETA, MAX_EDGES, PER_NODE, MIN_WEIGHT = 0.5, 8, 3, 0.3
 BASES = ("relative", "absolute", "flow", "none")
 KEY = {"relative": "rel_z", "absolute": "z", "flow": "flow_z"}
@@ -26,6 +24,7 @@ EXCLUDED_TEXT = {
     "dominated": "No arrow: one stock carries over 80% of its dollars, so its move is that stock's, not the group's.",
     "coverage": "No arrow: under 80% of its weight was priced in this window.",
     "no_value": "No arrow: its move has no yardstick yet (history warming up).",
+    "session": "No arrow: outside the regular session prices are thin, so a group's move has no yardstick.",
 }
 
 
@@ -110,7 +109,7 @@ def book_steps(book, tree, weights, prev_close, groups: list[int], parent: int, 
         if w <= 0.0:
             continue
         own = next((a for a in tree.anc[i] if a in want), None)
-        last = book.price_at(i, k0 - 1) if k0 > bvc.REG_OPEN_K else NAN
+        last = book.price_at(i, k0 - 1) if k0 > book.open_k else NAN
         if last != last:
             last = prev_close[i]
         price = last

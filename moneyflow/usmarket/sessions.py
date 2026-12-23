@@ -4,6 +4,8 @@ TODAY follows the trade date, by session set:
   reg  the latest regular session, 09:30 to the close, the closing-auction bucket included (16:00-16:05)
   ext  the current trade date's pre-market (04:00-09:30) and post-market (from 16:05 to the late session's end)
   all  04:00 to the late session's end
+  night  21:00 to 04:00, the evening before its trade date (23/5, from trade date 7 Dec 2026): 84 buckets of its
+       own (k = 0 at 21:00), confirmed prices only; the last night until the next one's first bucket is confirmed
 Outside its hours a set is pinned to its last trade date's whole session ("LAST SESSION · Tue 8 Dec · final"):
 the latest full US session stays on screen until the next one starts. 1H: the last 12 buckets (an hour) to now;
 under reg with the session shut, pinned to the session's last hour (15:05-16:05). 1W and 1M: the regular sessions
@@ -16,7 +18,8 @@ from dataclasses import dataclass
 from .. import clock
 from . import bvc
 
-SESSIONS = ("reg", "ext", "all")
+SESSIONS = ("reg", "ext", "all", "night")
+NIGHT_BUCKETS = 84                      # 21:00-04:00 New York (never across a clock change: those are on Sundays, 02:00)
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,8 @@ def current_trade_date(now: float) -> dt.date:
 
 def in_set(session: str, td: dt.date, k: int) -> bool:
     """Does bucket k belong to the session set on trade date td?"""
+    if session == "night":
+        return 0 <= k < NIGHT_BUCKETS
     close = bvc.regular_close_k(td)
     if session == "reg":
         return bvc.REG_OPEN_K <= k <= close
@@ -119,6 +124,54 @@ def hour_window(now: float, session: str = "reg") -> Window:
         k0 = max(0, k1 - 12)
     start, end = bvc.bucket_start(td, k0), min(now, bvc.bucket_start(td, k1))
     return Window("1h", session, td, k0, k1, k_now is None, start, end, "the last hour")
+
+
+# ── the night session ─────────────────────────────────────────────────────────────
+def night_start(td: dt.date) -> float:
+    """Epoch of 21:00 New York on the evening before trade date `td` (its night session's bucket 0)."""
+    eve = td - dt.timedelta(days=1)
+    return dt.datetime(eve.year, eve.month, eve.day, 21, 0, tzinfo=clock.NY).timestamp()
+
+
+def has_night(td: dt.date) -> bool:
+    """Does trade date `td` have a night session (from 23/5's launch, before a trading day, not after an early
+    close)?"""
+    return clock.us_equity_session(night_start(td) + 60.0) == "overnight"
+
+
+def night_dates(now: float, n: int) -> list[dt.date]:
+    """The trade dates of the last `n` night sessions begun by `now`, newest first ([]: none yet, or 23/5 is off)."""
+    out, td, first = [], clock.us_trade_date(now), clock.US_23X5_FIRST_TRADE_DATE
+    while first is not None and td >= first and len(out) < n:
+        if night_start(td) <= now and has_night(td):
+            out.append(td)
+        td -= dt.timedelta(days=1)
+    return out
+
+
+def next_night_start(now: float) -> float | None:
+    """When the next night session opens (None: 23/5 is off)."""
+    td = clock.us_trade_date(now)
+    for _ in range(400 if clock.US_23X5_FIRST_TRADE_DATE is not None else 0):   # (before the launch: its first night)
+        if night_start(td) > now and has_night(td):
+            return night_start(td)
+        td += dt.timedelta(days=1)
+    return None
+
+
+def night_window(td: dt.date, through_k: int, tf: str = "today") -> Window:
+    """Trade date `td`'s night session as far as its confirmed prices reach (`through_k` buckets): from 21:00
+    (TODAY), or its last hour (1H). Final once the whole night is in."""
+    k1 = max(0, min(NIGHT_BUCKETS, through_k))
+    k0 = max(0, k1 - 12) if tf == "1h" else 0
+    t0 = night_start(td)
+    eve = clock.at(t0, clock.NY).strftime("%a %d %b").replace(" 0", " ")
+    final = through_k >= NIGHT_BUCKETS
+    if tf == "1h":
+        label = f"LAST NIGHT'S LAST HOUR · {eve} · final" if final else "the night session's last hour"
+    else:
+        label = f"LAST NIGHT · {eve} · 21:00-04:00 · final" if final else f"{eve} · night · since 21:00 New York"
+    return Window(tf, "night", td, k0, k1, final, t0 + k0 * bvc.BUCKET_S, t0 + k1 * bvc.BUCKET_S, label)
 
 
 SPAN_DAYS = {"1w": 7, "1m": 30}

@@ -466,13 +466,22 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
 - **Finding your way**: `/` searches stocks and groups by symbol or name (a stock opens its sub-industry, its
   row marked); Escape goes up a level; the arrow keys move between the circles and Enter opens one. Hovering a
   circle fetches its next level ahead. A light theme for both views (THEME; both rings and the risk meter
-  keep the map's dark card, in its colours). On a phone, the ring above the table, and a tap opens a circle's figures in a sheet from the
-  bottom (no sideways scrolling at 375 px). The map's side column has a US STOCKS card: the view's figures
-  while it runs (reading it would start it), else a link.
-- **The night session** (from 7 Dec): its NIGHT chip stays off, and the API says `unverified`, until the
-  probe has shown that this plan's data carries the night's prints (after the first nights: Alpaca's pages
-  disagree; the probe's `checks.night`, then `verified`); the night is never marked live from a feed that does
-  not cover it. The night's own lane and chip are a later step, once a probe after the launch has verified it.
+  keep the map's dark card, in its colours). On a phone, the ring above the table, and a tap opens a circle's
+  figures in a sheet from the bottom (no sideways scrolling at 375 px). The map's side column has a US STOCKS
+  card: the view's figures while it runs (reading it would start it), else a link.
+- **NIGHT: the night session** (23/5, 21:00-04:00 New York from trade date 7 Dec 2026; 07:00-14:00 in Pakistan
+  in winter). The night in progress, from about 21:21, when its first 5 minutes are confirmed; else the last
+  one, final ("LAST NIGHT · Tue 22 Dec · 21:00-04:00 · final · next night Thu 07:00 your time"). The chip has a
+  dot while one trades. TODAY is the whole night, 1H its last hour; 1W and 1M stay regular sessions.
+  - Confirmed prices only (SIP, 16-21 minutes late): IEX, the live lane's source, is shut at night, so nothing
+    is estimated, on either lane.
+  - A book of its own (84 five-minute buckets), its own files (`data/cache/us/nights/`) and baselines: rvol
+    from 3 nights and flow z from 8, over the same clock window (no price z, so no arrows). The day's figures,
+    history and exports hold no night prints. Its return runs from the day session's last price (up to 20:00).
+  - **Thin**: on four nights of December 2026 $3.1-4.6 billion traded, in 553-637 of the 1,502 stocks, the ten
+    largest 67-69% of it: a group's figures are often one stock's (its largest member's share says so).
+  - The chip comes on by itself once this plan's data has shown a night's trades (`unverified` until then, in
+    the API's `night`); `[us_market] night = "off"` switches it off. The funds' table is the day's only.
 - **Sector ETF activity (trading, not fund flow)**, below the market's sectors (TODAY and 1H): XLK, XLF, XLV,
   XLE, XLP, XLI, XLY, XLU, XLC, XLB, XLRE, SMH, KRE, XBI, IGV, XOP, XRT and GDX read as the stocks are (dollars,
   net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
@@ -559,17 +568,19 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   newest first, fetched **behind** today's data (the budget serves the live lane, then the confirmed one,
   then history), one file a session in `data/cache/us/days/` (3.5 MB each), re-grouped with the current
   classification; after history, a year of SIP daily bars (`data/cache/us/daily.bin`, whole weekly, then
-  topped up with each session) for 1M's rvol and σ. rvol
-  and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming up" and the
-  status line counts the sessions in. A day the view did not follow to its end is never written as a
+  topped up with each session) for 1M's rvol and σ (their volume holds the night's since 7 Dec: 1M's rvol
+  reads under 1% high for the market, up to about 4% for a stock like NVDA, until the blocks before it have
+  aged out). rvol and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming
+  up" and the status line counts the sessions in. A day the view did not follow to its end is never written as a
   session: history fetches its regular session instead. After the stocks' sessions come the funds' (1-2
-  requests a session), then the **extended hours** of the newest 10 sessions (`[us_market] history_ext_hours`,
-  on: their pre- and post-market merged into each day file, about 9 requests a session; a day the view
-  follows to 20:00 keeps its whole day anyway), then **IEX priors**: the newest 3 sessions' IEX 5-minute
-  bars against SIP's, so each stock's IEX share is its own from the first live minute (kept across
-  restarts). EXT and ALL then get rvol and flow z against the same clock window of those sessions (no price
-  z: extended-hours prices are indicative; flow z only where 70% of the sessions traded within 30 minutes of
-  the same time). Each stage starts on its own work, history complete or not.
+  requests a session) and the **nights** (up to 22, 2-3 requests each), then the **extended hours** of the
+  newest 10 sessions (`[us_market] history_ext_hours`, on: their pre- and post-market merged into each day
+  file, about 9 requests a session; a day the view follows to 20:00 keeps its whole day anyway), then
+  **IEX priors**: the newest 3 sessions' IEX 5-minute bars against SIP's, so each stock's IEX share is its
+  own from the first live minute (kept across restarts). EXT and ALL then get rvol and flow z against the
+  same clock window of those sessions (no price z: extended-hours prices are indicative; flow z only where
+  70% of the sessions traded within 30 minutes of the same time). Each stage starts on its own work,
+  history complete or not.
 - **Budget**: its own, 40 Alpaca requests a minute at most (of the key's 200), nothing before the map's
   history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
   you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
@@ -810,6 +821,7 @@ env_files = [".env", "../my-other-project/.env"]
 enabled = true
 contact = ""                      # optional: your contact for Wikimedia's User-Agent (never filled in for you)
 history_ext_hours = true          # the newest 10 sessions' pre- and post-market (EXT and ALL baselines)
+night = "auto"                    # the night session (NIGHT), once this plan's data has shown it; "off": never
 # sec_user_agent = "Name email"   # the SEC option (with "sec_sic" in classification): sent to sec.gov
 
 [general]
@@ -966,7 +978,7 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 |---|---|
 | `GET /api/v1/us` | the index and capabilities (not a use: it does not turn the view on) |
 | `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
-| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
+| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all\|night&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
 | `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
 | `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks (100 unless `limit=`, at most 500; `rows_total` and `truncated` say when the list is cut) · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
@@ -2731,6 +2743,28 @@ draws as the money flow map does, from one shared drawing (`static/flowdraw.js`,
   1,050 spheres and 500 edges drawn into a recording canvas, the same to the last bit; its curve reads only the
   layout's four fields.
 - **Tests: 546 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: the night session, NIGHT (23 Dec 2026).**
+
+- The probe, run after the launch: this free plan's SIP bars hold the night (all 168 five-minute bars of SPY and
+  QQQ for the last one), so NIGHT is built (section 3.10): its own book, files, baselines and window, the API's
+  `session=night`, `freshness.night_open` and `window.next_night_open`.
+- Checked live on 23 Dec: the last night's total, $3.344 billion in 553 stocks, equal to a separate sum of the
+  raw bars, and no stock of the 553 off by 0.1%.
+- **Alpaca's split adjustment changes at midnight New York**: on the night before an ex-date the adjusted price
+  jumped by the ratio at 00:00 (POLA, 14 Dec: 3.77, then 0.25), a false flow. The night's bars are asked
+  unadjusted, and a stock that splits the next morning has no return that night.
+- A daily bar's high and low are still the regular session's only, so the 52-week figures hold; its volume now
+  holds the night's (six days of SPY, QQQ, NVDA and AAPL: 0.1-4.4% of the day).
+- EXT, ALL and NIGHT say why they have no arrows (no price yardstick outside the regular session); they said
+  "history warming up".
+- The breadcrumb leaves out an only child that repeats its parent ("Semiconductors › Semiconductors · other
+  (approx.) › …": the same stocks, and a click on either led to the same level).
+- The map's page looks in the API's index for the US view: asked itself while off, it answered 405, an error in
+  the browser's console.
+- Two of the US service's tests failed on a busy PC and are fixed (a socket nothing read from, closed by the
+  server's ping; a limit on the event loop's lag under what a PC at 100% CPU gives).
+- **Tests: 552 pass** (and 1 skipped on a clean copy).
 
 ---
 

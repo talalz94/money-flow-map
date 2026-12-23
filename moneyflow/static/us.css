@@ -52,7 +52,8 @@
 .us-sheet { position: fixed; z-index: 50; left: 0; right: 0; bottom: 0; max-height: 62vh; overflow-y: auto; background: var(--panel); border-top: 1px solid var(--line2); border-radius: 12px 12px 0 0; padding: 14px 16px 10px; box-shadow: 0 -8px 30px rgba(0, 0, 0, .35); }
 .us-sheet .row { display: flex; justify-content: space-between; gap: 10px; font: 13px var(--sans); padding: 4px 0; }
 .us-sheet-bar { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
-#usSess button[data-v="night"] { opacity: .35; cursor: not-allowed; }
+/* NIGHT while a night session trades: a dot */
+#usSess button.now::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--in); vertical-align: middle; }
 @media (max-width: 900px) {
   .us-body { grid-template-columns: minmax(0, 1fr); }
   .us-mapwrap { height: 56vh; }

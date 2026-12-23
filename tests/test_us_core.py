@@ -546,7 +546,7 @@ def test_nowcast_error_is_the_true_median():
     from moneyflow.usmarket.service import UsMarketService
     fake = SimpleNamespace(book=None, confirmed_k=None, state="ready", live_through=None, active=True,
                            nowcast_err=deque([0.02, 0.04]), nowcast_err_sec=deque([0.10, 0.30, 0.20]),
-                           hot=lambda: False)
+                           hot=lambda: False, night=SimpleNamespace(book=None, open=lambda: False, off=lambda: False))
     f = UsMarketService.freshness(fake)
     assert abs(f["nowcast_median_err_pct"] - 3.0) < 1e-9 and abs(f["nowcast_sector_median_err_pct"] - 20.0) < 1e-9
     assert f["nowcast_buckets"] == 2

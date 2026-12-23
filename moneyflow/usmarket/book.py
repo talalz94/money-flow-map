@@ -25,10 +25,13 @@ FIELDS = ("gross", "net", "est", "net_est", "auction")      # est, net_est: the 
 
 
 class TodayBook:
+    K = bvc.DAY_BUCKETS             # its buckets (the night session's book has its own clock: night.NightBook)
+    open_k = bvc.REG_OPEN_K         # a window that starts at or before this bucket is measured from the last close
+
     def __init__(self, trade_date: dt.date, tree: Tree, n: int, sums: bool = True):
         """`sums=False`: no group sums (a history session built only to be written to its day file)."""
         self.date, self.tree, self.n = trade_date, tree, n
-        K = bvc.DAY_BUCKETS
+        K = self.K
         # (float32, as the day files keep them: half the memory of doubles; the group sums stay doubles)
         self.o = [array("f", [NAN]) * n for _ in range(K)]
         self.c = [array("f", [NAN]) * n for _ in range(K)]
@@ -37,17 +40,28 @@ class TodayBook:
         self.sig = [array("f", [0.0]) * n for _ in range(K)]        # the sigma5 each bucket's net was measured by
         self.state = [bytearray(n) for _ in range(K)]
         self.groups = [Sums(tree, FIELDS) for _ in range(K)] if sums else None    # per-bucket group sums
-        self.auction_k = bvc.regular_close_k(trade_date)
+        self.auction_k = self.closing_k()
         self.gen = 0
+
+    # ── its clock ─────────────────────────────────────────────────────────────────
+    def bucket_of(self, ts: float) -> int | None:
+        return bvc.bucket_of(ts, self.date)
+
+    def seg(self, k: int) -> str | None:
+        return bvc.segment(self.date, k)
+
+    def closing_k(self) -> int:
+        """The closing auction's bucket (-1: none)."""
+        return bvc.regular_close_k(self.date)
 
     def regroup(self, tree: Tree) -> "TodayBook":
         """The same buckets on another tree (a new classification of the same stocks, in the same order): a new
         book sharing this one's per-stock columns (this one is not used after), its group sums rebuilt."""
-        nb = object.__new__(TodayBook)
+        nb = object.__new__(type(self))
         nb.__dict__.update(self.__dict__)
         nb.tree = tree
-        nb.groups = [Sums(tree, FIELDS) for _ in range(bvc.DAY_BUCKETS)]
-        for k in range(bvc.DAY_BUCKETS):
+        nb.groups = [Sums(tree, FIELDS) for _ in range(self.K)]
+        for k in range(self.K):
             st, gr, ne, add = self.state[k], self.gross[k], self.net[k], nb.groups[k].add
             auction = k == self.auction_k
             for i in range(self.n):
@@ -63,9 +77,9 @@ class TodayBook:
     # ── reading ──────────────────────────────────────────────────────────────────────────────────
     def last_close(self, i: int, k: int) -> tuple[float | None, int | None]:
         """The stock's last close before bucket k in the same segment within 30 minutes (the gap rule)."""
-        seg = bvc.segment(self.date, k)
+        seg = self.seg(k)
         for j in range(k - 1, max(-1, k - 1 - bvc.SEGMENT_GAP_S // bvc.BUCKET_S), -1):
-            if bvc.segment(self.date, j) != seg:
+            if self.seg(j) != seg:
                 break
             c = self.c[j][i]
             if c == c:
@@ -102,7 +116,7 @@ class TodayBook:
         # The next bucket's return is against this close: it is measured again, unless it was loaded from a day
         # file (which keeps no sigma: its net stays as written, as 09:30's when the pre-market is merged in later).
         nxt = k + 1
-        if nxt < bvc.DAY_BUCKETS and self.state[nxt][i] in (EST, SIP) and self.sig[nxt][i] > 0:
+        if nxt < self.K and self.state[nxt][i] in (EST, SIP) and self.sig[nxt][i] > 0:
             self._set(i, nxt, self.gross[nxt][i], self.state[nxt][i], None)
         return True
 
@@ -147,7 +161,7 @@ class TodayBook:
     def window(self, k0: int, k1: int, g: int, keep=None) -> dict:
         """Group g's sums over buckets [k0, k1) (`keep(k)`: only those buckets)."""
         out = {f: 0.0 for f in FIELDS}
-        for k in range(max(0, k0), min(bvc.DAY_BUCKETS, k1)):
+        for k in range(max(0, k0), min(self.K, k1)):
             if keep is not None and not keep(k):
                 continue
             col = self.groups[k].f
@@ -159,7 +173,7 @@ class TodayBook:
         """Stock i's sums over buckets [k0, k1) (`keep(k)`: only those buckets)."""
         gross = net = est = net_est = 0.0
         states = 0
-        for k in range(max(0, k0), min(bvc.DAY_BUCKETS, k1)):
+        for k in range(max(0, k0), min(self.K, k1)):
             if keep is not None and not keep(k):
                 continue
             g, n, st = self.gross[k][i], self.net[k][i], self.state[k][i]

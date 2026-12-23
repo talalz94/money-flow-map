@@ -28,8 +28,8 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 from .. import clock, stats
-from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, etf as ETF, labels as LB, reads, rotation
-from . import sectors as SX, sessions, splits as SP
+from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, etf as ETF, labels as LB, night as NT, reads
+from . import rotation, sectors as SX, sessions, splits as SP
 from . import store, tables, taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
@@ -136,7 +136,7 @@ def _load_day_into(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict[str,
         i = sym_index.get(s)
         if i is None:
             continue
-        for k in range(min(head["buckets"], bvc.DAY_BUCKETS)):
+        for k in range(min(head["buckets"], bk.K)):
             g, c, n = cols["gross"][k][j], cols["close"][k][j], cols["net"][k][j]
             if c == c:
                 bk.o[k][i] = bk.c[k][i] = c
@@ -152,16 +152,16 @@ def _day_cols(bk: B.TodayBook) -> dict:
     session's close: the next session's anchor and the history's index; its bar's close is the last post-market
     trade before 16:05)."""
     from array import array
-    close = [array("f", bk.c[k]) for k in range(bvc.DAY_BUCKETS)]
+    close = [array("f", bk.c[k]) for k in range(bk.K)]
     ak = bk.auction_k
-    if 0 <= ak < bvc.DAY_BUCKETS:
+    if 0 <= ak < bk.K:
         row, o = close[ak], bk.o[ak]
         for i in range(len(row)):
             if o[i] == o[i] and o[i] > 0:
                 row[i] = o[i]
     return {"close": close,
-            "gross": [array("f", bk.gross[k]) for k in range(bvc.DAY_BUCKETS)],
-            "net": [array("f", bk.net[k]) for k in range(bvc.DAY_BUCKETS)]}
+            "gross": [array("f", bk.gross[k]) for k in range(bk.K)],
+            "net": [array("f", bk.net[k]) for k in range(bk.K)]}
 
 
 IEX_OPEN_K = 48                 # 08:00: IEX's day (08:00-17:00 New York), the live lane's first bucket
@@ -178,14 +178,15 @@ def _sigma5_of(s5: list[float], u: list[float], i: int, k: int, price: float, td
 def fill_sip(bk: B.TodayBook, bars: dict, k_lo: int, k_hi: int, sym_index: dict[str, int], symbols: list[str],
              s5: list[float], u: list[float], quarantined: set) -> None:
     """SIP 5-minute bars into buckets [k_lo, k_hi) of a book. A stock asked for with no bar in a covered bucket
-    did not trade there (SIP_ZERO); one not asked (quarantined: Alpaca refused it) stays unknown."""
+    did not trade there (SIP_ZERO); one not asked (quarantined: Alpaca refused it) stays unknown. `u`: the regular
+    session's time-of-day profile ([]: none, every bucket at the stock's own level, as at night)."""
     seen = set()
     for sym, bs in bars.items():
         i = sym_index.get(sym)
         if i is None:
             continue
         for b in bs:
-            k = bvc.bucket_of(clock.parse_iso(b["t"]), bk.date)
+            k = bk.bucket_of(clock.parse_iso(b["t"]))
             if k is None or not (k_lo <= k < k_hi):
                 continue
             bk.apply(i, k, b["o"], b["c"], b["v"] * b["vw"], "sip", _sigma5_of(s5, u, i, k, b["c"], bk.date))
@@ -201,6 +202,7 @@ def fill_sip(bk: B.TodayBook, bars: dict, k_lo: int, k_hi: int, sym_index: dict[
 
 
 class UsMarketService:
+    LAG_S = CONFIRMED_LAG_S                    # (the night lane's too: night.py)
     RETRY_FIRST_S, RETRY_S = 600.0, 3600.0     # a reference job that failed: again in 10 min (never done) or an hour
 
     def __init__(self, host, cfg: dict):
@@ -276,6 +278,7 @@ class UsMarketService:
         self.connector = None                   # (set by create(): its kick() starts a round now)
         self.counters = {"requests": 0}
         self.etf = ETF.EtfLayer(self.base)     # the sector funds' own book and history (never in the stock groups)
+        self.night = NT.NightLane(self)         # the night session's own book, files and baselines (session=night)
         self.webhooks = None                    # the map's Webhooks (server.py), when it has targets
         self._listing_for, self._listing_tried = None, -1e18
         self._hook_state: dict = {"rotation": None, "extreme": set(), "summary": None, "day": None}
@@ -399,6 +402,9 @@ class UsMarketService:
                 return True
             # 3. the pinned last session (no request)
             if await self._job_past(now):
+                return True
+            # ...and the night session: the one in progress as it is confirmed, else the last one
+            if await self._job_night(now):
                 return True
             # 4. history, beside the rounds
             self._ensure_backfill(now)
@@ -712,6 +718,7 @@ class UsMarketService:
             self.book = book
             self.past, self._past_key = None, None
             self.tables, self._tables_stale = None, True
+            self.night.regroup(tree, keep)
         await self.off(install)
         self.bump()
 
@@ -964,13 +971,15 @@ class UsMarketService:
 
     def _later_pending(self) -> bool:
         """History's later stages with work left: new members' sessions, the funds' sessions, the extended hours,
-        the IEX priors."""
+        the night sessions, the IEX priors."""
         dates = self._history_dates(self.book.date)
         if self._members_todo():
             return True
         if self.etf.missing(dates):
             return True
         if self.s.get("history_ext_hours", True) and self._ext_todo():
+            return True
+        if self.night.missing(self.host.now()):
             return True
         have = set((store.read_json(self.base / "iex_priors.json") or {}).get("dates") or [])
         return any(d.isoformat() not in have for d in dates[:PRIOR_SESSIONS])
@@ -1002,6 +1011,11 @@ class UsMarketService:
                     for d in self.etf.missing(self._history_dates(self.book.date)):      # (1-2 requests a session)
                         self.backfill["session"] = f"funds {d.isoformat()}"
                         await self.etf.backfill_session(self._etf_bars, d)
+                    for d in self.night.missing(self.host.now()):                        # (2-3 requests a night)
+                        self.backfill["session"] = f"night {d.isoformat()}"
+                        if not await self.night.backfill(d, snap):
+                            raise OSError(f"the night session of {d} failed")
+                        self._kick()
                     if self.s.get("history_ext_hours", True):
                         for d in self._ext_todo():
                             self.backfill["session"] = f"extended hours {d.isoformat()}"
@@ -1841,14 +1855,18 @@ class UsMarketService:
         return {"schema": CONTRACT_ID, "q": q, "results": out, "notices": self.notices()}
 
     def night_state(self) -> dict:
-        """The night session's lane: off until the probe (python -m moneyflow.usmarket probe, after 23/5's first
-        night) has shown this plan's data carries night prints; never marked live from a feed that does not."""
+        """The night session's lane: `verified` once this plan's data has shown a night's prints (the lane's own read
+        of the last night, or the probe's check); never marked live, as its prices are confirmed ones only."""
         cap = store.read_json(self.base / "capabilities.json") or {}
         night = (cap.get("checks") or {}).get("night") or cap.get("night") or {}     # (the probe's checks.night)
         first = clock.US_23X5_FIRST_TRADE_DATE.isoformat() if clock.US_23X5_FIRST_TRADE_DATE else None
-        verified = bool(night.get("checked") and night.get("ok"))
-        return {"state": "off" if self.s.get("night") == "off" else ("verified" if verified else "unverified"),
-                "first_trade_date": first, "checked": night.get("checked")}
+        verified = self.night.seen or bool(night.get("checked") and night.get("ok"))
+        bk = self.night.book
+        return {"state": "off" if self.night.off() else ("verified" if verified else "unverified"),
+                "first_trade_date": first, "checked": self.night.seen or night.get("checked"),
+                "trade_date": bk.date.isoformat() if bk is not None else None,
+                "confirmed_through": _iso(self.night.edge()),
+                "nights": len(self.night.tables) if self.night.tables is not None else 0}
 
     # ── the pinned last session ──────────────────────────────────────────────────────────────────
     def _past_date(self, now: float) -> dt.date | None:
@@ -1892,6 +1910,17 @@ class UsMarketService:
         self.bump()
         return True
 
+    async def _job_night(self, now: float) -> bool:
+        """The night session's step (night.py); what goes wrong in it is said, and never holds up the day's jobs."""
+        try:
+            return await self.night.job(now)
+        except (A.AuthRefused, A.RateLimited):
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._err("night session", e)
+            self.night.next_at = now + 300.0
+            return False
+
     # ── reads ────────────────────────────────────────────────────────────────────────────────────
     def ready(self) -> bool:
         return self.tree is not None and self.book is not None
@@ -1904,6 +1933,10 @@ class UsMarketService:
     def _window(self, tf: str, session: str, now: float, lane: str = "live") -> sessions.Window:
         if tf in sessions.SPAN_DAYS:
             w = sessions.span_window(now, tf)
+        elif session == "night":                        # (the night shown, as far as it is confirmed: no lane to cut at)
+            if self.night.book is None or self.night.off():
+                raise NotReady(self.night.why())
+            return sessions.night_window(self.night.book.date, self.night.through, tf)
         else:
             w = sessions.today_window(now, session) if tf == "today" else sessions.hour_window(now, session)
         return self._cut(w, lane)
@@ -1962,7 +1995,9 @@ class UsMarketService:
 
     def _ctx(self, w: sessions.Window):
         """(book, previous closes, tables) for a window: today's book, or the pinned last session's, whose anchor is
-        the session before it and whose baselines leave it out."""
+        the session before it and whose baselines leave it out; the night session's own."""
+        if w.session == "night":
+            return self.night.ctx()
         bk = self.book
         if bk is not None and w.trade_date == bk.date:
             if self.state == "warming":                 # (today's catch-up under way: a part of the day, not it)
@@ -2190,9 +2225,12 @@ class UsMarketService:
 
     def _window_out(self, w, now: float) -> dict:
         nxt = clock.next_us_regular_open(now) if w.pinned else None
-        return {"basis": "us_trade_date", "trade_date": w.trade_date.isoformat(), "start": _iso(w.start),
-                "end": _iso(w.end), "pinned": w.pinned, "label": w.label, "next_regular_open": _iso(nxt),
-                "sessions": len(w.dates) or 1, "auction_pending": w.auction_pending}
+        out = {"basis": "us_trade_date", "trade_date": w.trade_date.isoformat(), "start": _iso(w.start),
+               "end": _iso(w.end), "pinned": w.pinned, "label": w.label, "next_regular_open": _iso(nxt),
+               "sessions": len(w.dates) or 1, "auction_pending": w.auction_pending}
+        if w.session == "night":
+            out["next_night_open"] = _iso(sessions.next_night_start(now)) if w.pinned else None
+        return out
 
     def _warmup(self, tbl) -> dict:
         b = self.backfill
@@ -2240,6 +2278,9 @@ class UsMarketService:
                 part = [self.tree.index[i] for i in rotation.eligible(rows, basis)[0]]
                 steps = rd.steps(part, p) if part else {}
                 edge_list, no_edge = rotation.edges(rows, basis, {self.tree.ids[g]: s for g, s in steps.items()})
+                if w.session != "reg" and basis != "flow":      # (EXT, ALL, NIGHT: no price z at all, warmed up or not)
+                    no_edge = {g: ({"code": "session", "text": rotation.EXCLUDED_TEXT["session"]}
+                                   if r["code"] == "no_value" else r) for g, r in no_edge.items()}
         key_fn = {"net": lambda r: -abs(r.get("net_usd") or 0), "flow_z": lambda r: -abs(r.get("flow_z") or 0),
                   "rvol": lambda r: -(r.get("rvol") or 0), "z": lambda r: -abs(r.get("z") or 0)}.get(sort or "",
                                                                                                     lambda r: -(r.get("gross_usd") or 0))
@@ -2249,7 +2290,7 @@ class UsMarketService:
             rows = rows[:limit]
         out = {"schema": CONTRACT_ID, "gen": self.gen, "generated_at": _iso(now), "tf": tf, "level": level,
                "parent": parent, "session": session, "lane": lane, "window": self._window_out(w, now),
-               "freshness": self.freshness(), "warmup": self._warmup(tbl),
+               "freshness": self.freshness(w), "warmup": self._warmup(tbl),
                "taxonomy": {**self._taxonomy_out(),
                             "unclassified_share": (0.0 if T.UNCLASSIFIED not in self.tree.index
                                                    else (ug / mg) if mg else None),
@@ -2263,7 +2304,8 @@ class UsMarketService:
                                                        "traded", "share", "baseline_sessions", "breadth_daily")},
                "path": path[::-1],
                **({"etf_activity": {"title": ETF.TITLE, "rows": er}} if (
-                   level == "sector" and p == 0 and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
+                   level == "sector" and p == 0 and w.session != "night"        # (the funds' book is the day's)
+                   and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
                "edges": edge_list, "no_edge": no_edge, "edges_basis": basis,
                ("stocks" if level == "stock" else "groups"): rows, "rows_total": total, "truncated": len(rows) < total,
                "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
@@ -2317,13 +2359,17 @@ class UsMarketService:
                   for g in range(len(t)) if t.level[g] in lv]
         return {"schema": CONTRACT_ID, "taxonomy": self._taxonomy_out(), "groups": groups, "notices": self.notices()}
 
-    def freshness(self) -> dict:
+    def freshness(self, w=None) -> dict:
+        """How far the data reach (`w`: the window read: the night session's have their own edge, and no estimate)."""
         bk = self.book
         ck = None if (bk is None or self.confirmed_k is None) else _iso(bvc.bucket_start(bk.date, self.confirmed_k))
-        err, sec = self.nowcast_err, self.nowcast_err_sec
-        return {"status": self.state, "confirmed_through": ck, "live_through": _iso(self.live_through),
+        err, sec, live = self.nowcast_err, self.nowcast_err_sec, self.live_through
+        if w is not None and w.session == "night":
+            ck, err, sec, live = _iso(self.night.edge()), (), (), None
+        return {"status": self.state, "confirmed_through": ck, "live_through": _iso(live),
                 "lanes": {"live": "on" if self.hot() else "off", "confirmed": "on" if self.active else "off",
-                          "night": "off"},              # (the night lane waits for the probe's check: night_state)
+                          "night": "on" if (self.night.book is not None and not self.night.off()) else "off"},
+                "night_open": self.night.open(),
                 "nowcast_median_err_pct": (statistics.median(err) * 100.0) if err else None,
                 "nowcast_sector_median_err_pct": (statistics.median(sec) * 100.0) if sec else None,
                 "nowcast_buckets": len(err)}

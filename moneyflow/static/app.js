@@ -682,8 +682,10 @@
   }
   document.querySelectorAll("#viewSwitch [data-view]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view === "us" ? "#/us" : "#/map"; }));
   window.addEventListener("hashchange", route);
-  fetch("/api/v1/us" + (usTok ? "?token=" + encodeURIComponent(usTok) : ""), { cache: "no-store" })
-    .then((r) => { if (r.ok) { $("viewSwitch").hidden = false; $("usCard").hidden = false; usCard();
+  // (the API's index lists the US view while it is on; asked itself while off, it answers 405, an error in the console)
+  fetch("/api" + (usTok ? "?token=" + encodeURIComponent(usTok) : ""), { cache: "no-store" })
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((ix) => { if ((ix.endpoints || {})["/api/v1/us"]) { $("viewSwitch").hidden = false; $("usCard").hidden = false; usCard();
       window.dispatchEvent(new Event("resize"));   // (the titlebar grew: the map laid out before it, stretched)
       if (location.hash.startsWith("#/us")) route(); } }).catch(() => { /* off */ });
 

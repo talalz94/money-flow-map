@@ -12,7 +12,7 @@ DEFAULTS: dict = {
     "classification": ["overrides", "gics_wikipedia", "peers", "finnhub_label"],
     "contact": "",                      # an optional contact for the Wikimedia/SEC User-Agents (local config only)
     "sec_user_agent": "",               # SEC is asked only when this is set
-    "night": "auto",                    # auto (once the probe verifies night data) | off
+    "night": "auto",                    # auto (the night session, once this plan's data has shown its prints) | off
     "api_default_lane": "confirmed",    # other apps get confirmed (SIP) data unless they ask for the live estimate
     "edges_basis": "relative",          # rotation arrows: relative (to the market) | absolute | flow
 }

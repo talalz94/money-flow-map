@@ -25,7 +25,7 @@
     <div class="controls">
       <div class="views" role="tablist" aria-label="View"><button data-view="map" role="tab">MONEY FLOW MAP</button><button data-view="us" role="tab" aria-selected="true">US STOCKS</button></div>
       <div class="tfs" id="usTf" role="tablist" aria-label="Window"><button data-v="1h" role="tab">1H</button><button data-v="today" role="tab">TODAY</button><button data-v="1w" role="tab" title="The regular sessions of the last 7 days">1W</button><button data-v="1m" role="tab" title="The regular sessions of the last 30 days">1M</button></div>
-      <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button><button data-v="night" role="tab" disabled title="The night session (21:00-04:00): off until the probe has shown this plan's data covers it">NIGHT</button></div>
+      <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button><button data-v="night" role="tab" disabled title="The night session, 21:00-04:00 New York: confirmed prices, 16-21 minutes late (no live estimate). Thin: most stocks do not trade in it">NIGHT</button></div>
       <div class="tfs" id="usLane" role="tablist" aria-label="Data"><button data-v="live" role="tab" title="The newest 16-21 minutes estimated from IEX, shaded">LIVE est.</button><button data-v="confirmed" role="tab" title="SIP (every venue) only: 16-21 minutes late">CONFIRMED</button></div>
       <button class="ghost" id="usMotion" title="The arrows' moving particles (both views)">MOTION ON</button>
       <button class="ghost" id="usTheme" title="Light or dark (both views)">THEME</button>
@@ -57,20 +57,28 @@
   function markMotion() { $("usMotion").textContent = S.motion ? "MOTION ON" : "MOTION OFF"; }
   $("usMotion").addEventListener("click", () => { S.motion = !S.motion; U.store.set("motion", S.motion); markMotion(); if (S.motion) animate(); else blit(); });
   markMotion();
-  // 1W and 1M add whole regular sessions: EXT and ALL are off for them (the request asks session=reg)
+  // 1W and 1M add whole regular sessions: EXT, ALL and NIGHT are off for them (the request asks session=reg); NIGHT
+  // is also off until this plan's data has shown a night's prints (S.night: why not, or "" once it has)
   const SPAN = { "1w": true, "1m": true };
-  const sessOf = () => (SPAN[S.tf] ? "reg" : S.session);
+  S.night = "The night session (21:00-04:00 New York): off until this plan's data has shown its trades";
+  const sessOf = () => (SPAN[S.tf] || (S.session === "night" && S.night) ? "reg" : S.session);
   document.querySelectorAll("#usSess button").forEach((b) => { b.dataset.title = b.title || ""; });
   function syncSess() {
     document.querySelectorAll("#usSess button").forEach((b) => {
-      if (b.dataset.v === "night") { b.disabled = true; return; }          // (the night lane: until the probe's check)
-      const off = !!SPAN[S.tf] && b.dataset.v !== "reg";
-      b.disabled = off;
-      b.title = off ? "1W and 1M read whole regular sessions" : b.dataset.title;
+      const span = !!SPAN[S.tf] && b.dataset.v !== "reg", none = b.dataset.v === "night" && S.night;
+      b.disabled = span || !!none;
+      const now = b.dataset.v === "night" && !!S.nightNow;                 // (a night session trades now: its dot)
+      b.classList.toggle("now", now);
+      b.title = none || (span ? "1W and 1M read whole regular sessions" : (now ? "Trading now. " : "") + b.dataset.title);
       b.setAttribute("aria-selected", String(b.dataset.v === sessOf()));
     });
   }
   syncSess();
+  function setNight(why) {                                 // the NIGHT chip: on ("") or why it is off
+    if (S.night === why) return;
+    const was = sessOf(); S.night = why; syncSess();
+    if (S.want && sessOf() !== was) refresh();              // (NIGHT was the session last used)
+  }
   root.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view === "us" ? "#/us" : "#/map"; }));
 
   // ── data: a Server-Sent Events stream of the snapshot (sent when it changes, at most every 5 s). An open stream
@@ -112,9 +120,9 @@
     showState(`<div>This group is not in the current classification (it may have been regrouped).<br><a href="#/us">Back to the US market</a></div>`);
   }
   fetch(`/api/v1/us?${q({})}`, { cache: "no-store" }).then((r) => r.json()).then((ix) => {
-    const n = ((ix.capabilities || {}).night) || "unverified", b = document.querySelector('#usSess [data-v="night"]');
-    if (b) b.title = n === "verified" ? "The night session (21:00-04:00)" : n === "off" ? "The night session: switched off ([us_market] night = off)"
-      : "The night session (21:00-04:00, from 7 Dec): off until the probe has shown this plan's data covers it";
+    const n = ((ix.capabilities || {}).night) || "unverified";
+    if (n === "verified") setNight("");
+    else if (n === "off") setNight("The night session: switched off (in the settings)");
   }).catch(() => {});
   async function checkStatus(lost = false) {
     clearTimeout(statusTimer);
@@ -132,10 +140,20 @@
     }
     statusTimer = setTimeout(() => checkStatus(lost), 4000);
   }
+  // the crumbs to show: an only child that repeats its parent's name, or is its unnamed rest, adds nothing (a click on
+  // the parent leads to the same level: up())
+  const shownCrumbs = () => S.crumbs.map((c, i) => ({ id: c.id, name: c.name, skip: c.skip, i }))
+    .filter((c, i) => !(i && c.skip && (c.name === S.crumbs[i - 1].name || c.name.endsWith(" · other (approx.)"))));
+  const levelName = () => (shownCrumbs().pop() || {}).name || "US market";
+
   function onData(d) {
     if (!S.want || d.parent !== S.want.parent) return;      // (a stream of an earlier view, closing)
     if (d.path && d.path.length) S.crumbs = d.path.map((x) => ({ id: x.id, name: x.name, skip: !!x.single }));   // (deep links, Back)
     S.data = d;
+    const fr = d.freshness || {};
+    if (!!fr.night_open !== !!S.nightNow) { S.nightNow = !!fr.night_open; syncSess(); }
+    if ((fr.lanes || {}).night === "on") setNight("");
+    if (!S.data) return;                                   // (switched to the night just now: its own data follow)
     const rows = d.groups || d.stocks || [];
     if (!d.stocks && rows.length === 1 && rows[0].id !== S.parent) {   // a single child: skip the level
       S.crumbs.push({ id: rows[0].id, name: rows[0].name, skip: true }); S.parent = rows[0].id; return open();
@@ -235,7 +253,7 @@
     g.beginPath(); g.arc(L.cx, L.cy, cr, 0, Math.PI * 2); g.fill(); g.stroke(); g.restore();
     const fs = Math.max(9, Math.min(13, Math.round(cr * 0.2)));
     g.textAlign = "center"; g.fillStyle = C.text; g.font = `700 ${fs}px "Segoe UI", sans-serif`;
-    g.fillText(fit(g, ((S.crumbs[S.crumbs.length - 1] || {}).name || "US market").toUpperCase(), cr * 1.8), L.cx, L.cy - fs * 0.55);
+    g.fillText(fit(g, levelName().toUpperCase(), cr * 1.8), L.cx, L.cy - fs * 0.55);
     g.font = `700 ${fs}px Consolas, monospace`;
     g.fillStyle = pg.net_usd == null ? C.muted : pg.net_usd >= 0 ? C.in : C.out;
     g.fillText(fit(g, `${fmtUsd(pg.net_usd)}${pg.flow_z != null ? " " + fmtZ(pg.flow_z) : ""}`, cr * 1.85), L.cx, L.cy + fs * 0.75);
@@ -289,21 +307,24 @@
     const et = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" }) + " ET";
     const conf = f.confirmed_through ? et(f.confirmed_through) : null;     // (New York time, as the window's label)
     const live = f.live_through ? et(f.live_through) : null;
-    const wu = d.warmup || {}, nextOpen = d.window.pinned && d.window.next_regular_open ? new Date(d.window.next_regular_open) : null;
+    const night = d.session === "night", next = night ? d.window.next_night_open : d.window.next_regular_open;
+    const wu = d.warmup || {}, nextOpen = d.window.pinned && next ? new Date(next) : null;
     const parts = [esc(d.window.label)];
-    if (nextOpen) parts.push(`next session ${nextOpen.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} your time`);
+    if (nextOpen) parts.push(`next ${night ? "night" : "session"} ${nextOpen.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} your time`);
     const ap = !!d.window.auction_pending;                // (the closing auction's bucket: not estimated, SIP has it ~16:21)
     if (live && d.lane === "live" && !d.window.pinned) parts.push(`≈ LIVE est. to ${ap ? et(d.window.end) : live}`);
     if (ap) parts.push(`<b>closing auction pending</b> (its dollars come with SIP's, about 16:21 ET)`);
     if (conf && !d.window.pinned) parts.push(`✓ SIP to ${conf}`);
+    if (night) parts.push(`${m.traded || 0} of ${m.members || 0} stocks traded, no live estimate at night`);
     if (f.nowcast_median_err_pct != null) parts.push(`estimate's median error ${f.nowcast_median_err_pct.toFixed(1)}%`);
     const h = wu.history || {};
-    if (h.of && h.done < h.of) parts.push(`history ${h.done}/${h.of} sessions (rvol from ${wu.rvol_at}, z from ${wu.z_at})`);
-    parts.push(`${m.members || 0} stocks`);
+    if (night) { if (wu.baseline_sessions < wu.z_at) parts.push(`${wu.baseline_sessions} nights of history (rvol from ${wu.rvol_at}, z from ${wu.z_at})`); }
+    else if (h.of && h.done < h.of) parts.push(`history ${h.done}/${h.of} sessions (rvol from ${wu.rvol_at}, z from ${wu.z_at})`);
+    if (!night) parts.push(`${m.members || 0} stocks`);
     $("usFresh").innerHTML = parts.join(" · ");
-    $("usCrumbs").innerHTML = S.crumbs.map((c, i) => i === S.crumbs.length - 1 ? `<b>${esc(c.name)}</b>` : `<a href="#" data-i="${i}">${esc(c.name)}</a>`).join(" › ");
+    $("usCrumbs").innerHTML = shownCrumbs().map((c, k, a) => k === a.length - 1 ? `<b>${esc(c.name)}</b>` : `<a href="#" data-i="${c.i}">${esc(c.name)}</a>`).join(" › ");
     const pg = d.parent_group || m, sub = d.parent !== "us:mkt";        // the group drilled into, the market beside it
-    $("usMarket").innerHTML = `<h3>${esc(S.crumbs[S.crumbs.length - 1].name)}</h3>` +
+    $("usMarket").innerHTML = `<h3>${esc(levelName())}</h3>` +
       `<div class="row"><span>Dollars traded</span><span>${fmtUsd(pg.gross_usd).replace("+", "")}${pg.rvol != null ? ` · ${pg.rvol.toFixed(2)}× usual` : ""}</span></div>` +
       (sub && pg.share != null ? `<div class="row"><span>Share of the market's dollars</span><span>${(pg.share * 100).toFixed(1)}%</span></div>` : "") +
       `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(pg.net_usd)}">${fmtUsd(pg.net_usd)}${pg.flow_z != null ? ` (${fmtZ(pg.flow_z)})` : ""}</span></div>` +

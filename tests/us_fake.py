@@ -134,6 +134,11 @@ class _BinResp(_Resp):
         return self._data
 
 
+def trades_at_night(sym: str) -> bool:
+    """Two stocks in three print in the night session."""
+    return sym in SYMBOLS and _ix(sym) % 3 != 0
+
+
 class FakeSession:
     """Answers the module's GETs. `now()`: the synthetic clock (the SIP embargo and IEX's newest minute). `splits`:
     [(symbol, ex date, ratio)]: from its ex-date's 04:00 New York a stock trades on the new scale (its price over the
@@ -144,6 +149,8 @@ class FakeSession:
         self.calls: list[str] = []
         self.splits: list[tuple] = []
         self.wiki_status = 200                  # (403: Wikipedia refusing, as it does without a contact)
+        self.night = False                      # its SIP bars hold the night session (21:00-04:00) too
+        self.bar_queries: list[dict] = []       # the bars asked for: each request's parameters
 
     def get(self, url, params=None, headers=None, timeout=None):
         if params:
@@ -248,6 +255,7 @@ class FakeSession:
         return _Resp(404, "{}")
 
     def _bars(self, q):
+        self.bar_queries.append(q)
         syms = q["symbols"].split(",")
         tf, feed = q["timeframe"], q["feed"]
         start = clock.parse_iso(q["start"])
@@ -274,7 +282,8 @@ class FakeSession:
                     t += 86400
                     continue
                 sess = clock.us_equity_session(t)
-                ok = sess == "regular" or (sess in ("pre", "post") and (feed == "sip" or 8 <= clock.at(t, clock.NY).hour < 17))
+                ok = (sess == "regular" or (sess in ("pre", "post") and (feed == "sip" or 8 <= clock.at(t, clock.NY).hour < 17))
+                      or (self.night and sess == "overnight" and feed == "sip" and trades_at_night(s)))
                 if ok:
                     p0, p1 = px(s, t), px(s, t + step)
                     dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (iex_share(s) if feed == "iex" else 1.0)

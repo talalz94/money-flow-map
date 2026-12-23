@@ -10,6 +10,7 @@ v1 are additive. Any request but the index and the schema is a use (it turns the
   /api/v1/us/groups/{id}/stocks?tf=&session=&lane=&sort=&limit=&fields=&format=
   /api/v1/us/stocks/{symbol}?tf=&session=&lane=
   /api/v1/us/movers?tf=&by=&level=&n=&session=&lane=&fields=&format=   the extremes of a level on both sides
+                                   (session=reg|ext|all|night; night: 21:00-04:00, confirmed prices on either lane)
   /api/v1/us/history/{id}?res=1d|5m                                     a derived series of a group
   /api/v1/us/search?q=&limit=                                            stocks and groups by name or symbol
   /api/v1/us/export/{date}?format=json|csv|jsonl                         a session's group summary
@@ -34,14 +35,14 @@ from pathlib import Path
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from .. import jsonutil
-from . import CONTRACT_ID, store
+from . import CONTRACT_ID, sessions, store
 from .service import CORE_FIELDS, EXPORT_COLUMNS, NotReady
 from .tree import MARKET
 
 _log = logging.getLogger("moneyflow.usmarket")
 
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "schema" / "us.schema.json"
-ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": ("reg", "ext", "all"), "lane": ("live", "confirmed"),
+ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": sessions.SESSIONS, "lane": ("live", "confirmed"),
            "level": ("sector", "industry_group", "industry", "sub_industry", "stock"),
            "sort": ("gross", "net", "flow_z", "rvol", "z"), "by": ("flow_z", "net", "rvol", "z"),
            "edges": ("relative", "absolute", "flow", "none"), "format": ("json", "csv", "jsonl"),

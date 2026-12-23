@@ -257,8 +257,8 @@ def index_return(idx, k0: int, k1: int) -> float:
 
 
 class Tables:
-    def __init__(self, tree: Tree, days: list[DayAgg]):
-        self.tree, self.days = tree, days
+    def __init__(self, tree: Tree, days: list[DayAgg], set_name: str = "sessions with extended hours"):
+        self.tree, self.days, self.set_name = tree, days, set_name      # (what read_set's sessions are called)
 
     def __len__(self) -> int:
         return len(self.days)
@@ -325,7 +325,8 @@ class Tables:
     # ── EXT and ALL: the sessions that hold their extended hours ────────────────────────────────
     def read_set(self, g: int, ranges: list[tuple[int, int]], gross_today: float, net_today: float,
                  frac: float = 1.0) -> dict:
-        """A pre/post-market (or whole-day) window's baselines, from the sessions that hold their extended hours:
+        """A pre/post-market (or whole-day) window's baselines, from the sessions that hold their extended hours (a
+        night's, from the nights before it: night.py):
         rvol (3 or more), the usual share, and flow z (8 or more, and only when 70% or more of them traded in the
         30 minutes before the window's end: thin extended hours otherwise make a yardstick of noise). No price
         z: the extended hours' prices are indicative only."""
@@ -357,7 +358,7 @@ class Tables:
         return {"rvol": (gross_today / med) if med else None,
                 "share_usual": _median(shares) if len(shares) >= MIN_RVOL_DAYS else None,
                 "flow_z": (phi_t / rms_phi) if (phi_t is not None and rms_phi) else None,
-                "flow_sigma_method": f"same clock window, {len(phis)} sessions with extended hours" if rms_phi else None,
+                "flow_sigma_method": f"same clock window, {len(phis)} {self.set_name}" if rms_phi else None,
                 "sigma_pct": None, "z": None, "baseline_sessions": len(gross)}
 
     # ── 1W / 1M: whole regular sessions ─────────────────────────────────────────────────────────
