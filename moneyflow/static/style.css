@@ -39,7 +39,16 @@
 :root[data-theme="light"] .b-stale, :root[data-theme="light"] .b-no_data { color: #b0233d; }
 :root[data-theme="light"] .mapwrap {
   --bg: #07090c; --bg2: #0d1116; --panel: #0f141a; --line: #1f2731; --text: #e8edf3; --muted: #8592a3; --dim: #5b6777;
+  --in: #22d38a; --in-soft: rgba(34, 211, 138, .18); --out: #ff4d6d; --out-soft: rgba(255, 77, 109, .18);
+  --neu: #8b97a8; --amber: #f2b84b; --blue: #6cb6ff;
   background: radial-gradient(900px 520px at 40% 45%, #0e151d 0%, #07090c 70%); border-radius: 10px; color: var(--text);
+}
+/* the risk meter keeps the dark card too: its arcs, needle and the score's halo are drawn for one (on white the
+   needle vanished and the halo was a heavy black outline) */
+:root[data-theme="light"] .gauge-card {
+  --bg: #07090c; --bg2: #0d1116; --panel: #0f141a; --line: #1f2731; --line2: #2a3441; --text: #e8edf3; --muted: #8592a3;
+  --dim: #5b6777; --in: #22d38a; --in-soft: rgba(34, 211, 138, .18); --out: #ff4d6d; --out-soft: rgba(255, 77, 109, .18);
+  --neu: #8b97a8; --amber: #f2b84b; --blue: #6cb6ff; color: var(--text);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }

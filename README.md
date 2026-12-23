@@ -437,8 +437,9 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   sessions (green in, red out, grey within ±0.5σ), the glow the stronger the more unusual; a stock has no z
   of its own, so its colour is the side of its net buying pressure (|φ| 2% or more) and its label says its
   net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each);
-  the ring keeps its order while the level shows. Click to drill down (a level with a single group is
-  skipped); the breadcrumb, Back or Escape goes up. Beside it, the group's own figures and the market's; below, a table: the net dollars, flow z,
+  each circle keeps its place while the level shows (a newcomer takes the place of one that left). Click to
+  drill down (a level with a single group is skipped); the breadcrumb, Back or Escape goes up. Beside it, the
+  group's own figures and the market's; below, a table: the net dollars, flow z,
   dollars traded and their ratio to usual (rvol), the change in its share of the market's dollars, the
   return (weighted and equal), its z, advancers and decliners, and the stocks that carry the net.
 - **Net buying pressure is an estimate.** Every trade has a buyer and a seller: nothing here is cash
@@ -464,8 +465,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   same clock's p10-p90 over the past sessions).
 - **Finding your way**: `/` searches stocks and groups by symbol or name (a stock opens its sub-industry, its
   row marked); Escape goes up a level; the arrow keys move between the circles and Enter opens one. Hovering a
-  circle fetches its next level ahead. A light theme for both views (THEME; both rings keep the map's dark
-  card). On a phone, the ring above the table, and a tap opens a circle's figures in a sheet from the
+  circle fetches its next level ahead. A light theme for both views (THEME; both rings and the risk meter
+  keep the map's dark card, in its colours). On a phone, the ring above the table, and a tap opens a circle's figures in a sheet from the
   bottom (no sideways scrolling at 375 px). The map's side column has a US STOCKS card: the view's figures
   while it runs (reading it would start it), else a link.
 - **The night session** (from 7 Dec): its NIGHT chip stays off, and the API says `unverified`, until the
@@ -2714,6 +2715,22 @@ draws as the money flow map does, from one shared drawing (`static/flowdraw.js`,
   (no sideways scrolling at 375 px). The rotation list now comes before the sources note. The API and the data
   are unchanged.
 - **Tests: 543 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: the review of the circular view (23 Dec 2026).**
+
+- The light theme: the risk meter keeps a dark card (its needle and hub were near-white on white, the score's
+  halo a heavy black outline), and the dark cards (both maps, the risk meter) keep the dark theme's green and
+  red (the light theme's were 3.4-3.6:1 on them).
+- The ring: a hover is drawn at once when no arrows move (a stocks level); a new window, level or lane, or a
+  lost stream, dims the ring with the rest and stops its particles, and nothing reads the level still loading
+  (a TypeError per mouse move); a tap on a phone opens the sheet only (the tooltip showed as well, and stayed);
+  "others" counts its stocks ("43/43 traded", not "0/0") with its φ; one stock crossing the 15/16 cut, or a
+  circle leaving, moves one circle, not most of the ring (a circle more than it had room for still spaces the
+  ring out again).
+- The map's drawing is pinned to the code it was moved from (68fbb06): 20,000 layouts' curves, the particles,
+  1,050 spheres and 500 edges drawn into a recording canvas, the same to the last bit; its curve reads only the
+  layout's four fields.
+- **Tests: 546 pass** (and 1 skipped on a clean copy).
 
 ---
 

@@ -143,7 +143,7 @@
     hideState(); stale(false); clearTimeout(statusTimer); conn(true, "US view: live"); render();
   }
   function stale(on) { root.classList.toggle("us-stale", on); }
-  function refresh() { S.data = null; syncSess(); open(); }
+  function refresh() { S.data = null; tip.hidden = true; syncSess(); open(); }
   function showState(html) { const s = $("usState"); s.innerHTML = html; s.hidden = false; }
   function hideState() { $("usState").hidden = true; }
 
@@ -185,7 +185,7 @@
     canvas.style.width = W + "px"; canvas.style.height = H + "px";
     const Rb = narrow ? 15 : Math.max(17, Math.min(34, Math.min(W * 0.6, H) * 0.046));        // (the map's node size)
     const rows = D.topN(S.data.groups || S.data.stocks || [], RING_MAX);
-    const key = `${S.parent}|${S.tf}|${sessOf()}`;                       // (one level's order kept while it is shown)
+    const key = `${S.parent}|${S.tf}|${sessOf()}`;      // (one level's slots kept while it shows: flowdraw.js keepOrder)
     const order = D.keepOrder(RG.order[key], rows.map(idOf));
     RG.order = { [key]: order };
     const byId = Object.fromEntries(rows.map((r) => [idOf(r), r])), n = order.length;
@@ -197,7 +197,8 @@
     const vmax = Math.max(1, ...rows.map((r) => r.gross_usd || 0)), P = D.ring(n, cx, cy, rx, ry);
     RG.L = { W, H, dpr, narrow, R: Rb, cx, cy, rx, ry, cr: Math.max(28, Math.min(rx, ry) * 0.3),
       labelW: Math.max(44, Math.min(narrow ? 84 : 132, spacing * 0.95)) };
-    RG.nodes = order.map((id, i) => ({ x: P[i].x, y: P[i].y, R: D.radius(byId[id].gross_usd, vmax, rMin, rMax), r: byId[id] }));
+    RG.nodes = order.flatMap((id, i) => id == null ? [] :                // (an empty slot: the one a circle left)
+      [{ x: P[i].x, y: P[i].y, R: D.radius(byId[id].gross_usd, vmax, rMin, rMax), r: byId[id] }]);
     S.rects = RG.nodes;                                     // (the keys move through them in the ring's order)
     drawStatic(); blit();
     if (S.motion) animate();
@@ -276,7 +277,7 @@
   function animate() { if (!raf) raf = requestAnimationFrame(frame); }
   function frame(ts) {
     raf = 0;
-    if (!S.motion || !S.visible || document.hidden || !RG.parts.length) { blit(); return; }
+    if (!S.motion || !S.visible || document.hidden || !RG.parts.length || root.classList.contains("us-stale")) { blit(); return; }
     raf = requestAnimationFrame(frame);
     if (ts - lastFrame < 33) return;
     lastFrame = ts; blit();
@@ -415,6 +416,7 @@
   $("usCrumbs").addEventListener("click", (e) => { const a = e.target.closest("a[data-i]"); if (!a) return; e.preventDefault(); up(+a.dataset.i); });
   const PHONE = window.matchMedia("(max-width: 640px)");
   $("usTable").addEventListener("click", (e) => {
+    if (!S.data) return;                                 // (a new level or window loading)
     const th = e.target.closest("th[data-sort]"); if (th) { S.sort = th.dataset.sort; return render(); }
     const tr = e.target.closest("tr[data-id]");
     if (tr) { const r = (S.data.groups || []).find((g) => g.id === tr.dataset.id); if (r) { if (PHONE.matches) sheet(r); else drill(r.id, r.name); } return; }
@@ -422,7 +424,7 @@
     if (ts && PHONE.matches) { const r = (S.data.stocks || []).find((x) => x.symbol === ts.dataset.sym); if (r) sheet(r); }
   });
   function sheet(r) {                                      // phones: a row's figures in a sheet from the bottom
-    $("usSheetBody").innerHTML = tipHtml(r);
+    tip.hidden = true; $("usSheetBody").innerHTML = tipHtml(r);
     const drillBtn = $("usSheetDrill"); drillBtn.hidden = !!r.symbol || !!r.others;
     drillBtn.onclick = () => { $("usSheet").hidden = true; drill(r.id, r.name); };
     $("usSheet").hidden = false;
@@ -488,15 +490,18 @@
     return best;
   }
   canvas.addEventListener("click", (e) => {
+    if (!S.data) return;                                   // (the last ring, dimmed, while a new one loads)
     const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top, PHONE.matches);
     if (!t) return;
     if (PHONE.matches) sheet(t.r);
     else if (t.r.others) $("usTable").scrollIntoView({ behavior: "smooth", block: "start" });   // (each one is in the table)
     else if (!t.r.symbol) drill(t.r.id, t.r.name);
   });
-  canvas.addEventListener("mousemove", (e) => {
+  canvas.addEventListener("pointermove", (e) => {        // (a mouse's or a pen's: a finger's tap opens the sheet)
+    if (e.pointerType === "touch") return;
+    if (!S.data) { tip.hidden = true; return; }
     const b = canvas.getBoundingClientRect(), t = hit(e.clientX - b.left, e.clientY - b.top), id = t ? idOf(t.r) : null;
-    if (id !== S.hover) { S.hover = id; drawStatic(); if (!S.motion) blit(); }
+    if (id !== S.hover) { S.hover = id; drawStatic(); if (!S.motion || !raf) blit(); }   // (else the loop's next frame)
     if (!t) { tip.hidden = true; return; }
     const r = t.r;
     prefetch(r);
@@ -507,6 +512,7 @@
     tip.style.top = Math.max(4, y + 14 + th <= w.height ? y + 14 : y - th - 10) + "px";
   });
   function tipHtml(r) {
+    const d = S.data || {};
     return `<b>${esc(r.symbol || r.name)}</b>${r.symbol ? ` <span class="muted">${esc(r.name || "")}</span>` : ` <span class="muted">${r.traded}/${r.members} traded</span>`}` +
       `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)} · φ ${r.phi == null ? "—" : r.phi.toFixed(3)}</span></div>` +
       `<div class="row"><span>Flow z</span><span>${fmtZ(r.flow_z)}${r.flow_sigma_method ? ` <span class="muted">(${esc(r.flow_sigma_method)})</span>` : ""}</span></div>` +
@@ -514,8 +520,8 @@
       `<div class="row"><span>Return</span><span class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}${r.ret_ew_pct != null ? ` (equal weight ${fmtPct(r.ret_ew_pct)})` : ""} · ${fmtZ(r.z)}</span></div>` +
       (r.top && r.top.length ? `<div class="row"><span>Top by net</span><span>${r.top.map((x) => `${esc(x.symbol)} ${fmtUsd(x.net_usd)}`).join(", ")}</span></div>` : "") +
       ((r.est_share || 0) > 0 ? `<div class="note muted">${(r.est_share * 100).toFixed(0)}% of its dollars are the live estimate (IEX), replaced by full-market data 16-21 min later.</div>` : "") +
-      (r.rel_z != null ? `<div class="row"><span>Against ${esc((S.data.parent_group || {}).name || "its parent")}</span><span>${fmtZ(r.rel_z)}</span></div>` : "") +
-      (S.data.no_edge && S.data.no_edge[r.id] ? `<div class="note muted">${esc(S.data.no_edge[r.id].text)}</div>` : "") +
+      (r.rel_z != null ? `<div class="row"><span>Against ${esc((d.parent_group || {}).name || "its parent")}</span><span>${fmtZ(r.rel_z)}</span></div>` : "") +
+      (d.no_edge && d.no_edge[r.id] ? `<div class="note muted">${esc(d.no_edge[r.id].text)}</div>` : "") +
       (r.others ? `<div class="note muted">The smaller ones summed: the table below lists each.</div>` : "");
   }
   canvas.addEventListener("mouseleave", () => { tip.hidden = true; if (S.hover) { S.hover = null; drawStatic(); blit(); } });

@@ -181,7 +181,10 @@
     return { x: L.padX + x * (L.W - 2 * L.padX), y: L.padTop + y * (L.H - L.padTop - L.padBot) };
   }
   function nodeColor(n) { return D.color(n.z, n.direction); }
-  function curve(a, b, k) { return D.curve(a, b, k, S.layout); }          // (bowed away from the centre)
+  function curve(a, b, k) {                                // bowed away from the card's centre: only these four
+    const L = S.layout;                                     // (a cx or cy in the layout would move every bow)
+    return D.curve(a, b, k, { W: L.W, H: L.H, R: L.R, narrow: L.narrow });
+  }
 
   // ── static layer: rings, edges, nodes, labels ───────────────────────────────────────
   const drawStatic = timed("static", drawStatic_);

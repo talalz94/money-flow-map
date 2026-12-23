@@ -92,20 +92,25 @@
     return out;
   }
   // the rows a ring shows: the n largest by dollars traded, and past them one "others" node that sums the rest
+  // (a stock row has no members or traded counts: one member, traded, as only traded rows are drawn; no share)
   function topN(rows, n) {
     const live = rows.filter((r) => (r.gross_usd || 0) > 0).sort((a, b) => b.gross_usd - a.gross_usd);
     if (live.length <= n + 1) return live;
-    const rest = live.slice(n), sum = (k) => rest.reduce((s, r) => s + (r[k] || 0), 0);
+    const rest = live.slice(n), sum = (f) => rest.reduce((s, r) => s + f(r), 0);
+    const gross = sum((r) => r.gross_usd || 0), net = sum((r) => r.net_usd || 0);
     return live.slice(0, n).concat([{ id: "others", others: rest.length, name: `${rest.length} others`,
-      gross_usd: sum("gross_usd"), net_usd: sum("net_usd"), share: sum("share"), flow_z: null, z: null, ret_pct: null,
-      direction: null, members: sum("members"), traded: sum("traded") }]);
+      gross_usd: gross, net_usd: net, phi: gross > 0 ? net / gross : null,
+      share: rest.some((r) => r.share != null) ? sum((r) => r.share || 0) : null, flow_z: null, z: null, ret_pct: null,
+      direction: null, members: sum((r) => r.members ?? 1), traded: sum((r) => r.traded ?? 1) }]);
   }
-  // a ring's order kept between updates: the ids it had stay in their order, new ones after them, "others" last
+  // a ring's slots kept between updates: an id keeps its slot; one that left frees it for the first newcomer, or
+  // leaves it empty (null), so that one change moves one circle and the ring's count (each one's angle) holds;
+  // newcomers past the free slots go after. A level shown afresh starts from ids, in their order.
   function keepOrder(prev, ids) {
-    const have = new Set(ids), kept = (prev || []).filter((id) => have.has(id) && id !== "others"), seen = new Set(kept);
-    const out = kept.concat(ids.filter((id) => !seen.has(id) && id !== "others"));
-    if (have.has("others")) out.push("others");
-    return out;
+    const have = new Set(ids), out = (prev || []).map((id) => (have.has(id) ? id : null)), kept = new Set(out);
+    const fresh = ids.filter((id) => !kept.has(id));
+    for (let i = 0; i < out.length && fresh.length; i++) if (out[i] == null) out[i] = fresh.shift();
+    return out.concat(fresh);
   }
   // a node's radius: its area by the dollars traded, from rMin (none) to rMax (the largest)
   const radius = (v, vmax, rMin, rMax) => rMin + (rMax - rMin) * Math.sqrt(Math.max(0, v || 0) / (vmax || 1));
