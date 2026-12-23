@@ -434,7 +434,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
 - **What the map shows.** The money flow map's own view: a level's groups are circles on a ring around its
   own figures (its name, net dollars and σ, dollars traded). Size: dollars traded in the window. Colour:
   **flow z**, how unusual the window's net buying pressure is against the same clock window of the previous
-  sessions (green in, red out, grey within ±0.5σ), the glow the stronger the more unusual; a stock has no z
+  sessions (green: more buying than usual for that group, red: more selling, grey within ±0.5σ), the glow the
+  stronger the more unusual; a stock has no z
   of its own, so its colour is the side of its net buying pressure (|φ| 0.4% or more) and its label says its
   net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each);
   each circle keeps its place while the level shows (a newcomer takes the place of one that left). Click to
@@ -464,15 +465,33 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   nearest to them over each span: $1 shown is about $1 of their net on average over minutes to an hour, and about
   60 cents over a whole session. Even so a single figure is only a little nearer than zero: **the net dollars
   are a weak estimate**. They say where prices moved on volume, not who traded. A stock's direction is right about
-  two times in three over minutes to an hour, and little better than chance over a whole session. Sums of stocks
-  agree better over 5 minutes (a correlation of 0.47 for about 10 of them, 0.57 for about 34 in a first sample);
-  over an hour or a session this sample does not settle it.
+  two times in three over 5 minutes, and six in ten over an hour or a whole session (a coin toss has five).
   Eight other formulas from the same bars (the close's place in the range, one-minute moves and others), all nine
   fitted together, and a σ learned per stock and time of day did hardly better: a correlation of 0.36 at most over
-  5 minutes, against 0.33 on the same windows; six other ways to add up an hour or a session did no better, and for
-  sums of stocks the price move alone does worse (0.29 against 0.46 over an hour). Dollars traded, returns, rvol and
-  breadth are not estimates of this kind.
+  5 minutes, against 0.33 on the same windows; six other ways to add up an hour or a session did no better. Dollars
+  traded, returns, rvol and breadth are not estimates of this kind.
   `python -m moneyflow.usmarket tape` measures it again on other stocks and sessions, and adds to its own sample.
+- **How good a sector's colour is.** A second sample: the 12 largest stocks of Energy, Health Care and Utilities, each
+  sector's 12 as one group with its flow z worked out as the view does (63 sector-sessions of 23 sessions,
+  761 stock-sessions, 63 million trades). "Right" is a coloured circle (flow z beyond ±0.5) on the
+  trades' side, against that sector's own average (214 coloured hours, 36 coloured sessions; ranges resample days):
+
+  | Over | Correlation, a sector's net | One stock's net | A coloured circle is right | By the price move's z instead |
+  |---|---|---|---|---|
+  | 5 minutes | 0.44 (0.40 to 0.48) | 0.38 (0.37 to 0.39) | 77% (75 to 79) | 77% (75 to 79) |
+  | an hour | 0.29 (0.19 to 0.38) | 0.24 (0.20 to 0.27) | 66% (60 to 72) | 68% (62 to 74) |
+  | a session | 0.46 (0.29 to 0.66) | 0.16 (0.09 to 0.23) | 75% (62 to 86) | 62% (47 to 78) |
+
+  So a coloured circle is right about 7 times in 10, over an hour or a whole day; over a day a sector's net holds up
+  better than one stock's. The price move alone does about as well: the colour says which way prices moved on volume,
+  and how unusual that is for the group. Two limits:
+  - Green is more buying than usual for that group, not more bought than sold: the trades of both samples net 2-4%
+    of the dollars to the sell side on average, signed by the quotes or by the last price change alike.
+  - It describes, it does not forecast. A group's flow z over an hour or a day said nothing about its return over
+    the next hour (19 sessions) or the next day (202 days, the same formula on daily bars), less the market's: rank
+    correlations of -0.01 and +0.01 for the sectors, +0.03 and 0.00 for the groups below them, every 95% range
+    holding 0. Nor did the trades themselves: the signed net of these 36 stocks said nothing about their next 5
+    minutes, half hour, hour or session either.
 - **Windows.** TODAY follows the US trade date: REG (09:30 to the close, the auction included), EXT
   (pre- and post-market) or ALL (04:00-20:00). Outside its hours a window shows its last session, marked
   final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
@@ -2827,8 +2846,13 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
 - How a trade is signed mattered as much as the formula: by the quote at the trade's own time, buys that lifted the
   ask read as sells (an exchange stamps the new quote first). An exchange's trades are at the bid or the ask most
   often 0.05 ms before their time (58%, 54% at the time itself), off-exchange ones around 1 ms.
+- A sector's colour was then set against the trades as well (63 sector-sessions; section 3.10's second table): right
+  about 7 times in 10 over an hour or a whole day. A first look at 20 of them had said 9 in 10 for a day. What the
+  colour means, and that it does not forecast, is now said on the page.
 - `python -m moneyflow.usmarket tape` measures it again (section 10's tools).
 - Dollars just under a unit are rounded into it ($1.0M, not $1000K), on both pages.
+- A new night whose first request comes back without a trade is asked again 5 minutes later during its first hour
+  (it was an hour later: the last night would have stayed on screen until then).
 - **Tests: 567 pass** (and 1 skipped on a clean copy).
 
 ---

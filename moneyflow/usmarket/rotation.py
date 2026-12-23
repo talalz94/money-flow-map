@@ -14,6 +14,7 @@ groups' excess step returns, and their net buying pressure. Inferred, never obse
 from __future__ import annotations
 
 from .. import flow, stats
+
 THETA, MAX_EDGES, PER_NODE, MIN_WEIGHT = 0.5, 8, 3, 0.3
 BASES = ("relative", "absolute", "flow", "none")
 KEY = {"relative": "rel_z", "absolute": "z", "flow": "flow_z"}

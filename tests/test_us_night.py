@@ -139,10 +139,13 @@ def test_the_night_lane_end_to_end(tmp_path, keys, small):  # noqa: F811
     svc.night.next_at = 0.0
     asyncio.run(svc.night.job(host.t))
     assert svc.night.book.date == td and svc.night.through == 84
-    host.t += 60
-    svc.night.next_at = 0.0
-    asyncio.run(svc.night.job(host.t))
-    assert svc.night.book.date == dt.date(2026, 12, 24) and svc.night.through == 1
+    # ...and on while its first prints are late: asked again 5 minutes later, not an hour
+    for wait, prints, date in ((60, False, td), (240, True, td), (60, True, dt.date(2026, 12, 24))):
+        host.t += wait
+        host.session.night, svc.night.next_at = prints, 0.0
+        asyncio.run(svc.night.job(host.t))
+        assert svc.night.book.date == date
+    assert svc.night.through == 2
 
 
 def test_a_restart_reads_the_last_night_from_its_file(tmp_path, keys, small):  # noqa: F811

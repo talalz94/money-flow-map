@@ -26,7 +26,8 @@ from .tree import Tree, plus
 
 K = sessions.NIGHT_BUCKETS
 SPAN_S = K * bvc.BUCKET_S               # 7 hours
-NO_PRINTS_S = 3600.0                    # a night asked for that came back empty: again an hour later
+NO_PRINTS_S = 3600.0                    # a night asked for that came back empty: again an hour later...
+FIRST_PRINTS_S = 300.0                  # ...in its own first hour 5 minutes later (its first prints may be late)
 NAN = float("nan")
 
 
@@ -173,7 +174,7 @@ class NightLane:
             self.next_at = s.host.now() + 120.0
             return False
         if fresh and not any(bars.get(x) for x in bars):
-            self.empty[td] = s.host.now() + NO_PRINTS_S
+            self.empty[td] = s.host.now() + (FIRST_PRINTS_S if k_hi <= 12 else NO_PRINTS_S)
             return False
 
         def apply():                                    # (in the worker: a read sees the old night or the new one)
