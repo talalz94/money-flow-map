@@ -978,7 +978,7 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 |---|---|
 | `GET /api/v1/us` | the index and capabilities (not a use: it does not turn the view on) |
 | `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
-| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock&parent=us:mkt&session=reg\|ext\|all\|night&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
+| `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock\|next&parent=us:mkt&session=reg\|ext\|all\|night&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `level=next`: what a click on the parent opens, its groups past any only child, or its stocks; `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
 | `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
 | `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks (100 unless `limit=`, at most 500; `rows_total` and `truncated` say when the list is cut) · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |

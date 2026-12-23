@@ -2036,6 +2036,14 @@ class UsMarketService:
                 out.append(g)
         return out
 
+    def _next(self, parent: str) -> tuple[str, str]:
+        """What a click on a group opens (level=next): the group, or its deepest only child, and the level below that
+        (its stocks where no group is)."""
+        t, g = self.tree, self.tree.index[parent]
+        while len(t.children[g]) == 1:
+            g = t.children[g][0]
+        return t.ids[g], t.level[t.children[g][0]] if t.children[g] else "stock"
+
     def _group(self, g: int, w, lane: str, market_gross: float, ctx) -> dict:
         bk, prev, tbl = ctx
         r = reads.group_read(bk, g, w.k0, w.k1, prev, self.weights, self.symbols, market_gross,
@@ -2244,6 +2252,8 @@ class UsMarketService:
         basis = edges or self.s["edges_basis"]
         now = self.host.now()
         w = self._window(tf, session, now, lane)
+        if level == "next":
+            parent, level = self._next(parent)
         key = (self.gen, "snapshot", tf, level, parent, session, lane, sort, limit, basis,
                (w.trade_date, w.k0, w.k1, round(w.frac, 3), w.pinned, w.dates))
         if key in self._frames:

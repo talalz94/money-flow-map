@@ -6,6 +6,8 @@ v1 are additive. Any request but the index and the schema is a use (it turns the
   /api/v1/us/status                lanes, freshness, budget, warm-up, labels, quarantined symbols, errors
   /api/v1/us/taxonomy?depth=       the tree
   /api/v1/us/snapshot?tf=&level=&parent=&session=&lane=&sort=&limit=&edges=&fields=&format=
+                                   (level=next: what a click on the parent opens: its groups, past any only child,
+                                   or its stocks; the answer's parent and level say which)
   /api/v1/us/groups/{id}?tf=&session=&lane=&fields=
   /api/v1/us/groups/{id}/stocks?tf=&session=&lane=&sort=&limit=&fields=&format=
   /api/v1/us/stocks/{symbol}?tf=&session=&lane=
@@ -43,7 +45,7 @@ _log = logging.getLogger("moneyflow.usmarket")
 
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "schema" / "us.schema.json"
 ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": sessions.SESSIONS, "lane": ("live", "confirmed"),
-           "level": ("sector", "industry_group", "industry", "sub_industry", "stock"),
+           "level": ("sector", "industry_group", "industry", "sub_industry", "stock", "next"),
            "sort": ("gross", "net", "flow_z", "rvol", "z"), "by": ("flow_z", "net", "rvol", "z"),
            "edges": ("relative", "absolute", "flow", "none"), "format": ("json", "csv", "jsonl"),
            "res": ("1d", "5m"), "topic": ("snapshot", "group", "movers", "status")}
@@ -140,6 +142,8 @@ def build(service, topic: str, p: dict, q) -> dict:
             raise BadParam("topic=group needs an id")
         return service.group(gid, tf, session, lane)
     if topic == "movers":
+        if p.get("level") == "next":
+            raise BadParam("level=next is the snapshot's (what a click on its parent opens)")
         return service.movers(tf, p.get("by", "flow_z"), p.get("level", "stock"), p.get("n", 10), session, lane)
     if topic == "status":
         return service.status()
@@ -167,7 +171,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             return _err("us_market_unavailable", f"warming up: {service.detail}", 503, retry_after=10)
         return None
 
-    def render(inm, path_qs: str, make, p: dict, rows_key: str | None):
+    def render(inm, path_qs: str, make, p: dict, rows_key: tuple[str, ...] | None):
         """(status, text, content type, ETag): the read and its body, built in the view's worker. The ETag follows
         the data's generation and the window (service.version, taken before the read: a tag never names a newer
         state than its body), so a window the clock moved is sent again."""
@@ -176,7 +180,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
             return 304, None, None, tag
         obj = trim(make(p), p.get("fields"))
         if p.get("format") == "csv" and rows_key:
-            return 200, to_csv(obj.get(rows_key) or []), "text/csv", tag
+            return 200, to_csv(next((obj[k] for k in rows_key if k in obj), None) or []), "text/csv", tag
         return 200, _body(obj), "application/json", tag
 
     async def serve(request, make, rows_key=None, use=True):
@@ -234,8 +238,8 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         return await serve(request, lambda p: service.taxonomy_view(p.get("depth", 4)))
 
     async def snapshot(request):
-        return await serve(request, lambda p: build(service, "snapshot", p, request.query),
-                           rows_key="stocks" if request.query.get("level") == "stock" else "groups")
+        # (a level with no groups below its parent answers with its stocks)
+        return await serve(request, lambda p: build(service, "snapshot", p, request.query), rows_key=("groups", "stocks"))
 
     async def group(request):
         return await serve(request, lambda p: build(service, "group", p, {"id": request.match_info["id"]}))
@@ -243,7 +247,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
     async def group_stocks(request):
         return await serve(request, lambda p: service.snapshot(p.get("tf", "today"), "stock", request.match_info["id"],
                                                                p.get("session", "reg"), p.get("lane"), p.get("sort"),
-                                                               p.get("limit", 100)), rows_key="stocks")
+                                                               p.get("limit", 100)), rows_key=("stocks",))
 
     async def stock(request):
         return await serve(request, lambda p: service.stock(request.match_info["symbol"], p.get("tf", "today"),

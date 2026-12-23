@@ -10,7 +10,6 @@
   const tok = new URLSearchParams(location.search).get("token");
   const q = (o) => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")
     + (tok ? "&token=" + encodeURIComponent(tok) : "");
-  const NEXT = { market: "sector", sector: "industry_group", industry_group: "industry", industry: "sub_industry", sub_industry: "stock" };
   const LEVEL_OF = (id) => id === "us:mkt" ? "market" : id.startsWith("us:sec:") ? "sector" : id.startsWith("us:igp:") ? "industry_group"
     : id.startsWith("us:ind:") ? "industry" : id.startsWith("us:sub:") ? "sub_industry" : "stock";
   const S = { tf: U.store.get("us.tf", "today"), session: U.store.get("us.session", "reg"), lane: U.store.get("us.lane", "live"),
@@ -87,11 +86,11 @@
   function open() {
     close();
     if (!S.visible) return;
-    const level = NEXT[LEVEL_OF(S.parent)] || "stock";
-    S.want = { parent: S.parent, level };
+    S.want = true;
     stale(true);                                    // (until this window's data come: never the last one's as its)
-    es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane })}`);
-    es.addEventListener("snapshot", (ev) => { try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
+    // level=next: what a click on the parent opens, past any only child, in one read
+    const my = es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level: "next", parent: S.parent, session: sessOf(), lane: S.lane })}`);
+    es.addEventListener("snapshot", (ev) => { if (my === es) try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
     es.addEventListener("unavailable", (ev) => { try { showState(esc(JSON.parse(ev.data).message)); } catch (e) { console.error(e); } });
     es.addEventListener("not_found", () => gone());     // (the group vanished mid-stream: a regrouping)
     es.onopen = () => conn(true, "US view: live");
@@ -108,8 +107,7 @@
   // a stream the server refused (no reconnecting): why, from the same read over REST
   async function closedStream() {
     try {
-      const level = NEXT[LEVEL_OF(S.parent)] || "stock";
-      const r = await fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level, parent: S.parent, session: sessOf(), lane: S.lane, fields: "core" })}`, { cache: "no-store" });
+      const r = await fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level: "next", parent: S.parent, session: sessOf(), lane: S.lane, fields: "core" })}`, { cache: "no-store" });
       if (r.status === 404) return gone();
       if (r.status === 401) return showState("This server needs a token: open it as …/?token=YOUR_TOKEN");
     } catch { /* the service is down: the footer says so */ }
@@ -126,7 +124,7 @@
   }).catch(() => {});
   async function checkStatus(lost = false) {
     clearTimeout(statusTimer);
-    if (!S.visible || (!lost && S.data && S.data.parent === S.parent)) return;
+    if (!S.visible || (!lost && S.data && S.shown === S.parent)) return;
     try {
       const r = await fetch(`/api/v1/us/status?${q({})}`, { cache: "no-store" });
       if (r.status === 401) return showState("This server needs a token: open it as …/?token=YOUR_TOKEN");
@@ -147,17 +145,12 @@
   const levelName = () => (shownCrumbs().pop() || {}).name || "US market";
 
   function onData(d) {
-    if (!S.want || d.parent !== S.want.parent) return;      // (a stream of an earlier view, closing)
     if (d.path && d.path.length) S.crumbs = d.path.map((x) => ({ id: x.id, name: x.name, skip: !!x.single }));   // (deep links, Back)
-    S.data = d;
+    S.data = d; S.shown = S.parent;                        // (the parent asked: d.parent can be its only child)
     const fr = d.freshness || {};
     if (!!fr.night_open !== !!S.nightNow) { S.nightNow = !!fr.night_open; syncSess(); }
     if ((fr.lanes || {}).night === "on") setNight("");
     if (!S.data) return;                                   // (switched to the night just now: its own data follow)
-    const rows = d.groups || d.stocks || [];
-    if (!d.stocks && rows.length === 1 && rows[0].id !== S.parent) {   // a single child: skip the level
-      S.crumbs.push({ id: rows[0].id, name: rows[0].name, skip: true }); S.parent = rows[0].id; return open();
-    }
     hideState(); stale(false); clearTimeout(statusTimer); conn(true, "US view: live"); render();
   }
   function stale(on) { root.classList.toggle("us-stale", on); }
@@ -423,8 +416,7 @@
     if (LEVEL_OF(id) === "stock") return;
     S.crumbs.push({ id, name }); S.parent = id; writeHash(); refresh();
   }
-  function up(i) {                                         // a crumb's level: through its single-child chain
-    while (S.crumbs[i + 1] && S.crumbs[i + 1].skip) i++;
+  function up(i) {                                         // a crumb's level (past its only children: level=next)
     S.crumbs = S.crumbs.slice(0, i + 1); S.parent = S.crumbs[i].id; writeHash(); refresh();
   }
   function back() {                                        // Escape: the level above what is shown, past any skipped
@@ -503,7 +495,7 @@
     if (prefetched.has(k)) return;
     if (prefetched.size > 500) prefetched.clear();           // (a tab left open for days: bounded)
     prefetched.add(k);
-    fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level: NEXT[LEVEL_OF(r.id)] || "stock", parent: r.id, session: sessOf(), lane: S.lane, fields: "core" })}`).catch(() => {});
+    fetch(`/api/v1/us/snapshot?${q({ tf: S.tf, level: "next", parent: r.id, session: sessOf(), lane: S.lane, fields: "core" })}`).catch(() => {});
   }
   function hit(x, y, touch) {                              // the nearest circle under the pointer (a finger: wider)
     let best = null, bd = Infinity;

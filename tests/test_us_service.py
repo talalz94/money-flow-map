@@ -620,6 +620,18 @@ def test_fields_csv_history_and_export(tmp_path, keys, small):
             text = await r.text()
             assert r.content_type == "text/csv" and text.splitlines()[0].startswith("id,name,level")
             assert len(text.strip().splitlines()) == 1 + len(core["groups"])
+            nx = await (await c.get("/api/v1/us/snapshot?level=next&parent=us:sec:10")).json()
+            lv = await (await c.get(f"/api/v1/us/snapshot?level={nx['level']}&parent={nx['parent']}")).json()
+            rows = nx.get("groups") or nx["stocks"]
+            assert rows and rows == (lv.get("groups") or lv["stocks"])
+            r = await c.get("/api/v1/us/snapshot?level=next&parent=us:sec:99")
+            assert r.status == 404 and (await r.json())["error"]["code"] == "not_found"
+            assert (await c.get("/api/v1/us/movers?level=next")).status == 400
+            # as CSV, a level with no groups below its parent gives its stocks (it was an empty file)
+            sub = next(g for g in svc.tree.ids if g.startswith("us:sub:"))
+            r = await c.get(f"/api/v1/us/snapshot?format=csv&level=industry&parent={sub}")
+            lines = (await r.text()).splitlines()
+            assert lines[0].startswith("id,symbol,") and len(lines) > 1 and r.content_type == "text/csv"
             r = await c.get("/api/v1/us/movers?format=csv&by=net&level=sector&n=2")
             assert (await r.text()).splitlines()[0].startswith("side,") and r.content_type == "text/csv"
             h = await (await c.get("/api/v1/us/history/us:sec:10?res=1d")).json()
@@ -1525,6 +1537,17 @@ def test_without_a_contact_the_sectors_come_from_the_funds_and_finnhub(tmp_path,
     assert [x.get("single") for x in deeper["path"]] == [False, False, len(ind["groups"]) == 1]
     st = svc.snapshot("today", "stock", ind["groups"][0]["id"], "reg", "confirmed")
     assert st["stocks"] and all(s["approx"] for s in st["stocks"])
+    # level=next: what a click opens, in one read (each only child on the way to the stocks took one of its own)
+    gid = ind["groups"][0]["id"]
+    nx = svc.snapshot("today", "next", gid, "reg", "confirmed")
+    jsonschema.validate(nx, US_SCHEMA)
+    ids = [x["id"] for x in nx["path"]]
+    assert nx["level"] == "stock" and nx["stocks"] == st["stocks"] and ids[-1] == nx["parent"] != gid and gid in ids
+    assert all(x["single"] for x in nx["path"][ids.index(gid) + 1:])
+    assert svc.snapshot("today", "next", "us:mkt", "reg", "confirmed")["groups"] == snap["groups"]
+    assert svc.snapshot("today", "next", g, "reg", "confirmed")["parent"] == (g if len(ind["groups"]) > 1 else nx["parent"])
+    with pytest.raises(KeyError):
+        svc.snapshot("today", "next", "us:sec:99", "reg", "confirmed")
     assert len([c for c in host.session.calls if "wikipedia.org" in c]) == 1      # (once a day without a contact)
     assert svc.status()["taxonomy"]["contact"] is False and not svc.s.get("contact")
     assert any("SPDR" in n for n in snap["notices"])
