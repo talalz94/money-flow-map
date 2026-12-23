@@ -1058,6 +1058,14 @@ def test_the_streams_say_why_they_wait(tmp_path, keys, small):
                 seen.append(await asyncio.wait_for(ws.receive_json(), 10))
             u = next(m for m in seen if m["type"] == "unavailable")
             assert u["sub"] == "a" and u["error"]["code"] == "us_market_unavailable"
+            # read on while the rounds run, as a browser does: a read answers the server's pings (every 30 s; with
+            # none read, a busy PC's slow rounds got the socket closed)
+            got: asyncio.Queue = asyncio.Queue()
+
+            async def pump():
+                while True:
+                    got.put_nowait(await ws.receive_json())
+            reader = asyncio.get_running_loop().create_task(pump())
             for _ in range(80):
                 await svc.round()
                 for t in (svc._backfill_task, svc._labels_task, svc._sec_task):
@@ -1071,8 +1079,9 @@ def test_the_streams_say_why_they_wait(tmp_path, keys, small):
             r.close()
             m = {"type": None}
             while m["type"] != "snapshot":
-                m = await asyncio.wait_for(ws.receive_json(), 15)
+                m = await asyncio.wait_for(got.get(), 15)
             assert m["sub"] == "a" and m["data"]["market"]["gross_usd"] > 0
+            reader.cancel()
             await ws.close()
     asyncio.run(go())
 
@@ -1307,7 +1316,9 @@ def test_the_views_reads_leave_the_maps_event_loop_free(tmp_path, keys, small, m
         return lags
     lags = asyncio.run(go())
     assert where and all(w.startswith("us-view") for w in where)
-    assert max(lags) < 0.25, max(lags)                                      # (the GIL's switches: a few ms)
+    # the read holds its thread 0.6 s: on the loop it would be a lag of 0.6 s or more. Beside it, the GIL's switches
+    # are a few ms, and up to 0.4 s was seen on a PC at 100% CPU
+    assert max(lags) < 0.55, max(lags)
 
 
 def test_the_views_tasks_stop_with_the_map(tmp_path, keys, small):
