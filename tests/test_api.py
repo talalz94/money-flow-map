@@ -177,23 +177,24 @@ def test_python_client_stream_survives_a_service_restart(cfg, keys):
             return runner
 
         runner = await start()
-        got = []
+        got, first = [], asyncio.Event()
         client = MoneyFlowClient(f"http://127.0.0.1:{port}")
 
         async def consume():
             async for snap in client.stream("1h", max_backoff=0.5):
                 got.append(snap["generated_ts"])
+                first.set()
                 if len(got) >= 2:
                     return
 
         task = asyncio.create_task(consume())
-        await asyncio.sleep(0.5)
+        await asyncio.wait_for(first.wait(), timeout=30)   # (the event itself: a busy PC took longer than a fixed 0.5 s)
         assert len(got) == 1                               # the snapshot sent on connect
         await runner.cleanup()                             # the service goes away ...
         await asyncio.sleep(0.8)
         eng.clock.advance(5)
         runner = await start()                             # ... and comes back
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=30)
         await runner.cleanup()
         return got
 
