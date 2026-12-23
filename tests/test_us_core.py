@@ -26,11 +26,12 @@ def test_the_day_sessions_buckets():
 def test_bvc_bounds_symmetry_and_zero():
     s = 0.002
     up, down = bvc.net_flow(1e6, 0.003, s), bvc.net_flow(1e6, -0.003, s)
-    assert 0 < up < 1e6 and down == pytest.approx(-up)
+    size = bvc.NET_SIZE * 1e6                                                      # the most a bucket can book
+    assert 0 < up < size and down == pytest.approx(-up)
     assert bvc.net_flow(1e6, 0.0, s) == 0.0 and bvc.net_flow(0.0, 0.01, s) == 0.0
-    assert bvc.net_flow(1e6, 1.0, s) == pytest.approx(1e6) and bvc.net_flow(1e6, -1.0, s) == pytest.approx(-1e6)
+    assert bvc.net_flow(1e6, 1.0, s) == pytest.approx(size) and bvc.net_flow(1e6, -1.0, s) == pytest.approx(-size)
     assert bvc.net_flow(1e6, 0.01, s, auction=True) == 0.0                         # the closing auction: no pressure
-    assert bvc.net_flow(1e6, 0.002, s) == pytest.approx(1e6 * (2 * 0.5 * (1 + math.erf(1 / math.sqrt(2))) - 1))
+    assert bvc.net_flow(1e6, 0.002, s) == pytest.approx(size * (2 * 0.5 * (1 + math.erf(1 / math.sqrt(2))) - 1))
 
 
 def test_the_gap_rule():

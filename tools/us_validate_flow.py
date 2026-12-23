@@ -9,7 +9,9 @@ sigma5) - 1)) agrees with a trade-by-trade classification of the same trades. Re
   BVC        the bucket's dollars x (2 Phi(r / sigma5) - 1), r the log return from its first trade to its last,
              sigma5 the RMS of the symbol's bucket returns in the recording (the view uses each stock's history)
 Prints, per symbol and overall, the correlation of the two (as phi = net / dollars) and how often their signs agree.
-Offline: no keys, no requests; recordings are raw provider data, kept local (never committed)."""
+(The view's net is this BVC at bvc.NET_SIZE: a constant factor changes neither figure.)
+Offline: no keys, no requests; recordings are raw provider data, kept local (never committed). On whole sessions of
+SIP trades and quotes, with the size of the net too: python -m moneyflow.usmarket tape."""
 from __future__ import annotations
 
 import argparse

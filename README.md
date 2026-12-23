@@ -435,7 +435,7 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   own figures (its name, net dollars and σ, dollars traded). Size: dollars traded in the window. Colour:
   **flow z**, how unusual the window's net buying pressure is against the same clock window of the previous
   sessions (green in, red out, grey within ±0.5σ), the glow the stronger the more unusual; a stock has no z
-  of its own, so its colour is the side of its net buying pressure (|φ| 2% or more) and its label says its
+  of its own, so its colour is the side of its net buying pressure (|φ| 0.4% or more) and its label says its
   net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each);
   each circle keeps its place while the level shows (a newcomer takes the place of one that left). Click to
   drill down (a level with a single group is skipped); the breadcrumb, Back or Escape goes up. Beside it, the
@@ -444,9 +444,34 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   return (weighted and equal), its z, advancers and decliners, and the stocks that carry the net.
 - **Net buying pressure is an estimate.** Every trade has a buyer and a seller: nothing here is cash
   entering or leaving. Each stock's 5-minute buckets are split by bulk-volume classification: net =
-  dollars × (2Φ(r/σ5) − 1), r the bucket's return against the last close of the same session within 30
-  minutes (an overnight gap is never booked as flow), σ5 the stock's typical 5-minute move; the
-  closing-auction bucket (16:00-16:05) counts as traded, not as pressure.
+  0.2 × dollars × (2Φ(r/σ5) − 1), r the bucket's return against the last close of the same session within 30
+  minutes (an overnight gap is never booked as flow), σ5 the stock's usual 5-minute move (its daily σ over √78,
+  by a time-of-day profile), the 0.2 measured (next point); the closing-auction bucket (16:00-16:05) counts as
+  traded, not as pressure. φ is the net as a share of the dollars traded.
+- **How good the estimate is.** It was set against the tape: 199 whole sessions of single stocks (19 dates,
+  23 Nov to 22 Dec 2026, 16.9 million trades), each trade signed by the quote it met (above the midpoint
+  bought, below it sold: itself an estimate, right for most trades). An error is the typical distance from the
+  trades' net, in % of the dollars traded; "without" is the classification alone, without the 0.2; the ranges
+  resample whole sessions:
+
+  | Over | Correlation | Same direction | The trades' net per $1 without (95%) | Error without | Error now | Error of a plain zero |
+  |---|---|---|---|---|---|---|
+  | 5 minutes | 0.38 | 66% | $0.23 (0.22 to 0.25) | 41.9% | 25.3% | 27.2% |
+  | an hour | 0.30 | 62% | $0.22 (0.18 to 0.25) | 18.0% | 11.9% | 12.5% |
+  | a session | 0.18 | 56% | $0.12 (0.05 to 0.22) | 10.9% | 6.7% | 6.8% |
+
+  So the classification alone overstates: a plain zero would have been nearer the trades' net. The 0.2 is the size
+  nearest to them over each span: $1 shown is about $1 of their net on average over minutes to an hour, and about
+  60 cents over a whole session. Even so a single figure is only a little nearer than zero: **the net dollars
+  are a weak estimate**. They say where prices moved on volume, not who traded. A stock's direction is right about
+  two times in three over minutes to an hour, and little better than chance over a whole session. Sums of stocks
+  agree better over 5 minutes (a correlation of 0.47 for about 10 of them, 0.57 for about 34 in a first sample);
+  over an hour or a session this sample does not settle it.
+  Eight other formulas from the same bars (the close's place in the range, one-minute moves and others), all nine
+  fitted together, and a σ learned per stock and time of day did hardly better: a correlation of 0.36 at most over
+  5 minutes, against 0.33 on the same windows; six other ways to add up an hour or a session (the move itself among
+  them) did no better. Dollars traded, returns, rvol and breadth are not estimates of this kind.
+  `python -m moneyflow.usmarket tape` measures it again on other stocks and sessions, and adds to its own sample.
 - **Windows.** TODAY follows the US trade date: REG (09:30 to the close, the auction included), EXT
   (pre- and post-market) or ALL (04:00-20:00). Outside its hours a window shows its last session, marked
   final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
@@ -602,14 +627,14 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   close), about 80 s at 40 a minute, and its day file 3.5 MB. History fills behind today's data: rvol after
   about 4 minutes, z after about 12, all 22 sessions in about 30 minutes on a first run (a session a day
   after that). Before the open the view was ready in 100 s: today's pre-market (2 requests) and the last
-  session (54). Tue 1 Dec: $680B traded by the 1,500 (net +$9.95B, φ +0.015, rvol 0.93; 859 up, 635
+  session (54). Tue 1 Dec: $680B traded by the 1,500 (net +$2.0B, φ +0.3%, rvol 0.93; 859 up, 635
   down); the closing-auction bucket held 17-20% of a session's dollars (37% on 30 Nov, a month-end index
   rebalance) and the last hour 36-39%, which is why the auction counts as traded, not as pressure.
 - **1W and 1M, measured live** (Wed 2 Dec 2026, 10:40 New York; 22 sessions of history and a year of daily bars
   from scratch: 768 requests in 19 minutes at 40 a minute, the confirmed lane running between them): 1W (4
-  sessions, Thanksgiving's Friday to today) $2.0 trillion traded by the 1,500, net +$27B (flow z +0.68), rvol
+  sessions, Thanksgiving's Friday to today) $2.0 trillion traded by the 1,500, net +$5.4B (flow z +0.68), rvol
   0.82 against the 5 blocks of 4 sessions before it, return +6.9% (z +1.1); 1M (21 sessions) $14.3 trillion,
-  net −$123B (flow z −0.99), rvol 1.12 from the daily bars, return −3.5% (z −0.49). History's daily index
+  net −$25B (flow z −0.99), rvol 1.12 from the daily bars, return −3.5% (z −0.49). History's daily index
   returns matched the daily bars' within 0.1-0.6 points a session, through a month of moves from −6.7% to
   +7.2% a day.
 
@@ -991,8 +1016,9 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 
 `fields=core` (the main figures of each row) or `fields=net_usd,flow_z,...` trims the rows; `format=csv` gives
 the rows (snapshot, a group's stocks, movers) as CSV. Each session the history holds is also appended once to
-`data/cache/us/exports/groups_daily.csv` (its manifest `moneyflow.us.export/1` beside it): group-level derived
-figures only. From Python, `MoneyFlowClient(...).us` (standard library; `stream()` needs aiohttp):
+`data/cache/us/exports/groups_daily.csv` (its manifest `moneyflow.us.export/1` beside it names the sessions and
+the size of their nets): group-level derived figures only. From Python, `MoneyFlowClient(...).us` (standard
+library; `stream()` needs aiohttp):
 `snapshot`, `group`, `stocks`, `stock`, `movers`, `history`, `export`, `poll` (ETag: `(changed, data)`) and
 `stream` (the WebSocket, reconnecting by itself); `examples/us_client.py` reads it over REST, `--stream` and
 `--files`.
@@ -1589,6 +1615,10 @@ python -m pytest              # unit, API, reconnect and offline-replay tests (n
   - `tools/us_validate_flow.py <recording>`: the view's BVC against the tick rule, bucket by bucket, on the IEX
     trades of a recording made with `tools/record.py` (the map's ETFs): the two nets' correlation and how
     often their signs agree. Offline.
+  - `python -m moneyflow.usmarket tape [--stocks 24]`: the US view's net buying pressure against the trades
+    themselves (section 3.10), on a sample of its own history: whole sessions of single stocks, each trade signed by
+    the quote it met. Read-only, REST only, 60 requests a minute at most (about 20 a stock and session); it keeps
+    sums only, in `data/cache/us/tape.jsonl`.
   - `python -m moneyflow.usmarket probe`: checks once what the Alpaca keys' plan gives the US stocks
     view (`[us_market]`, section 3.10) and saves it to
     `data/cache/us/capabilities.json`. It is read-only and REST only (never a websocket: the key allows
@@ -2782,6 +2812,24 @@ other programs, on the real data (1,502 stocks, 23 sessions):
 - As CSV, a level with no groups below its parent gives its stocks (the file was empty).
 - **Tests: 559 pass** (and 1 skipped on a clean copy).
 
+**The US stocks view: its net against the tape (23 Dec 2026).** The open item "learn each stock's σ5" was tried
+against the trades themselves first, on 1,290 stock-windows of 5 minutes:
+
+- A learned σ5 (each stock's own level and the market's time-of-day profile, right out of sample) agreed no better
+  with the signed trades (correlation 0.34 against 0.33): not built. Eight other formulas from 5-minute and 1-minute
+  bars gave 0.35 at most one by one, and 0.36 all fitted together (out of sample): not built either.
+- What was wrong was the size (section 3.10's table): the view's net dollars were further from the trades' net than
+  a plain zero. They are 0.2 of what they were, so the net dollars in the notes above are five times today's; φ is
+  shown in percent. Colours, flow z, arrows and every ratio to usual are unchanged: they compare the net with its
+  own past. The day files say which size their nets were measured with, and older ones are read at today's (nothing
+  is fetched again); the export's older rows are converted once.
+- How a trade is signed mattered as much as the formula: by the quote at the trade's own time, buys that lifted the
+  ask read as sells (an exchange stamps the new quote first). An exchange's trades are at the bid or the ask most
+  often 0.05 ms before their time (58%, 54% at the time itself), off-exchange ones around 1 ms.
+- `python -m moneyflow.usmarket tape` measures it again (section 10's tools).
+- Dollars just under a unit are rounded into it ($1.0M, not $1000K), on both pages.
+- **Tests: 567 pass** (and 1 skipped on a clean copy).
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -2892,8 +2940,9 @@ US stocks view: `moneyflow/usmarket/` (its own package: `bvc.py` buckets and buy
 the classification tree, `book.py` a trade date's buckets, `reads.py` and `tables.py` a window's figures
 and their baselines, `sessions.py` its windows on the shared calendar, `taxonomy.py`, `universe.py`,
 `store.py` its files, `budget.py`, `sources/` its own Alpaca client and the reference data, `service.py`,
-`connector.py`, `host.py`, `api.py`, `probe.py`; then `daily.py` a year of daily bars, `rotation.py` the
-arrows, `labels.py` Finnhub's labels and caps, `etf.py` the sector funds, `sec.py` the SEC option,
+`connector.py`, `host.py`, `api.py`, `probe.py`, `tape.py` the net against signed trades; then `daily.py` a year
+of daily bars, `rotation.py` the arrows, `labels.py` Finnhub's labels and caps, `etf.py` the sector funds,
+`sec.py` the SEC option,
 `standalone.py` the view on its own), `moneyflow/schema/us.schema.json`, `moneyflow/static/us.js` and `us.css`
 (loaded on the tab's first visit), `moneyflow/static/us.html` (the standalone page), `examples/us_client.py`,
 `tools/us_validate_flow.py`.

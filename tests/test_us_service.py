@@ -10,7 +10,7 @@ import pytest
 
 from conftest import ny_ts
 from moneyflow import config as cfgmod
-from moneyflow.usmarket import service as svcmod, taxonomy as tx
+from moneyflow.usmarket import bvc, service as svcmod, store, taxonomy as tx
 from moneyflow.usmarket.budget import Budget
 
 import us_fake
@@ -677,7 +677,45 @@ def test_fields_csv_history_and_export(tmp_path, keys, small):
             r.close()
     asyncio.run(go())
     man = json.loads((svc.base / "exports" / "manifest.json").read_text())
-    assert man["schema"] == "moneyflow.us.export/1" and day in man["sessions"]
+    assert man["schema"] == "moneyflow.us.export/1" and day in man["sessions"] and man["net_size"] == bvc.NET_SIZE
+
+
+def test_the_exports_older_nets_are_converted_once(tmp_path, monkeypatch):
+    """A file whose nets have another size (its manifest names none: 1) is written again at today's, once, whether or
+    not a run stops on the way."""
+    from moneyflow.usmarket import service as S
+    monkeypatch.setattr(bvc, "NET_SIZE", 0.2)
+    f, m = tmp_path / "groups_daily.csv", tmp_path / "manifest.json"
+    head = ",".join(S.EXPORT_COLUMNS)
+    old = [head, '2026-12-01,us:mkt,US market,market,,1500,1000.0,100.0,0.1,2.3', "2026-12-01,us:igp:1,'=A,industry_group,us:mkt,3,0.0,0.0,,",
+           '2026-12-01,us:igp:2,"B, C",industry_group,us:mkt,3,50.0,-1.5,-0.03,0.1', "a line someone typed"]
+    new = [head, '2026-12-01,us:mkt,US market,market,,1500,1000.0,20.0,0.02,2.3', "2026-12-01,us:igp:1,'=A,industry_group,us:mkt,3,0.0,0.0,,",
+           '2026-12-01,us:igp:2,"B, C",industry_group,us:mkt,3,50.0,-0.3,-0.006,0.1', "a line someone typed"]
+    read = lambda: f.read_text(encoding="utf-8").splitlines()
+
+    def start():
+        f.write_text("\n".join(old) + "\n", encoding="utf-8")
+        store.write_json(m, {"sessions": ["2026-12-01"]})
+        return store.read_json(m)
+    man = start()
+    S.UsMarketService._export_size(tmp_path, man)
+    assert read() == new and store.read_json(m) == {"sessions": ["2026-12-01"], "net_size": 0.2}
+    S.UsMarketService._export_size(tmp_path, store.read_json(m))
+    assert read() == new and sorted(x.name for x in tmp_path.iterdir()) == ["groups_daily.csv", "manifest.json"]
+    # stopped before the manifest says so (the file is still the old one), or between it and the swap
+    real, real_json = store.swap_in, store.write_json
+
+    def refuse(*a):
+        raise PermissionError(13, "in use")
+    for name, back in (("write_json", real_json), ("swap_in", real)):
+        man = start()
+        monkeypatch.setattr(store, name, refuse)
+        with pytest.raises(OSError):
+            S.UsMarketService._export_size(tmp_path, man)
+        monkeypatch.setattr(store, name, back)
+        assert read() == old
+        S.UsMarketService._export_size(tmp_path, store.read_json(m))
+        assert read() == new and not (tmp_path / "groups_daily.csv.new").exists()
 
 
 def test_the_us_websocket(tmp_path, keys, small, monkeypatch):

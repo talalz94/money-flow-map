@@ -7,9 +7,12 @@ typical 5-minute move, and the bulk-volume classification (BVC) of each bucket's
 - A bucket's return is against the last close in the same session segment within the previous 30 minutes; the
   first bucket of a segment, or one after 30 minutes or more without a print, measures its own open to its close:
   an overnight gap is never booked as flow.
-- net = $ x erf(clip(r / sigma5, +-8) / sqrt 2) = $ x (2 Phi(r / sigma5) - 1): an unchanged price gives 0. The
-  closing-auction bucket ([16:00, 16:05), or [13:00, 13:05) on an early close) has net 0: its dollars count as
-  traded (reported as auction dollars), not as pressure.
+- net = NET_SIZE x $ x erf(clip(r / sigma5, +-8) / sqrt 2) = NET_SIZE x $ x (2 Phi(r / sigma5) - 1): an unchanged
+  price gives 0. For each $1 of net the classification alone gives, the trades themselves (each signed against the
+  quote it met) net about 20 cents on average over 5 minutes to an hour, less over a session: NET_SIZE, the size
+  nearest to them over each of these (python -m moneyflow.usmarket tape measures it). The closing-auction bucket
+  ([16:00, 16:05), or [13:00, 13:05) on an early close) has net 0: its dollars count as traded (reported as auction
+  dollars), not as pressure.
 - The bucket in progress scales sigma5 by sqrt(elapsed / 300 s).
 Net buying pressure is an estimate: every trade has a buyer and a seller."""
 from __future__ import annotations
@@ -24,6 +27,7 @@ DAY_BUCKETS = 192                       # 04:00-20:00
 REG_OPEN_K = 66                         # 09:30
 SEGMENT_GAP_S = 30 * 60                 # a return across 30 minutes without a print: measured within the bucket
 CLIP = 8.0
+NET_SIZE = 0.2                          # (above; the day files and the export say which size theirs were measured with)
 SQRT2 = math.sqrt(2.0)
 PRE, REG, POST = "pre", "regular", "post"
 
@@ -78,11 +82,11 @@ def bucket_return(o: float, c: float, prev_c: float | None, prev_k: int | None, 
 
 
 def net_flow(dollars: float, r: float, sigma5: float, auction: bool = False) -> float:
-    """BVC: the bucket's dollars x (2 Phi(r / sigma5) - 1). 0 for the closing auction, no dollars or no sigma."""
+    """NET_SIZE x the bucket's dollars x (2 Phi(r / sigma5) - 1). 0 for the closing auction, no dollars or no sigma."""
     if auction or dollars <= 0 or not sigma5 or sigma5 <= 0 or r != r:
         return 0.0
     x = max(-CLIP, min(CLIP, r / sigma5))
-    return dollars * math.erf(x / SQRT2)
+    return NET_SIZE * dollars * math.erf(x / SQRT2)
 
 
 def sigma5(s_stock: float, u_slot: float, price: float, partial: float = 1.0) -> float:

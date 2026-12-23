@@ -62,7 +62,7 @@
       "up_volume_pct": {"$ref": "#/$defs/num"}, "pct_net_pos": {"$ref": "#/$defs/num"}}},
     "totals": {"type": "object", "properties": {
       "gross_usd": {"type": "number", "description": "dollars traded in the window"},
-      "net_usd": {"type": "number", "description": "estimated net buying pressure (BVC on 5-minute buckets)"},
+      "net_usd": {"type": "number", "description": "estimated net buying pressure (BVC on 5-minute buckets: a weak estimate of the signed trades' net, at its size)"},
       "phi": {"$ref": "#/$defs/num", "description": "net / dollars, in [-1, 1]"},
       "flow_z": {"$ref": "#/$defs/num"}, "rvol": {"$ref": "#/$defs/num"}, "ret_pct": {"$ref": "#/$defs/num"}, "z": {"$ref": "#/$defs/num"},
       "breadth": {"$ref": "#/$defs/breadth"}, "est_share": {"$ref": "#/$defs/num"}, "members": {"type": "integer"}, "traded": {"type": "integer"},

@@ -254,11 +254,11 @@
     g.fillText(fit(g, `${fmtUsd(pg.gross_usd).replace("+", "")} traded`, cr * 1.7), L.cx, L.cy + fs * 2);
   }
   function node(g, L, nd, hot, sel) {                      // a sphere, its name, then its flow z and return
-    // a stock (and "others") has no flow z: its colour is its net buying pressure's side (|φ| 2% or more), no glow,
+    // a stock (and "others") has no flow z: its colour is its net buying pressure's side (|φ| 0.4% or more), no glow,
     // and its net $ is said where a group says its σ
     const r = nd.r, Rn = nd.R * (hot ? 1.08 : 1), C = D.COL, plain = !!(r.symbol || r.others);
     const phi = r.phi ?? (r.gross_usd ? (r.net_usd || 0) / r.gross_usd : null);
-    const col = plain ? D.color(phi == null ? null : 0, phi == null ? null : phi >= 0.02 ? "inflow" : phi <= -0.02 ? "outflow" : "neutral")
+    const col = plain ? D.color(phi == null ? null : 0, phi == null ? null : phi >= 0.004 ? "inflow" : phi <= -0.004 ? "outflow" : "neutral")
       : D.color(r.flow_z, r.direction);
     D.sphere(g, nd, Rn, { col, z: plain ? null : r.flow_z, dashed: (r.est_share || 0) > 0.5, short: shortName(r) });
     if (sel) { g.strokeStyle = C.text; g.lineWidth = 2; g.beginPath(); g.arc(nd.x, nd.y, Rn + 5, 0, Math.PI * 2); g.stroke(); }
@@ -327,7 +327,7 @@
         `<div class="row"><span>Above 50- / 200-day average</span><span>${pg.breadth_daily.above_50dma_pct == null ? "—" : pg.breadth_daily.above_50dma_pct.toFixed(0) + "%"} / ${pg.breadth_daily.above_200dma_pct == null ? "—" : pg.breadth_daily.above_200dma_pct.toFixed(0) + "%"}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
       edgesHtml(d, rows) + taxHtml(d) +
-      `<div class="note muted">Circle size: dollars traded (the 15 largest; the rest in one "others" circle, each in the table). Colour: flow z, how unusual the window's net buying pressure is (green in, red out; grey within ±0.5σ), the glow the stronger the more unusual; a stock's, the side of its net buying pressure. Arrows: rotation from red (the source) to green (the destination). ≈ estimated; a dashed ring: mostly estimated.</div>`;
+      `<div class="note muted">Circle size: dollars traded (the 15 largest; the rest in one "others" circle, each in the table). Colour: flow z, how unusual the window's net buying pressure is (green in, red out; grey within ±0.5σ), the glow the stronger the more unusual; a stock's, the side of its net buying pressure. Arrows: rotation from red (the source) to green (the destination). Net buying pressure is estimated from prices and volume, not a count of who bought: set against signed trades, it has one stock's direction right about 2 times in 3 within an hour, little better than chance over a whole day. ≈ estimated; a dashed ring: mostly estimated.</div>`;
     const stock = !!d.stocks;
     const head = stock ? ["Stock", "Net $ (est.)", "Dollars", "φ", "Return", "z", "rvol"] : ["Group", "Net $ (est.)", "Flow z", "Dollars", "rvol", "Δ share", "Return", "z", "A / D", "Top (share of net)"];
     const keyOf = { "Net $ (est.)": "net", "Flow z": "flow_z", "Dollars": "gross", "rvol": "rvol", "z": "z" };
@@ -337,7 +337,7 @@
     $("usTable").innerHTML = `<thead><tr>${head.map((h) => `<th${keyOf[h] ? ` data-sort="${keyOf[h]}" class="sortable"` : ""}>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
       sorted.map((r) => stock
         ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.symbol)}${r.approx ? ` <span class="muted" title="${esc(placedBy(r))}">approx.</span>` : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
-          `<td>${r.phi == null ? "—" : r.phi.toFixed(3)}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
+          `<td>${r.phi == null ? "—" : fmtPct(r.phi * 100)}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
         : `<tr data-id="${esc(r.id)}" class="drill"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.name)}${r.thin ? ' <span class="muted">thin</span>' : ""}${r.dominance && r.dominance.dominated ? ` <span class="muted">◐ ${esc((r.top[0] || {}).symbol || "")}</span>` : ""}</td>` +
           `<td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
           `<td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td>${r.delta_share == null ? "—" : fmtPct(r.delta_share * 100, 1)}</td>` +
@@ -527,7 +527,7 @@
   function tipHtml(r) {
     const d = S.data || {};
     return `<b>${esc(r.symbol || r.name)}</b>${r.symbol ? ` <span class="muted">${esc(r.name || "")}</span>` : ` <span class="muted">${r.traded}/${r.members} traded</span>`}` +
-      `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)} · φ ${r.phi == null ? "—" : r.phi.toFixed(3)}</span></div>` +
+      `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)} · φ ${r.phi == null ? "—" : fmtPct(r.phi * 100)}</span></div>` +
       `<div class="row"><span>Flow z</span><span>${fmtZ(r.flow_z)}${r.flow_sigma_method ? ` <span class="muted">(${esc(r.flow_sigma_method)})</span>` : ""}</span></div>` +
       `<div class="row"><span>Dollars traded</span><span>${fmtUsd(r.gross_usd).replace("+", "")}${r.rvol != null ? ` · ${r.rvol.toFixed(2)}× usual` : ""}${r.share != null ? ` · ${(r.share * 100).toFixed(1)}% of the market` : ""}</span></div>` +
       `<div class="row"><span>Return</span><span class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}${r.ret_ew_pct != null ? ` (equal weight ${fmtPct(r.ret_ew_pct)})` : ""} · ${fmtZ(r.z)}</span></div>` +

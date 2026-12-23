@@ -1,6 +1,7 @@
-"""python -m moneyflow.usmarket probe|serve [--config FILE]: the US view's tools.
+"""python -m moneyflow.usmarket probe|tape|serve [--config FILE]: the US view's tools.
 
   probe   check once what the Alpaca keys' plan gives the view (read-only, REST only; capabilities.json)
+  tape    its net buying pressure against the trades themselves, on a sample (read-only, REST only; tape.jsonl)
   serve   the view on its own, in its own process (--port 8766): an option, never started by the map"""
 from __future__ import annotations
 
@@ -19,6 +20,10 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("probe", help="check once what the Alpaca keys' plan gives the US view (read-only, REST only)")
     pr.add_argument("--config", action="append", dest="config_sub", help="(as --config, after the command)")
+    tp = sub.add_parser("tape", help="the view's net buying pressure against signed trades, on a sample of its history")
+    tp.add_argument("--config", action="append", dest="config_sub", help="(as --config, after the command)")
+    tp.add_argument("--stocks", type=int, default=24, help="how many sessions of single stocks to add (default 24, "
+                    "about 20 minutes; 0: the comparison over those already in)")
     sv = sub.add_parser("serve", help="the US view on its own: its own process, port and page (/us.html)")
     sv.add_argument("--config", action="append", dest="config_sub", help="(as --config, after the command)")
     sv.add_argument("--host", default="127.0.0.1", help="the address to listen on (default 127.0.0.1)")
@@ -41,7 +46,7 @@ def main(argv=None) -> int:
     clock.set_us_23x5_first_trade_date(cfgmod.us_23x5_first_trade_date(cfg))
     keys = load_keys(cfg)
     if not keys.has("ALPACA_KEY_ID", "ALPACA_SECRET"):
-        print("the probe needs the Alpaca keys (ALPACA_KEY_ID and ALPACA_SECRET in the configured .env files)",
+        print(f"{args.cmd} needs the Alpaca keys (ALPACA_KEY_ID and ALPACA_SECRET in the configured .env files)",
               file=sys.stderr)
         return 2
     if args.cmd == "serve":
@@ -66,6 +71,19 @@ def main(argv=None) -> int:
             return 1
         return 0
     out = cfgmod.data_dir(cfg) / "cache" / "us"
+    if args.cmd == "tape":
+        import aiohttp
+        from . import tape
+        from .sources.alpaca import AlpacaError
+        print("US view against the tape: a sample of trades and quotes (read-only; no key is printed)")
+        try:
+            asyncio.run(tape.run(keys, out, max(0, args.stocks)))
+        except KeyboardInterrupt:
+            print("stopped: the ones so far are kept")
+        except (AlpacaError, aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+            print(f"stopped: {str(e) or type(e).__name__} (the ones so far are kept)", file=sys.stderr)
+            return 1
+        return 0
     print("US view probe: the Alpaca plan's REST data (read-only; no key is printed)")
     asyncio.run(probe.run(cfg, keys, out_dir=out))
     print(f"saved {out / 'capabilities.json'}")

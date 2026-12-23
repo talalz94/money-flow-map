@@ -14,7 +14,7 @@ NODE = shutil.which("node")
 
 
 def run_node(script: str) -> dict:
-    out = subprocess.run([NODE, "-e", script, str(STATIC / "flowdraw.js")], capture_output=True, text=True, timeout=120)
+    out = subprocess.run([NODE, "-e", script, str(STATIC / "flowdraw.js")], capture_output=True, encoding="utf-8", timeout=120)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -27,6 +27,15 @@ def test_both_pages_load_the_shared_drawing_first():
     assert "window.MFDraw" in us and "window.MFDraw" in app and "squarify" not in us     # (the treemap is gone)
     # the map's bows from its own four fields: a cx or cy in its layout must not move them
     assert "D.curve(a, b, k, S.layout)" not in app and "{ W: L.W, H: L.H, R: L.R, narrow: L.narrow }" in app
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_dollars_take_the_next_unit_when_they_round_up_to_it():
+    """$999,960 is $1.0M, not $1000K; both pages' own copy of it."""
+    for page in ("app.js", "us.html"):
+        fn = re.search(r"const fmtUsd = .*?\n.*?; \};", (STATIC / page).read_text(encoding="utf-8")).group(0)
+        got = run_node(fn + "console.log(JSON.stringify([999499, -999960, 1e6, 999949999, 999960000, -2.5e9, 0, null].map(fmtUsd)))")
+        assert got == ["+$999K", "−$1.0M", "+$1.0M", "+$999.9M", "+$1.00B", "−$2.50B", "+$0K", "—"]
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")

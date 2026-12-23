@@ -8,7 +8,7 @@ import pytest
 
 from conftest import ny_ts
 from moneyflow import clock
-from moneyflow.usmarket import night, sessions, store, tree as T
+from moneyflow.usmarket import bvc, night, sessions, store, tree as T
 
 import us_fake
 from test_us_service import US_SCHEMA, make_service, run_until_ready, small  # noqa: F401 (small: a fixture)
@@ -51,10 +51,10 @@ def test_a_nights_book_runs_over_midnight():
     assert at(22, 20, 59) is None and at(23, 4, 0) is None
     bk.apply(0, 35, 100.0, 100.0, 1e6, "sip", 0.002)
     bk.apply(0, 36, 101.0, 101.0, 1e6, "sip", 0.002)                     # opened 1% up, then flat: bought
-    assert bk.net[36][0] > 0.99e6
+    assert bk.net[36][0] > 0.99e6 * bvc.NET_SIZE
     bk.apply(0, 65, 101.0, 101.0, 1e6, "sip", 0.002)
     bk.apply(0, 66, 102.0, 102.0, 1e6, "sip", 0.002)
-    assert bk.net[66][0] > 0.99e6 and bk.window(0, 84, 0)["gross"] == pytest.approx(4e6)
+    assert bk.net[66][0] > 0.99e6 * bvc.NET_SIZE and bk.window(0, 84, 0)["gross"] == pytest.approx(4e6)
     assert bk.regroup(tr).window(0, 84, 0)["net"] == pytest.approx(bk.window(0, 84, 0)["net"])
     assert isinstance(bk.regroup(tr), night.NightBook)
 

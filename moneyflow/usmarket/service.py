@@ -1749,12 +1749,14 @@ class UsMarketService:
 
     def _export_new(self, aggs: list, tree) -> None:
         """data/cache/us/exports/groups_daily.csv: each session's group summary appended once (its manifest:
-        moneyflow.us.export/1, the sessions in it). Group-level derived figures only."""
+        moneyflow.us.export/1, the sessions in it, the size of their nets). Group-level derived figures only."""
         import csv
         d = self.base / "exports"
         d.mkdir(parents=True, exist_ok=True)
         man = store.read_json(d / "manifest.json") or {"schema": EXPORT_SCHEMA, "file": "groups_daily.csv",
-                                                       "columns": list(EXPORT_COLUMNS), "sessions": []}
+                                                       "columns": list(EXPORT_COLUMNS), "net_size": bvc.NET_SIZE,
+                                                       "sessions": []}
+        self._export_size(d, man)
         have = set(man.get("sessions") or [])
         new = [a for a in aggs if a.date.isoformat() not in have and a.stock_prev and
                any(v == v for v in a.stock_prev.values())]
@@ -1772,6 +1774,33 @@ class UsMarketService:
                 have.add(a.date.isoformat())
         man["sessions"] = sorted(have)
         store.write_json(d / "manifest.json", man)
+
+    @staticmethod
+    def _export_size(d: Path, man: dict) -> None:
+        """The export's nets at today's size (bvc.NET_SIZE; a manifest that names none: 1): a file of another size is
+        written again, once. The manifest names the new size before that file is swapped in: a run stopped between
+        the two swaps it in the next time, and never converts it twice."""
+        import csv
+        f, new = d / "groups_daily.csv", d / "groups_daily.csv.new"
+        size = man.get("net_size", 1.0)
+        if size != bvc.NET_SIZE:
+            if f.exists():
+                with open(f, newline="", encoding="utf-8") as src, open(new, "w", newline="", encoding="utf-8") as out:
+                    rows, w = csv.reader(src), csv.writer(out)
+                    head = next(rows, [])
+                    w.writerow(head)
+                    at = [(head.index(k), digits) for k, digits in (("net_usd", 2), ("phi", 6)) if k in head]
+                    for row in rows:
+                        for i, digits in at:
+                            try:
+                                row[i] = round(float(row[i]) * bvc.NET_SIZE / size, digits)
+                            except (IndexError, ValueError):
+                                continue                 # (no figure there: as it is)
+                        w.writerow(row)
+            man["net_size"] = bvc.NET_SIZE
+            store.write_json(d / "manifest.json", man)
+        if new.exists():
+            store.swap_in(new, f)
 
     def export(self, date: str) -> list[dict]:
         """A session's group summary (one the history holds): the export's rows."""
@@ -2323,7 +2352,8 @@ class UsMarketService:
                    and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
                "edges": edge_list, "no_edge": no_edge, "edges_basis": basis,
                ("stocks" if level == "stock" else "groups"): rows, "rows_total": total, "truncated": len(rows) < total,
-               "method": {"flow": "BVC on 5-min buckets: net = $·(2Φ(r/σ5)−1); closing-auction bucket net = 0",
+               "method": {"flow": f"BVC on 5-min buckets: net = {bvc.NET_SIZE:g}·$·(2Φ(r/σ5)−1), a weak estimate "
+                                  "of the signed trades' net, at its size; closing-auction bucket net = 0",
                           "live": "IEX 1-min bars ÷ each stock's learned IEX share; the newest 16-21 min only"},
                "notices": self.notices()}
         self._frames[key] = out

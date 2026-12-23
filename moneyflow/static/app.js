@@ -48,7 +48,7 @@
   const fmtAge = (s) => s == null ? "—" : s < 1 ? (s * 1000).toFixed(0) + "ms" : s < 90 ? s.toFixed(s < 10 ? 1 : 0) + "s" :
     s < 5400 ? Math.round(s / 60) + "m" : s < 172800 ? (s / 3600).toFixed(1) + "h" : Math.round(s / 86400) + "d";
   const fmtUsd = (v) => { if (v == null) return "—"; const a = Math.abs(v), s = v < 0 ? "−" : "+";
-    return a >= 1e9 ? s + "$" + (a / 1e9).toFixed(2) + "B" : a >= 1e6 ? s + "$" + (a / 1e6).toFixed(1) + "M" : s + "$" + (a / 1e3).toFixed(0) + "K"; };
+    return a >= 999.95e6 ? s + "$" + (a / 1e9).toFixed(2) + "B" : a >= 999.5e3 ? s + "$" + (a / 1e6).toFixed(1) + "M" : s + "$" + (a / 1e3).toFixed(0) + "K"; };
   const fmtPx = (v) => v == null ? "—" : v >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 2 }) :
     v >= 10 ? v.toFixed(2) : v.toFixed(4);
   const nowServer = () => Date.now() / 1000 + S.serverOffset;

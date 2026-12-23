@@ -3,9 +3,10 @@ close, dollars traded and net buying pressure (float32, bucket-major), and small
 taxonomy, the probe's capabilities). Nothing here is committed: it is provider data and GICS assignments.
 
 A day file: a 4-byte header length, a JSON header (version, trade date, symbols, fields, buckets, CRC32 of the
-body), then the body. Written to a temp file of this process and swapped in (retried: Windows refuses a
-replace while another handle holds the file); a file whose CRC or version does not check out is renamed
-`.bad` and fetched again. Writes run off the event loop (the caller's thread)."""
+body, and the size its nets were measured with: bvc.NET_SIZE), then the body. Written to a temp file of this
+process and swapped in (retried: Windows refuses a replace while another handle holds the file); a file whose CRC
+or version does not check out is renamed `.bad` and fetched again. Writes run off the event loop (the caller's
+thread)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -16,6 +17,8 @@ import time
 import zlib
 from array import array
 from pathlib import Path
+
+from . import bvc
 
 VERSION = 1
 FIELDS = ("close", "gross", "net")
@@ -39,7 +42,7 @@ def us_dir(data_dir: Path) -> Path:
     return d
 
 
-def _replace(tmp: Path, path: Path, tries: int = 8) -> None:
+def swap_in(tmp: Path, path: Path, tries: int = 8) -> None:
     for n in range(tries):
         try:
             os.replace(tmp, path)
@@ -53,7 +56,7 @@ def _replace(tmp: Path, path: Path, tries: int = 8) -> None:
 def write_json(path: Path, obj) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(obj, separators=(",", ":")), encoding="utf-8")
-    _replace(tmp, path)
+    swap_in(tmp, path)
 
 
 def read_json(path: Path, default=None):
@@ -81,7 +84,7 @@ def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[st
             a = r if (isinstance(r, array) and r.typecode == "f") else array("f", r)
             body += a.tobytes()
     meta = {"v": VERSION, "date": trade_date.isoformat(), "symbols": symbols, "fields": list(FIELDS),
-            "buckets": nk, "ext": bool(ext), "crc": zlib.crc32(bytes(body))}
+            "buckets": nk, "ext": bool(ext), "net_size": bvc.NET_SIZE, "crc": zlib.crc32(bytes(body))}
     if fetched_ts is not None:
         meta["fetched_ts"] = round(float(fetched_ts), 3)
     if fetched_by:
@@ -93,7 +96,7 @@ def write_day(base: Path, trade_date: dt.date, symbols: list[str], cols: dict[st
         fh.write(struct.pack("<I", len(head)))
         fh.write(head)
         fh.write(body)
-    _replace(tmp, path)
+    swap_in(tmp, path)
     return path
 
 
@@ -118,12 +121,13 @@ def write_table(path: Path, symbols: list[str], cols: dict[str, list], **meta) -
         fh.write(struct.pack("<I", len(head)))
         fh.write(head)
         fh.write(body)
-    _replace(tmp, path)
+    swap_in(tmp, path)
     return path
 
 
 def read_day(path: Path) -> tuple[dict, dict[str, list[array]]]:
-    """(header, {field: [array('f') per bucket]}). Raises Corrupt (the file is renamed .bad)."""
+    """(header, {field: [array('f') per bucket]}), the nets at today's size (bvc.NET_SIZE), whichever theirs was
+    (a file that names none: 1). Raises Corrupt (the file is renamed .bad)."""
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -142,6 +146,12 @@ def read_day(path: Path) -> tuple[dict, dict[str, list[array]]]:
                 pos += 4 * ns
                 rows.append(a)
             cols[f] = rows
+        scale = bvc.NET_SIZE / head.get("net_size", 1.0)
+        if scale != 1.0:
+            for a in cols.get("net") or ():
+                for i, x in enumerate(a):
+                    if x:
+                        a[i] = x * scale
         return head, cols
     except (OSError, ValueError, KeyError, struct.error, Corrupt) as e:
         try:
