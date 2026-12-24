@@ -8,11 +8,13 @@ fetched whole weekly (~40 requests at 1,500 stocks) and topped up with each new 
 
   rvol(g, k)    the last k completed sessions' dollars / the median of the earlier blocks of k (at least 6 of 11)
   returns(g)    the daily returns of the last year (sigma of a month: robust RMS x sqrt k)
+  closes()      the official closes, which the day files' sessions are read with (service._read_day)
   breadth_of(g) as of the last session it holds: members at a 52-week high and low (against the 251 sessions
                 before, 200 at least), and the share above their 50-day and 200-day average closes"""
 from __future__ import annotations
 
 import datetime as dt
+import zlib
 from array import array
 from pathlib import Path
 
@@ -69,6 +71,17 @@ def merge(old: tuple[dict, dict] | None, dates: list[str], cols: dict, symbols: 
     out = {"close": [array("f", [rows[d].get(s, (NAN, NAN))[0] for s in symbols]) for d in keep],
            "dollars": [array("f", [rows[d].get(s, (NAN, NAN))[1] for s in symbols]) for d in keep]}
     return keep, out
+
+
+def closes(base: Path, n: int = 40) -> tuple[dict[str, int], dict[str, tuple]]:
+    """The official closes of the last `n` sessions the daily bars hold: ({symbol: its column}, {date: (a checksum,
+    the closes)}); empty without the file."""
+    try:
+        head, cols = store.read_day(path(base))
+    except (OSError, store.Corrupt):
+        return {}, {}
+    rows = list(zip(head.get("dates") or [], cols["close"]))[-n:]
+    return {s: j for j, s in enumerate(head["symbols"])}, {d: (zlib.crc32(array("f", c).tobytes()), c) for d, c in rows}
 
 
 async def fetch(session, keys, symbols: list[str], start: float, end: float, gate=None, note=None):

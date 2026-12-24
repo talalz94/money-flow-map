@@ -1269,6 +1269,26 @@ def test_each_lane_reads_against_the_buckets_its_data_cover(tmp_path, keys, smal
             assert w["end"] == svcmod._iso(svcmod.bvc.bucket_start(svc.book.date, svc.confirmed_k))
 
 
+def test_an_hour_before_the_open_has_that_hours_return(tmp_path, keys, small):
+    """Found live: 1H under EXT (or ALL) before 09:30 read each return, and the advancers and decliners, from the
+    previous close: TODAY's figures under "the last hour"."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 8, 50))
+    svc.activate("live")
+    run_until_ready(svc)
+    for session in ("ext", "all"):
+        s = svc.snapshot("1h", "stock", "us:mkt", session, "confirmed")
+        bk, k0, k1 = svc.book, *(bvc.bucket_of(svcmod.dt.datetime.fromisoformat(s["window"][x].replace("Z", "+00:00")).timestamp(), svc.book.date) for x in ("start", "end"))
+        assert k1 - k0 == 12 and k0 > 12, session
+        day = {r["symbol"]: r["ret_pct"] for r in svc.snapshot("today", "stock", "us:mkt", session, "confirmed")["stocks"]}
+        other = 0
+        for r in s["stocks"]:
+            i = svc.symbols.index(r["symbol"])
+            p0, p1 = bk.price_at(i, k0 - 1), bk.price_at(i, k1 - 1)
+            assert p0 == p0 and r["ret_pct"] == pytest.approx((p1 / p0 - 1) * 100, abs=1e-6), (session, r["symbol"])
+            other += abs(r["ret_pct"] - day[r["symbol"]]) > 1e-3
+        assert other > len(s["stocks"]) / 2, session
+
+
 def test_the_regular_hour_starts_at_the_open_and_is_final_once_the_auction_is_in(tmp_path, keys, small):
     """Found in review: 1H under REG took in the pre-market's buckets from 09:30 to 10:25, and it was pinned 'final'
     from 16:05 though its last buckets, the closing auction's included, were not confirmed (23% more by 16:30)."""
@@ -1502,6 +1522,77 @@ def test_the_sessions_close_is_its_closing_cross(tmp_path, keys, small):
     assert cols["close"][ak][j] == pytest.approx(us_fake.price("S003", t16), rel=1e-6)          # (the bar's open)
     assert abs(cols["close"][ak][j] / us_fake.price("S003", t16 + 300) - 1) > 1e-4               # (not its close)
     assert svc.prev_close[svc.sym_index["S003"]] == pytest.approx(us_fake.price("S003", t16), rel=1e-6)
+
+
+def _p16(sym, day, x=1.0):
+    return us_fake.price(sym, ny_ts(2026, 12, day, 16, 0)) * x
+
+
+def test_a_past_sessions_close_is_the_official_one(tmp_path, keys, small):
+    """Found live: the closing bucket's first print is often a late ordinary trade, not the cross (one close in
+    twenty more than 0.1 points off). The daily bars, fetched each morning anyway, have the official closes: the
+    anchor, the last session, 1W and the export read them; the day files stay as they were fetched."""
+    import csv
+    import datetime as dt
+    from moneyflow.usmarket import store
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 6, 0))   # Tuesday, before the open
+    host.session.cross = {("S003", "2026-12-07"): 1.004, ("S003", "2026-12-04"): 0.997, ("S004", "2026-12-01"): 1.006,
+                          ("S005", "2026-12-07"): 1.2}
+    host.session._finnhub = lambda *a: us_fake._Resp(401, "{}")          # (no caps: the export's weights stay the page's)
+    svc.activate()
+    run_until_ready(svc)
+    ix = svc.sym_index
+    assert svc.prev_close[ix["S003"]] == pytest.approx(_p16("S003", 7, 1.004), rel=1e-6)
+    assert svc.prev_close[ix["S005"]] == pytest.approx(_p16("S005", 7), rel=1e-6)      # (20% away: not believed)
+    ret = lambda s, tf, ses="reg": svc.stock(s, tf, ses, "confirmed")["stock"]["ret_pct"] / 100 + 1    # noqa: E731
+    assert svc.snapshot("today", "sector", "us:mkt", "reg", "confirmed")["window"]["trade_date"] == "2026-12-07"
+    assert ret("S003", "today") == pytest.approx(_p16("S003", 7, 1.004) / _p16("S003", 4, 0.997), abs=1e-6)
+    ext = ret("S003", "today", "ext") * _p16("S003", 7, 1.004)            # (the pre-market so far, from that close)
+    assert ext == pytest.approx(svc.book.price_at(ix["S003"], svc.book.K - 1), rel=1e-6)
+    # 1W: today and the four sessions before it (2-7 December), from 1 December's close
+    assert svc.snapshot("1w", "sector", "us:mkt", "reg", "confirmed")["window"]["sessions"] == 4
+    assert ret("S004", "1w") == pytest.approx(_p16("S004", 7) / _p16("S004", 1, 1.006), abs=1e-6)
+    head, cols = store.read_day(store.day_path(svc.base, dt.date(2026, 12, 7)))
+    raw = cols["close"][svcmod.bvc.regular_close_k(dt.date(2026, 12, 7))][head["symbols"].index("S003")]
+    assert raw == pytest.approx(_p16("S003", 7), rel=1e-6)
+    with open(svc.base / "exports" / "groups_daily.csv", newline="", encoding="utf-8") as fh:
+        rows = {(r["date"], r["id"]): r for r in csv.DictReader(fh)}
+    agg = next(a for a in svc.tables.days if a.date == dt.date(2026, 12, 7))
+    for r in svc._day_rows(agg, svc.tree):                               # (what the page's tables have, to the digit)
+        assert rows[("2026-12-07", r["id"])]["ret_pct"] == ("" if r["ret_pct"] is None else str(r["ret_pct"]))
+
+
+def test_the_official_closes_reach_what_was_read_before_them(tmp_path, keys, small, monkeypatch):
+    """The daily bars fail at first: the view is ready on the day files' own closes, the last session's book is
+    loaded and nothing is exported unasked; once they are in, the anchor and that book have the official ones."""
+    real, fail = svcmod.DY.fetch, [True]
+
+    async def fetch(*a, **k):
+        if fail[0]:
+            raise OSError("no answer")
+        return await real(*a, **k)
+    monkeypatch.setattr(svcmod.DY, "fetch", fetch)
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 6, 0))
+    host.session.cross = {("S003", "2026-12-07"): 1.004}
+    svc.activate()
+    run_until_ready(svc)
+    i, ak = svc.sym_index["S003"], svc.past.auction_k
+    assert svc.prev_close[i] == pytest.approx(_p16("S003", 7), rel=1e-6) and svc.daily is None
+    assert svc.past.price_at(i, ak) == pytest.approx(_p16("S003", 7), rel=1e-6)
+    fail[0] = False
+    host.t += svc.RETRY_FIRST_S + 1
+    run_until_ready(svc)
+    assert svc.prev_close[i] == pytest.approx(_p16("S003", 7, 1.004), rel=1e-6) and svc.daily is not None
+    assert svc.past.price_at(i, ak) == pytest.approx(_p16("S003", 7, 1.004), rel=1e-6)
+    # a close of 3 December corrected later: the 4th, measured from it, is worked out again too
+    p = svcmod.DY.path(svc.base)
+    head, cols = svcmod.store.read_day(p)
+    cols["close"][head["dates"].index("2026-12-03")][head["symbols"].index("S003")] = _p16("S003", 3, 1.01)
+    svcmod.store.write_table(p, head["symbols"], cols, dates=head["dates"])
+    svc._tables_stale = True
+    run_until_ready(svc)
+    day4 = next(a for a in svc.tables.days if a.date.isoformat() == "2026-12-04")
+    assert day4.stock_prev["S003"] == pytest.approx(_p16("S003", 3, 1.01), rel=1e-6)
 
 
 def test_before_the_first_regular_bucket_a_regular_return_is_unchanged(tmp_path, keys, small):

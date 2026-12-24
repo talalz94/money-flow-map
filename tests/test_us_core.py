@@ -242,14 +242,22 @@ def test_baselines_rvol_flow_z_and_price_z():
 def test_a_regular_windows_return_is_from_the_previous_close_never_a_pre_market_print():
     """TODAY's REG return (and its z) is against the previous regular close, as the history tables' index is: a
     stock up 2% pre-market and flat since read +2%, not 0% (and a 1H window starts at its own first bucket)."""
-    from moneyflow.usmarket import reads
+    from moneyflow.usmarket import reads, rotation
     t, bk = _book(("10101010",))
     bk.apply(0, 30, 100.0, 102.0, 1e5, "sip", 0.002)                    # 06:30: up 2% pre-market
     bk.apply(0, 70, 102.0, 102.0, 1e6, "sip", 0.002)                    # 09:50: unchanged since
-    assert reads.stock_return(bk, 0, 66, 71, 100.0) == pytest.approx(0.02)
+    assert reads.stock_return(bk, 0, 66, 71, 100.0, reg=True) == pytest.approx(0.02)
     assert reads.stock_return(bk, 0, 0, 71, 100.0) == pytest.approx(0.02)
     assert reads.stock_return(bk, 0, 68, 71, 100.0) == pytest.approx(0.0)
-    assert reads.stock_return(bk, 0, 66, 71, float("nan")) is None
+    assert reads.stock_return(bk, 0, 66, 71, float("nan"), reg=True) is None
+    # 1H before the open (EXT, ALL): from its last price an hour ago, not yesterday's close (it read the whole
+    # pre-market's move); a stock's first trade of the day: still from the previous close
+    bk.apply(0, 40, 102.0, 103.02, 1e5, "sip", 0.002)                   # 07:20: 1% more
+    assert reads.stock_return(bk, 0, 31, 43, 100.0) == pytest.approx(0.01, rel=1e-4)
+    assert reads.stock_return(bk, 0, 60, 72, 100.0) == pytest.approx(102.0 / 103.02 - 1, rel=1e-4)       # (ALL, 10:00)
+    assert reads.stock_return(bk, 0, 20, 32, 100.0) == pytest.approx(0.02)
+    steps = lambda reg: sum(rotation.book_steps(bk, t, [1.0], [100.0], [0], 0, 31, 43, 1, reg)[0].values())  # noqa: E731
+    assert steps(False) == pytest.approx(0.01, rel=1e-3) and steps(True) > 0.025
 
 
 def test_a_new_classification_regroups_the_book_without_a_fetch():
@@ -403,6 +411,12 @@ def test_rotation_arrows_between_sibling_groups():
     assert {k: v["code"] for k, v in why.items()} == {"us:sec:20": "neutral", "us:sec:00": "unclassified",
                                                        "us:sec:55": "dominated", "us:sec:50": "coverage"}
     assert "+0.2σ against its parent" in why["us:sec:20"]["text"]
+    # a riser with nobody that fell: its price rose (it was not "bought": its net may be negative); flow z: bought
+    lone = [_rot_row("us:sec:10", "Energy", -5e6, 0.7), _rot_row("us:sec:45", "Tech", 9e6, -0.02)]
+    es, w = rotation.edges(lone, "relative", steps, "the market")
+    assert es == [] and "it rose against the market (+0.7σ), but no group at this level fell by 0.5σ" in w["us:sec:10"]["text"]
+    assert "it moved 0.0σ against the market" in w["us:sec:45"]["text"]                # (never -0.0)
+    assert "it was bought (+0.7σ), but no group at this level was sold" in rotation.edges(lone, "flow", steps)[1]["us:sec:10"]["text"]
     rows[0]["net_usd"] = 5e6                                              # the source bought too: price only
     assert not rotation.edges(rows, "relative", steps)[0][0]["flow_confirmed"]
     assert rotation.edges(rows, "none", steps) == ([], {})
@@ -602,6 +616,31 @@ def test_a_bucket_loaded_from_a_day_file_keeps_its_net():
     n67 = bk.net[67][0]
     bk.apply(0, 66, 100.0, 99.0, 1e6, "sip", 0.002)                     # 09:30 revised: 09:35 is against it
     assert bk.net[67][0] != pytest.approx(n67)
+
+
+
+def test_a_finished_session_closes_at_its_official_prices():
+    """The daily bars' closes go into the closing auction's bucket (13:00's on an early close); a stock without a
+    trade there, unknown to the daily bars, without a close in them, or more than 5% away (another scale) keeps
+    its own."""
+    from array import array
+    from moneyflow.usmarket.service import _closes, _official
+    nan = float("nan")
+    syms = ["A", "B", "C", "D", "E", "F"]
+    for day, k in ((D, 144), (EARLY, 108)):
+        head = {"symbols": syms, "buckets": 192}
+        rows = [array("f", [nan] * 6) for _ in range(192)]
+        rows[k - 1] = array("f", [57.94, 10.0, 20.0, 30.0, 40.0, 50.0])
+        rows[k] = array("f", [57.905, 10.1, nan, 30.1, 40.1, 50.1])
+        rows[k + 1] = array("f", [58.2] * 6)
+        # (its columns in another order; E is missing there, D has no close, F is on another scale)
+        ix = {"F": 0, "D": 1, "C": 2, "B": 3, "A": 4}
+        _official(head, {"close": rows}, day, ix, array("f", [12.5, nan, 20.5, 10.12, 58.0]))
+        got = _closes(head, {"close": rows}, day)
+        assert [round(got[s], 3) for s in syms] == [58.0, 10.12, 20.0, 30.1, 40.1, 50.1]
+        assert rows[k - 1][0] == pytest.approx(57.94) and rows[k + 1][0] == pytest.approx(58.2)
+    short = {"symbols": syms, "buckets": 100}                            # (a file that ends before its close)
+    _official(short, {"close": [array("f", [1.0] * 6)] * 100}, D, {s: j for j, s in enumerate(syms)}, [1.01] * 6)
 
 
 

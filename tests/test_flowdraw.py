@@ -47,8 +47,10 @@ def test_a_figure_that_rounds_to_zero_has_no_sign_and_no_colour():
         fns = [re.search(r"const fmtUsd = .*?\n.*?; \};", text).group(0)] + [re.search(rf"const {n} = .*", text).group(0) for n in ("fmtPct", "fmtZ", "cls")]
         got = run_node("const U = (() => {" + "\n".join(fns) + "\nreturn { fmtUsd, fmtPct, fmtZ, cls }; })();\n" + own + "console.log(JSON.stringify(["
                        "fmtZ(-0.04), fmtZ(0.06), fmtZ(null), fmtPct(-0.004), fmtPct(-0.02), fmtPct(0.04, 1), fmtUsd(-300), fmtUsd(-93000),"
+                       "fmtUsd(12.94481e12), fmtUsd(-2.77175e12), fmtUsd(999.996e9), fmtUsd(999.9e9), fmtUsd(null),"
                        "cls(-0.04, 0.1), cls(-0.06, 0.1), cls(-300, 1e3), cls(0.02, 0.01), cls(null, 0.1)]))")
-        assert got == ["0.0σ", "+0.1σ", "—", "0.00%", "−0.02%", "0.0%", "$0K", "−$93K", "flat", "down", "flat", "up", "flat"], page
+        assert got == ["0.0σ", "+0.1σ", "—", "0.00%", "−0.02%", "0.0%", "$0K", "−$93K",
+                       "+$12.94T", "−$2.77T", "+$1.00T", "+$999.90B", "—", "flat", "down", "flat", "up", "flat"], page
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
@@ -62,6 +64,48 @@ def test_how_far_to_trust_the_colours_is_said_for_the_session_shown():
     assert all("before the open" in t and "with the hours after the close 5 to 6" in t for t in got["ext"])
     assert all("weak guess at night" in t and "times in 10" not in t for t in got["night"])
     assert all("A jump between two sessions is in the return, not in the colour." in t for s in ("reg", "ext") for t in got[s])
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_a_level_without_arrows_says_why_in_a_sentence():
+    us = (STATIC / "us.js").read_text(encoding="utf-8")
+    fn = us[us.index("  function whyNone(d)"):us.index("  function edgesHtml(d, rows)")]
+    far = lambda *zs: {f"g{i}": {"code": "neutral" if abs(z) < 0.5 else "no_counterpart", "z": z} for i, z in enumerate(zs)}
+    level = lambda no_edge, **kw: {"parent": "us:mkt", "edges_basis": "relative", "no_edge": no_edge, **kw}
+    cases = [level(far(0.7, 0.6, 0.5, -0.4)), level(far(-0.9, 0.1)), level(far(0.2, -0.3)), level(far(0.7, -0.8)),
+             level({"a": {"code": "session"}, "b": {"code": "unclassified"}}), level({"a": {"code": "no_value"}}), level({}),
+             level(far(0.7, 0.1), parent="us:sec:45", parent_group={"name": "Information Technology"})]
+    got = run_node("const esc = (s) => s;" + fn + f"console.log(JSON.stringify({json.dumps(cases)}.map(whyNone)))")
+    assert got[0].startswith("by price, 3 groups rose clearly against the market, but none fell clearly (hover")
+    assert got[1].startswith("by price, 1 group fell clearly against the market, but none rose clearly")
+    assert got[2].startswith("by price, the groups moved together, none clearly against the market") and "strong enough pair" in got[3]
+    assert "outside the regular session" in got[4] and "warming up" in got[5] and got[6] == "hover a circle for why"
+    assert got[7].startswith("by price, 1 group rose clearly against Information Technology, but none fell")
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_todays_strip_shows_with_its_own_window_only():
+    """TODAY's strip that arrives after a switch to 1W is not drawn there; back on TODAY it is there again, asked
+    once; a group's strip does not stand under another group."""
+    us = (STATIC / "us.js").read_text(encoding="utf-8")
+    code = us[us.index("  let sparkAt = {}"):us.index("  const PLACED = {")]
+    got = run_node("""
+const box = { innerHTML: "", get firstChild() { return this.innerHTML ? {} : null; } }, $ = () => box, LIGHT = false, COL = {}, q = () => "";
+const S = { lane: "live", data: null }, asked = [], today = (parent, gen) => ({ tf: "today", session: "reg", parent, gen }), out = {};
+globalThis.fetch = (url) => new Promise((ok) => asked.push(() => ok({ json: async () => ({ points: [[0, 1, 5, 1, 1, 1, 2], [1, 2, 5, -1, 1, 1, 2]] }) })));
+const settle = () => new Promise((r) => setTimeout(r, 5));
+""" + code + """
+(async () => {
+  S.data = today("us:mkt", 1); spark(); spark(); out.once = asked.length;
+  S.data = { tf: "1w", session: "reg", parent: "us:mkt", gen: 1 }; spark(); asked[0](); await settle(); out.week = box.innerHTML;
+  S.data = today("us:mkt", 1); spark(); asked[1](); await settle(); out.today = box.innerHTML.includes("usual range");
+  S.data = { tf: "1w", session: "reg", parent: "us:mkt", gen: 1 }; spark(); out.week2 = box.innerHTML;
+  S.data = today("us:mkt", 1); spark(); out.back = box.innerHTML.includes("usual range"); out.asked = asked.length;
+  S.data = today("us:sec:45", 1); spark(); out.other = box.innerHTML; asked[2](); await settle(); out.sector = box.innerHTML.includes("usual range");
+  console.log(JSON.stringify(out));
+})();
+""")
+    assert got == {"once": 1, "week": "", "today": True, "week2": "", "back": True, "asked": 2, "other": "", "sector": True}
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
@@ -108,24 +152,28 @@ console.log(JSON.stringify({
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_the_rings_arrows_keep_clear():
     """An arrow between any two circles of the US ring crosses no other circle, no other label, not the centre, and
-    stays inside the card (the map's own bow ran through one circle in five, and one label in four)."""
+    stays inside the card (the map's own bow ran through one circle in five, and one label in four); its moving dots
+    run between its two circles, not over them."""
     script = """
 const D = require(process.argv[1]), out = [];
 for (const [W, H, n] of [[970, 567, 11], [970, 567, 16], [1140, 680, 12], [700, 420, 11]]) {
   const Rb = Math.max(17, Math.min(34, Math.min(W * 0.6, H) * 0.046)), top = Rb * 1.5 + 6, bot = Rb * 1.3 + 38, fs = 12;
   const L = { W, H, R: Rb, cx: W / 2, cy: top + (H - top - bot) / 2, rx: W / 2 - 70, ry: (H - top - bot) / 2 }; L.cr = L.ry * 0.3;
-  const lw = Math.min(132, (2 * Math.PI * L.ry / n) * 0.95), hits = { circle: 0, label: 0, centre: 0, out: 0 };
+  const lw = Math.min(132, (2 * Math.PI * L.ry / n) * 0.95), hits = { circle: 0, label: 0, centre: 0, out: 0, dots: 0 };
   const P = D.ring(n, L.cx, L.cy, L.rx, L.ry).map((p, i) => ({ x: p.x, y: p.y, R: D.radius(n - i, n, Rb * 0.5, Math.min(Rb * 1.45, lw * 0.38)) }));
   for (const p of P) { const x = Math.max(lw / 2 + 2, Math.min(W - lw / 2 - 2, p.x)); p.box = { x0: x - lw / 2, x1: x + lw / 2, y0: p.y + p.R + 3, y1: p.y + p.R + 2 * fs + 8 }; }
   for (const a of P) for (const b of P) {
     if (a === b) continue;
     const grow = (r, own) => ({ x0: r.x0 - 6, y0: r.y0 - 6, x1: r.x1 + 6, y1: r.y1 + 6, own });
     const c = D.route(a, b, L, P.flatMap((p) => p === a || p === b ? [grow(p.box, true)] : [grow(p.box), grow({ x0: p.x - p.R, y0: p.y - p.R, x1: p.x + p.R, y1: p.y + p.R })]));
-    const h = { circle: 0, label: 0, centre: 0, out: 0 };
+    const h = { circle: 0, label: 0, centre: 0, out: 0, dots: 0 }, [u0, u1] = D.span(a, b, c, [a.box, b.box]);
+    if (!(u0 > 0 && u1 < 1 && u1 - u0 > 0.2)) h.dots = 1;
     for (let k = 1; k < 100; k++) {
       const q = D.qpt(a, c, b, k / 100);
       if (Math.hypot(q.x - L.cx, q.y - L.cy) < L.cr) h.centre = 1;
       if (q.x < 0 || q.y < 0 || q.x > W || q.y > H) h.out = 1;
+      const e = D.qpt(a, c, b, u0 + (u1 - u0) * k / 100);
+      for (const p of [a, b]) if (Math.hypot(e.x - p.x, e.y - p.y) < p.R || (k < 2 || k > 98) && e.x > p.box.x0 && e.x < p.box.x1 && e.y > p.box.y0 && e.y < p.box.y1) h.dots = 1;
       for (const p of P) if (p !== a && p !== b) {
         if (Math.hypot(q.x - p.x, q.y - p.y) < p.R) h.circle = 1;
         if (q.x > p.box.x0 && q.x < p.box.x1 && q.y > p.box.y0 && q.y < p.box.y1) h.label = 1;
@@ -135,12 +183,69 @@ for (const [W, H, n] of [[970, 567, 11], [970, 567, 16], [1140, 680, 12], [700, 
   }
   out.push(hits);
 }
+// an arrow with nothing to see (its circles or their labels cover it all) has no dots, another has them in its part
+const a = { x: 0, y: 0, R: 9 }, b = { x: 20, y: 0, R: 9 }, far = { x: 300, y: 0, R: 9 }, c = { x: 10, y: 0 }, m = { x: 150, y: 40 };
+out.push([D.particles([{ a, b, c, share: 0.2, span: D.span(a, b, c, []) }]).length, D.particles([{ a, b: far, c: m, share: 0.2, span: D.span(a, far, m, []) }]).length]);
 console.log(JSON.stringify(out));
 """
-    for hits in run_node(script):
-        assert hits == {"circle": 0, "label": 0, "centre": 0, "out": 0}
+    *rings, (hidden, seen) = run_node(script)
+    for hits in rings:
+        assert hits == {"circle": 0, "label": 0, "centre": 0, "out": 0, "dots": 0}
+    assert len(rings) == 4 and hidden == 0 and seen > 2
     us = (STATIC / "us.js").read_text(encoding="utf-8")
-    assert "D.route(a, b, L, boxes)" in us and "D.curve(" not in us
+    assert "D.route(a, b, L, boxes)" in us and "D.curve(" not in us and "span: D.span(a, b, c, [a.box, b.box])" in us
+    assert "0.16 * (e.weight || 0)" in us and "e.share" not in us.split("function arrows")[1].split("function centre")[0]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_a_sectors_name_is_whole_where_there_is_room_and_short_not_cut_where_there_is_none():
+    """On a wide ring every sector's whole name; on a phone "Info Tech" and not "Information T…", no two labels over
+    each other."""
+    us = (STATIC / "us.js").read_text(encoding="utf-8")
+    part = lambda a, b: us[us.index(a):us.index(b)]
+    code = part("  const BRIEF = ", "  function shortName(r)") + part("  const disc = ", "  function arrows(L, d)") + part("  function fit(g, s, w)", "  function blit()")
+    script = """
+const D = require(process.argv[1]), fmtUsd = (v) => "$" + v, fmtZ = (v) => "+" + v.toFixed(1) + "s", fmtPct = (v) => "+" + v.toFixed(2) + "%";
+const ctx = { font: "", measureText(s) { return { width: (s.length * 0.54 + s.replace(/[^A-Z&]/g, "").length * 0.12) * parseFloat(/(\\d+)px/.exec(this.font)[1]) }; } };
+const RG = { nodes: [], layer: { getContext: () => ctx } };
+""" + code + """
+const NAMES = ["Information Technology", "Communication Services", "Industrials", "Consumer Discretionary", "Health Care", "Financials",
+  "Consumer Staples", "Energy", "Materials", "Utilities", "Real Estate"], out = [];
+for (const [W, H, narrow] of [[970, 567, false], [355, 442, true]]) {
+  const Rb = narrow ? 15 : 26, top = Rb * 1.5 + 6, bot = Rb * 1.3 + (narrow ? 30 : 38), cx = W / 2, cy = top + (H - top - bot) / 2;
+  const rx = W / 2 - (narrow ? 42 : 70), ry = (H - top - bot) / 2, spacing = 2 * Math.PI * Math.min(rx, ry) / 11;
+  RG.nodes = D.ring(11, cx, cy, rx, ry).map((p, i) => ({ x: p.x, y: p.y, R: Rb * (i ? 0.75 : 1.45), r: { name: NAMES[i], flow_z: 1.2, ret_pct: 1.91 } }));
+  labels({ W, H, cx, cy, cr: Math.min(rx, ry) * 0.3, fs: narrow ? 10 : 12, labelW: Math.max(44, Math.min(narrow ? 84 : 132, spacing * 0.95)) });
+  let over = 0;
+  for (const p of RG.nodes) for (const q of RG.nodes) if (p !== q && p.box.x0 < q.box.x1 && q.box.x0 < p.box.x1 && p.box.y0 < q.box.y1 && q.box.y0 < p.box.y1) over++;
+  out.push({ names: RG.nodes.map((n) => n.name), over });
+}
+console.log(JSON.stringify({ NAMES, out }));
+"""
+    j = run_node(script); wide, phone = j["out"]
+    assert wide["names"] == j["NAMES"] and wide["over"] == 0
+    assert phone["names"][0] == "Info Tech" and not [n for n in phone["names"] if "…" in n] and phone["over"] == 0
+    # a phone's fuller ring, with long names and figures: no label over another, nor under the next circle; and the
+    # centre's name whole: smaller, on two lines, on a phone in plain letters on up to three; each line inside the circle
+    script = script[:script.index("const NAMES")] + part("  function title(g, name, cr, fs)", "  function centre(g, L, d)") + """
+const NAMES = ["Electrical Equipment", "Aerospace & Defense", "Machinery", "Road & Rail", "Professional Services", "Building", "Construction",
+  "Commercial Services & Supplies", "Trading Companies & Distributors", "Airlines", "Logistics & Transportation", "Industrial Conglomerates"];
+const W = 355, H = 442, Rb = 15, top = 28.5, bot = 49.5, ry = (H - top - bot) / 2, cy = top + ry, rx = W / 2 - 42, n = NAMES.length;
+RG.nodes = D.ring(n, W / 2, cy, rx, ry).map((p, i) => ({ x: p.x, y: p.y, R: 21 - i, r: { name: NAMES[i], flow_z: 1.2, ret_pct: 11.76 } }));
+labels({ W, H, cx: W / 2, cy, cr: rx * 0.3, fs: 10, labelW: Math.max(44, Math.min(84, 2 * Math.PI * rx / n * 0.95)) });
+const hit = (p, q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1; let over = 0, under = 0;
+for (const p of RG.nodes) for (const q of RG.nodes) if (p !== q) { over += hit(p.box, q.box); under += hit(p.box, { x0: q.x - q.R, y0: q.y - q.R, x1: q.x + q.R, y1: q.y + q.R }); }
+console.log(JSON.stringify({ over, under, inside: RG.nodes.every((p) => p.box.x0 >= 0 && p.box.x1 <= W), off: Math.max(...RG.nodes.map((p) => Math.abs(p.lx - p.x))),
+  titles: [["Industrials", 75, 13], ["Information Technology", 75, 13], ["Telecommunication", 64, 13], ["Semiconductors", 44, 9], ["Hotels, Restaurants & Leisure", 44, 9], ["Telecommunication", 30, 9]].map(([s, cr, fs]) => {
+    const t = title(ctx, s, cr, fs); ctx.font = `700 ${t.f}px x`;
+    return [t.f, t.lines.map((l) => l[0]), t.lines.every(([x, y]) => Math.hypot(ctx.measureText(x).width / 2, y - 0.7 * t.f) <= cr)]; }) }));
+"""
+    j = run_node(script)
+    assert (j["over"], j["under"], j["inside"]) == (0, 0, True) and j["off"] <= 60, j
+    *whole, last = j["titles"]
+    assert [t[:2] for t in whole] == [[13, ["INDUSTRIALS"]], [13, ["INFORMATION", "TECHNOLOGY"]], [10, ["TELECOMMUNICATION"]],
+                                      [9, ["Semiconductors"]], [9, ["Hotels,", "Restaurants", "& Leisure"]]], whole
+    assert all(t[2] for t in j["titles"]) and last[1][0].endswith("…")
 
 
 # 68fbb06's app.js (the map before its drawing moved): its curve over S.layout, its particles, its node's glow,

@@ -8,7 +8,7 @@
   const U = window.MF.util, esc = U.esc;
   // (a figure that rounds to zero has no sign and no colour, on either page: never a red −0.0σ)
   const nil = (v, unit) => v != null && Math.abs(v) < unit / 2;
-  const fmtUsd = (v) => nil(v, 1e3) ? "$0K" : U.fmtUsd(v), fmtZ = (v) => nil(v, 0.1) ? "0.0σ" : U.fmtZ(v);
+  const fmtUsd = (v) => nil(v, 1e3) ? "$0K" : Math.abs(v) >= 999.995e9 ? U.fmtUsd(v / 1e3).replace("B", "T") : U.fmtUsd(v), fmtZ = (v) => nil(v, 0.1) ? "0.0σ" : U.fmtZ(v);
   const fmtPct = (v, d = 2) => nil(v, 10 ** -d) ? (0).toFixed(d) + "%" : U.fmtPct(v, d);
   const cls = (v, unit) => U.cls(nil(v, unit) ? 0 : v);
   const known = (b) => !!b && (b.adv + b.dec + b.unch) > 0;        // (breadth with no return known: a dash, not 0 / 0)
@@ -168,9 +168,9 @@
   // Each group (or stock) is a sphere on a ring around the level's own figures: its size the dollars traded, its
   // colour the flow z's direction (green in, red out, grey no clear flow) and its glow how unusual. The rotation
   // arrows run between them from red (the source) to green (the destination), solid when net buying pressure
-  // agrees, with the map's particles when MOTION is on. The 15 largest are shown and the rest summed in one
+  // agrees, with the map's particles when MOTION is on. The 15 largest (11 on a phone) are shown, the rest summed in one
   // "others" node (the table lists each). The ring keeps the map's dark card in both themes.
-  const D = window.MFDraw, RING_MAX = 15;
+  const D = window.MFDraw, ringMax = (narrow) => (narrow ? 11 : 15);
   let css = getComputedStyle(document.documentElement), COL = {}, LIGHT = false;
   function readCol() {
     css = getComputedStyle(document.documentElement);
@@ -186,6 +186,8 @@
   const SHORT = { "Information Technology": "TECH", "Health Care": "HLTH", "Financials": "FIN", "Consumer Discretionary": "DISC",
     "Communication Services": "COMM", "Industrials": "INDU", "Consumer Staples": "STPL", "Energy": "ENGY", "Utilities": "UTIL",
     "Real Estate": "REAL", "Materials": "MATL", "Unclassified": "?" };
+  const BRIEF = { "Information Technology": "Info Tech", "Communication Services": "Comm. Services",     // (under it, where
+    "Consumer Discretionary": "Cons. Discretionary", "Consumer Staples": "Cons. Staples" };           // the whole has no room)
   function shortName(r) {                                  // inside the sphere: a symbol, a sector's code, initials
     if (r.symbol) return r.symbol;
     if (r.others) return "+" + r.others;
@@ -203,8 +205,8 @@
     const Rb = narrow ? 15 : Math.max(17, Math.min(34, Math.min(W * 0.6, H) * 0.046));        // (the map's node size)
     const all = S.data.groups || S.data.stocks || [], total = all.reduce((s, r) => s + (r.gross_usd || 0), 0);
     // (Unclassified and "other" groups under 0.5% of the level's dollars: the table lists them, the ring leaves them)
-    const rows = D.topN(all.filter((r) => !(/^us:.*(:00|x)$/.test(r.id || "") && (r.gross_usd || 0) < 0.005 * total)), RING_MAX);
-    const key = `${S.parent}|${S.tf}|${sessOf()}`;      // (one level's slots kept while it shows: flowdraw.js keepOrder)
+    const rows = D.topN(all.filter((r) => !(/^us:.*(:00|x)$/.test(r.id || "") && (r.gross_usd || 0) < 0.005 * total)), ringMax(narrow));
+    const key = `${S.parent}|${S.tf}|${sessOf()}|${narrow}`;      // (one level's slots kept while it shows: flowdraw.js keepOrder)
     const order = D.keepOrder(RG.order[key], rows.map(idOf));
     RG.order = { [key]: order };
     const byId = Object.fromEntries(rows.map((r) => [idOf(r), r])), n = order.length;
@@ -236,41 +238,73 @@
     for (const nd of RG.nodes) node(g, L, nd, idOf(nd.r) === S.hover, idOf(nd.r) === S.selId);
   }
   const disc = (nd, pad = 0) => ({ x0: nd.x - nd.R - pad, y0: nd.y - nd.R - pad, x1: nd.x + nd.R + pad, y1: nd.y + nd.R + pad });
-  function labels(L) {                                     // the two lines under each circle: its name (whole where
-    const g = RG.layer.getContext("2d"), NAME = `600 ${L.fs}px "Segoe UI", sans-serif`;     // there is room), its figures
+  function labels(L) {                                     // the two lines under each circle: its name (whole where there
+    const g = RG.layer.getContext("2d"), NAME = `600 ${L.fs}px "Segoe UI", sans-serif`;     // is room, else short), its figures
     const clash = (p, q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1;
-    const put = (nd, w) => {
-      g.font = NAME; nd.name = fit(g, nd.full, w);
+    const put = (nd, s, w) => {
+      g.font = NAME; nd.name = fit(g, s, w);
       const lw = g.measureText(nd.name).width;              // (never clipped at the edges)
       nd.lx = Math.max(lw / 2 + 2, Math.min(L.W - lw / 2 - 2, nd.x));
       nd.fx = Math.max(2, Math.min(L.W - nd.fw - 2, nd.lx - nd.fw / 2));
       nd.box = { x0: Math.min(nd.lx - lw / 2, nd.fx), x1: Math.max(nd.lx + lw / 2, nd.fx + nd.fw), y0: nd.y + nd.R + 3, y1: nd.y + nd.R + 2 * L.fs + 8 };
     };
     for (const nd of RG.nodes) {
-      const r = nd.r;
-      nd.full = ((r.est_share || 0) > 0.1 ? "≈ " : "") + (r.symbol || r.name || "");
+      const r = nd.r, est = (r.est_share || 0) > 0.1 ? "≈ " : "";
+      nd.full = est + (r.symbol || r.name || ""); nd.brief = est + (r.symbol || BRIEF[r.name] || r.name || "");
       nd.zs = r.symbol || r.others ? fmtUsd(r.net_usd) : fmtZ(r.flow_z); nd.cs = fmtPct(r.ret_pct);
       g.font = `600 ${L.fs - 1}px Consolas, monospace`; nd.cx = g.measureText(nd.zs).width + 7; nd.fw = nd.cx + g.measureText(nd.cs).width;
-      put(nd, L.labelW);
+      put(nd, nd.full, L.labelW);
+      if (nd.name !== nd.full) put(nd, nd.brief, L.labelW);
     }
     const hub = disc({ x: L.cx, y: L.cy, R: L.cr });
+    const room = (nd) => !clash(nd.box, hub) && !RG.nodes.some((o) => o !== nd && (clash(nd.box, o.box) || clash(nd.box, disc(o, 2))));
     for (const nd of RG.nodes) {
       if (nd.name === nd.full) continue;
-      put(nd, Infinity);
-      if (clash(nd.box, hub) || RG.nodes.some((o) => o !== nd && (clash(nd.box, o.box) || clash(nd.box, disc(o, 2))))) put(nd, L.labelW);
+      put(nd, nd.full, Infinity); if (room(nd)) continue;
+      put(nd, nd.brief, Infinity); if (!room(nd)) put(nd, nd.brief, L.labelW);
+    }
+    // two labels that touch, or one that runs under the next circle (a phone's full ring): moved apart, a little
+    const move = (nd, by) => {
+      const dx = Math.max(2 - nd.box.x0, Math.min(L.W - 2 - nd.box.x1, by));
+      if (Math.abs(by) <= 24) { nd.lx += dx; nd.fx += dx; nd.box = { ...nd.box, x0: nd.box.x0 + dx, x1: nd.box.x1 + dx }; }
+    };
+    for (let k = 0; k < 4; k++) for (const p of RG.nodes) for (const q of RG.nodes) {
+      if (p === q) continue;
+      if (clash(p.box, disc(q, 3))) move(p, p.x < q.x ? q.x - q.R - 3 - p.box.x1 : q.x + q.R + 3 - p.box.x0);
+      const by = (p.box.x1 + 6 - q.box.x0) / 2;
+      if (p.x < q.x && clash({ ...p.box, x1: p.box.x1 + 6 }, q.box)) { move(p, -by); move(q, by); }
     }
   }
   function arrows(L, d) {                                  // the level's arrows, each routed clear of what is between
     const at = Object.fromEntries(RG.nodes.map((nd) => [idOf(nd.r), nd]));
     return (d.stocks ? [] : d.edges || []).flatMap((e) => {
       const a = at[e.from], b = at[e.to]; if (!a || !b) return [];
-      const share = Math.max(0.05, e.share || 0), pad = 4 + (2 + 11 * share) / 2;
+      // (as thick as the rotation is strong, on one scale: by its share of the arrows shown, a weak one alone was the thickest)
+      const share = Math.max(0.05, Math.min(0.4, 0.16 * (e.weight || 0))), pad = 4 + (2 + 11 * share) / 2;
       const boxes = RG.nodes.flatMap((nd) => {
         const own = nd === a || nd === b, t = nd.box, lab = { x0: t.x0 - pad, y0: t.y0 - pad, x1: t.x1 + pad, y1: t.y1 + pad, own };
         return own ? [lab] : [lab, disc(nd, pad)];
       });
-      return [{ a, b, share, dashed: !e.flow_confirmed, c: D.route(a, b, L, boxes) }];
+      const c = D.route(a, b, L, boxes);
+      return [{ a, b, c, share, dashed: !e.flow_confirmed, span: D.span(a, b, c, [a.box, b.box]) }];
     });
+  }
+  // the centre's name inside its circle: in capitals on one line or two, smaller if it must; then (a phone) in plain
+  // letters on up to three; cut only where these have no room either. {f: its size, lines: [[text, y]], down: what the
+  // figures under it move by}
+  function title(g, name, cr, fs) {
+    const y = (i, k) => fs * (1.1 * i - 0.95 * (k - 1) - 0.55);      // (the baseline of line i of k, from the middle)
+    const room = (i, k, f) => Math.min(cr * 1.8, 2 * Math.sqrt(Math.max(0, cr * cr - (y(i, k) - 0.75 * f) ** 2)) - 4);
+    const cuts = (w, k) => k === 1 ? [[w.join(" ")]] : w.slice(k - 1).flatMap((_, i) => cuts(w.slice(i + 1), k - 1).map((r) => [w.slice(0, i + 1).join(" "), ...r]));
+    for (const [s, most] of [[name.toUpperCase(), 2], [name, 3]]) for (let f = fs; f >= 9; f--) {
+      g.font = `700 ${f}px "Segoe UI", sans-serif`;
+      const wide = (p) => Math.max(...p.map((x) => g.measureText(x).width)), words = s.split(" ");
+      for (let k = 1; k <= Math.min(most, words.length); k++) {
+        const fits = cuts(words, k).filter((p) => p.every((x, i) => g.measureText(x).width <= room(i, k, f)));
+        if (fits.length) return { f, lines: fits.reduce((a, b) => (wide(b) < wide(a) ? b : a)).map((x, i) => [x, y(i, k)]), down: 0.2 * fs * (k - 1) };
+      }
+    }
+    return { f: 9, lines: [[fit(g, name, cr * 1.8), y(0, 1)]], down: 0 };
   }
   function centre(g, L, d) {                                // the level's own figures, where the map has the Fed
     const pg = d.parent_group || d.market || {}, cr = L.cr, C = D.COL;
@@ -278,13 +312,14 @@
     g.fillStyle = "rgba(14,17,22,0.92)"; g.strokeStyle = "rgba(220,226,234,0.5)"; g.lineWidth = 1.4;
     g.beginPath(); g.arc(L.cx, L.cy, cr, 0, Math.PI * 2); g.fill(); g.stroke(); g.restore();
     const fs = Math.max(9, Math.min(13, Math.round(cr * 0.2)));
-    g.textAlign = "center"; g.fillStyle = C.text; g.font = `700 ${fs}px "Segoe UI", sans-serif`;
-    g.fillText(fit(g, levelName().toUpperCase(), cr * 1.8), L.cx, L.cy - fs * 0.55);
+    const { f, lines, down } = title(g, levelName(), cr, fs);
+    g.textAlign = "center"; g.fillStyle = C.text; g.font = `700 ${f}px "Segoe UI", sans-serif`;
+    for (const [s, y] of lines) g.fillText(s, L.cx, L.cy + y);
     g.font = `700 ${fs}px Consolas, monospace`;
-    g.fillStyle = pg.net_usd == null ? C.muted : pg.net_usd >= 0 ? C.in : C.out;
-    g.fillText(fit(g, `${fmtUsd(pg.net_usd)}${pg.flow_z != null ? " " + fmtZ(pg.flow_z) : ""}`, cr * 1.85), L.cx, L.cy + fs * 0.75);
+    g.fillStyle = pg.net_usd == null || nil(pg.net_usd, 1e3) ? C.muted : pg.net_usd > 0 ? C.in : C.out;
+    g.fillText(fit(g, `${fmtUsd(pg.net_usd)}${pg.flow_z != null ? " " + fmtZ(pg.flow_z) : ""}`, cr * 1.85), L.cx, L.cy + fs * 0.75 + down);
     g.fillStyle = C.muted; g.font = `${Math.max(9, fs - 2)}px "Segoe UI", sans-serif`;
-    g.fillText(fit(g, `${fmtUsd(pg.gross_usd).replace("+", "")} traded`, cr * 1.7), L.cx, L.cy + fs * 2);
+    g.fillText(fit(g, `${fmtUsd(pg.gross_usd).replace("+", "")} traded`, cr * 1.7), L.cx, L.cy + fs * 2 + down);
   }
   function node(g, L, nd, hot, sel) {                      // a sphere, its name, then its flow z and return
     // a stock (and "others") has no flow z: its colour is its net buying pressure's side (|φ| 0.4% or more), no glow,
@@ -386,17 +421,20 @@
     if (S.focus) { const tr = document.querySelector(`#usTable tr[data-sym="${CSS.escape(S.focus)}"]`); if (tr) { tr.classList.add("focus"); tr.scrollIntoView({ block: "nearest" }); } S.focus = null; }
   }
 
-  let sparkAt = {};
-  async function spark() {
-    const box = $("usSpark"), d = S.data;
-    if (!d || d.tf !== "today" || d.session !== "reg" || d.stocks) { box.innerHTML = ""; return; }
-    const id = d.parent, now = Date.now(), key = `${id}|${S.lane}|${LIGHT ? "light" : "dark"}`;
-    if (sparkAt.key === key && sparkAt.gen === d.gen) return;
-    if (sparkAt.key === key && now - sparkAt.t < 60000 && sparkAt.html) { box.innerHTML = sparkAt.html; return; }
+  let sparkAt = {}, sparkAsk = "";
+  const sparkKey = (d) => !d || d.tf !== "today" || d.session !== "reg" || d.stocks ? "" : `${d.parent}|${S.lane}|${LIGHT ? "light" : "dark"}`;
+  async function spark() {                                 // (TODAY's strip: drawn only while its own window and group show)
+    const box = $("usSpark"), d = S.data, key = sparkKey(d);
+    if (!key) { box.innerHTML = ""; return; }
+    const id = d.parent, now = Date.now(), ask = `${key}|${d.gen}`;
+    if (sparkAt.key !== key) box.innerHTML = "";
+    else if (sparkAt.gen === d.gen || now - sparkAt.t < 60000) { if (!box.firstChild) box.innerHTML = sparkAt.html; return; }
+    if (sparkAsk === ask) return;                          // (asked, not here yet)
+    sparkAsk = ask;
     try {
       const h = await (await fetch(`/api/v1/us/history/${encodeURIComponent(id)}?${q({ res: "5m", lane: S.lane })}`, { cache: "no-store" })).json();
       const P = h.points || [];
-      if (P.length < 2) { box.innerHTML = ""; return; }
+      if (P.length < 2) { if (sparkKey(S.data) === key) box.innerHTML = ""; return; }
       const W = 276, H = 78, vals = P.flatMap((p) => [p[1], p[5], p[6]]).filter((v) => v != null);
       const lo = Math.min(...vals), hi = Math.max(...vals), span = (hi - lo) || 1, n = 79;
       const x = (i) => (i / (n - 1)) * W, y = (v) => H - ((v - lo) / span) * (H - 6) - 3;
@@ -410,9 +448,10 @@
         `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" aria-label="today's index and its usual range">${poly ? `<polygon points="${poly}" fill="${COL.neu}" fill-opacity="0.18"/>` : ""}` +
         `<polyline points="${line}" fill="none" stroke="${COL.text}" stroke-width="1.6"/></svg>` +
         `<svg viewBox="0 0 ${W} 12" width="100%" height="12" aria-label="net buying pressure by 5 minutes">${cells}</svg>`;
-      sparkAt = { id, key, gen: d.gen, t: now, html };
-      if (S.data && S.data.parent === id) box.innerHTML = html;
-    } catch { box.innerHTML = ""; }
+      if (sparkKey(S.data) !== key) return;                 // (another window or group meanwhile)
+      sparkAt = { key, gen: d.gen, t: now, html };
+      box.innerHTML = html;
+    } catch { if (sparkKey(S.data) === key) box.innerHTML = ""; } finally { if (sparkAsk === ask) sparkAsk = ""; }
   }
   const PLACED = { ssga: "Sector from its SPDR sector fund's holdings, its group by Finnhub's industry (no GICS without a contact)",
                    finnhub_sector: "Sector and group by Finnhub's industry (no GICS without a contact)" };
@@ -448,20 +487,31 @@
     `<div class="note us-legend"><b class="up">Green</b>: ${d.stocks ? "net buying (est.)" : "more buying than usual for that group"}. ` +
     `<b class="down">Red</b>: ${d.stocks ? "net selling" : "more selling"}. Size: dollars traded.</div><div class="note muted">${trust(d)}</div>`;
   const HOW = (d) => fold("how", "How to read it, and how far to trust it",
-    `<p><b>Size</b>: dollars traded. The 15 largest are drawn, the rest summed in one "others" circle; the table lists each.</p>` +
+    `<p><b>Size</b>: dollars traded. The ${ringMax(canvas.parentElement.clientWidth < 560)} largest are drawn, the rest summed in one "others" circle; the table lists each.</p>` +
     `<p><b>Colour</b>: flow z, how unusual the window's net buying pressure is against the same hours of the past sessions. Green: more buying than usual for that group; red: more selling; grey: within ±0.5σ. The glow is the stronger the more unusual. A stock's colour is the side of its net buying pressure.</p>` +
     `<p><b>Green and down?</b> The colour reads the moves while the session trades. The return also counts the jump from one session to the next (news overnight), so a stock can gap down, be bought all day, and show both.</p>` +
-    `<p><b>Arrows</b>: rotation, from a group that fell against the others (the red end) to one that rose (the green end). Solid: net buying pressure agrees (below zero at the source, above at the destination). Dashed: only prices say so.</p>` +
+    `<p><b>Arrows</b>: rotation, from a group that fell against the others (the red end) to one that rose (the green end); the stronger, the thicker. Solid: net buying pressure agrees (below zero at the source, above at the destination). Dashed: only prices say so.</p>` +
     `<p><b>How sure</b>: net buying pressure is estimated from prices and volume, not a count of who bought. Set against signed trades, a sector's colour has the right side about 7 times in 10, over an hour or a whole day; a solid arrow points the right way about 7 in 10 over an hour, a dashed one 6; one stock's net has the right side about 6 in 10 (a coin toss has 5).</p>` +
     (d.session === "night" ? `<p><b>At night</b>: that was measured by day. At night most trades print between the bid and the ask, so even the trades do not show who bought, and the colours cannot be checked. A stock's night move was, on average, still there at the open; it said nothing about the rest of the day.</p>` : "") +
     `<p><b>Not a forecast</b>: the colours did not foretell the next hour or day, nor the arrows the next day.</p>` +
     `<p>≈ estimated; a dashed ring: mostly estimated.</p>`);
+  function whyNone(d) {                                     // why a level has no arrow at all, in one sentence (the arrows
+    // compare prices: a red circle can still have risen as the others did)
+    const R = Object.values(d.no_edge || {}), vs = d.parent === "us:mkt" ? "the market" : esc((d.parent_group || {}).name || "its parent");
+    const far = (side) => R.filter((r) => r.z != null && r.code !== "neutral" && Math.sign(r.z) === side).length, up = far(1), down = far(-1);
+    const one = (k, did, not) => `by price, ${k} ${k === 1 ? "group" : "groups"} ${did} clearly against ${vs}, but none ${not} clearly`;
+    const see = typeof matchMedia === "function" && matchMedia("(hover: none)").matches ? "tap a circle for" : "hover a circle for";
+    if (R.some((r) => r.code === "session")) return "outside the regular session prices are thin, so a group's move has no yardstick";
+    if (!R.some((r) => r.z != null)) return R.some((r) => r.code === "no_value") ? "the history is still warming up" : `${see} why`;
+    if (d.edges_basis !== "relative" || (up && down)) return `no two groups made a strong enough pair (${see} why)`;
+    return (up ? one(up, "rose", "fell") : down ? one(down, "fell", "rose") : `by price, the groups moved together, none clearly against ${vs}`) + ` (${see} its own reason)`;
+  }
   function edgesHtml(d, rows) {
     const E = d.edges || [];
     if (d.stocks) return "";
     const nm = {}; for (const r of rows) nm[r.id] = r.name;
     const basis = d.edges_basis === "flow" ? "by flow z" : d.edges_basis === "absolute" ? "by z" : "relative to " + esc((d.parent_group || {}).name || "the market");
-    if (!E.length) return `<div class="note muted">No rotation arrows (${basis}): hover a circle for why.</div>`;
+    if (!E.length) return `<div class="note muted">No rotation arrows: ${whyNone(d)}.</div>`;
     return `<h3 style="margin-top:12px">Rotation (${basis})</h3>` + E.map((e) =>
       `<div class="row"><span>${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}</span><span class="us-nowrap">${e.weight.toFixed(2)} · ${e.flow_confirmed ? "solid" : "dashed"}</span></div>`).join("") +
       `<div class="note muted">Inferred, never observed. Solid: net buying pressure agrees; dashed: only prices say so.</div>`;

@@ -437,8 +437,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   sessions (green: more buying than usual for that group, red: more selling, grey within ±0.5σ), the glow the
   stronger the more unusual; a stock has no z
   of its own, so its colour is the side of its net buying pressure (|φ| 0.4% or more) and its label says its
-  net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each; an
-  Unclassified or "other" group under 0.5% of the level's dollars is left to the table);
+  net dollars. The 15 largest (11 on a phone) are drawn and the rest summed in one "others" circle (the table lists
+  each; an Unclassified or "other" group under 0.5% of the level's dollars is left to the table);
   each circle keeps its place while the level shows (a newcomer takes the place of one that left). Click to
   drill down (a level with a single group is skipped); the breadcrumb, Back or Escape goes up. Beside it, the
   group's own figures and the market's; below, a table: the net dollars, flow z,
@@ -518,7 +518,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
   19:30 your time"); before 09:30, REG shows the last regular session, read from its day file. TODAY's
   return is from the previous regular close (never from a pre-market print). 1H: the last hour (with the
-  session shut, its last hour). **1W and 1M** add whole regular sessions: those whose trade date falls in
+  session shut, its last hour), its return from the last price before it (in the regular session's first hour,
+  from the previous close). **1W and 1M** add whole regular sessions: those whose trade date falls in
   the last 7 or 30 days (a normal week is 5, Thanksgiving's 4, a month about 21), today's once it has
   opened (EXT and ALL are off for them). Dollars, net, φ and breadth add the sessions up; the return runs
   from the close before the first session. Their flow z divides the window's φ by the sessions' daily φ
@@ -559,8 +560,9 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   requests a session). A fund's trading is not its creations and redemptions; never added into the stock
   groups; leveraged and inverse funds left out.
 - **Rotation arrows** between the circles of a level (the 11 sectors, or a group's children), as the map draws
-  its own (red at the source to green at the destination, wider with the weight, the map's particles when
-  MOTION is on; each led clear of the other circles, their labels and the centre; an arrow to a group summed in
+  its own (red at the source to green at the destination, wider with the weight on one scale for every window, the
+  map's moving dots when MOTION is on, between the circles and never over their names; each led clear of the other
+  circles, their labels and the centre; an arrow to a group summed in
   "others" is listed beside the ring, not drawn) (section 3.4's rule, unchanged): from groups that fell against
   their parent to groups that rose
   against it, each group's move in its own σ (`rel_z`: its return less the parent's, over that excess's
@@ -568,7 +570,10 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   TODAY and 1H, 30-minute for 1W, whole sessions for 1M); at most 8, 3 a group. **Solid** when net buying
   pressure agrees (the source's net negative, the destination's positive), **dashed** when only prices say
   so. Left out: Unclassified and "other" groups, a group whose top stock carries over 80% of its dollars,
-  one priced under 80% of its weight. A circle without an arrow says why. Inferred, never observed. Set
+  one priced under 80% of its weight. A circle without an arrow says why, and a level without any says it beside the
+  ring (most often: the groups moved together). The yardstick fits every window: over a year the sectors' moves
+  against the market came to 0.97 to 1.00 of it (RMS) for a day, a week and a month. On 94% of days the week up to
+  then held both a sector that rose and one that fell by 0.5σ (on 90% the day itself). Inferred, never observed. Set
   against the five sectors' signed trades (above), an arrow drawn by this rule pointed the right way (the
   destination's net, against its own average, above the source's) 65% of the time over an hour (82 arrows on
   18 days; 50 to 78): a solid one 69% (53 to 88), a dashed one 59% (30 to 78), hardly better than a coin toss;
@@ -649,7 +654,9 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   classification; after history, a year of SIP daily bars (`data/cache/us/daily.bin`, whole weekly, then
   topped up with each session) for 1M's rvol and σ (their volume holds the night's since 7 Dec: 1M's rvol
   reads under 1% high for the market, up to about 4% for a stock like NVDA, until the blocks before it have
-  aged out). rvol and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming
+  aged out) and for the past sessions' **official closes**: a 5-minute bar holds the closing cross among other
+  trades, so a session is read with the daily bars' close in its last regular bucket (from the next morning on;
+  until then that bucket's first print). rvol and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming
   up" and the status line counts the sessions in. A day the view did not follow to its end is never written as a
   session: history fetches its regular session instead. After the stocks' sessions come the funds' (1-2
   requests a session) and the **nights** (up to 22, 2-3 requests each), then the **extended hours** of the
@@ -2894,12 +2901,28 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
   stood on every window; each now says its own.
 - A stock can be green and down (it gapped down, then rose while it traded): the page now says that a jump between
   sessions is in the return, not in the colour.
+- The ring, once more: an arrow is as thick as its rotation is strong (it was its share of the arrows shown, so a weak
+  one alone looked the strongest); the moving dots stay between the circles; a month's dollars read $12.94T, not
+  $12944.81B; on a phone a sector's short name (Info Tech) instead of a cut one, at most 12 circles, and labels that
+  touched moved apart; the centre's name whole, on two lines or (a phone) in smaller letters, instead of cut.
+- A level with no arrow at all says why in a sentence (18 to 23 December: by price, three sectors rose clearly against
+  the market, none fell clearly). A group's own reason says its price rose or fell (it said "was bought", also under a
+  red circle).
+- TODAY's strip under its usual range no longer turned up under 1W when its data came late, nor stayed away when one
+  came back to TODAY from another window.
+- 1H before the open (EXT, ALL) gave the whole pre-market's return, from yesterday's close, for the last hour's
+  (24 December, 06:35 New York: +0.28%, 367 stocks up and 87 down; that hour itself: +0.04%, 174 and 108). It is
+  the hour's own now; on twelve large stocks it equals the exchanges' bars to four decimals.
+- A past session closed at the first print of its closing bucket, often a late ordinary trade and not the cross (Intel
+  on 23 December: 57.905; its official close: 58.00). Of 43,317 closes in 28 sessions 5.4% were off by more than 0.1
+  points, and a day's return of the market by up to 0.17. The anchors, the last session, 1W, 1M and the export read
+  the official closes now, from daily bars that were fetched anyway.
 - A figure that rounds to zero has no sign and no colour (never a red -0.0σ), whichever page shows the view; "Loading…"
   stands over the ring when a busy PC takes more than 1.5 seconds to answer (it was an empty card).
 - Dollars just under a unit are rounded into it ($1.0M, not $1000K), on both pages.
 - A new night whose first request comes back without a trade is asked again 5 minutes later during its first hour
   (it was an hour later: the last night would have stayed on screen until then).
-- **Tests: 570 pass** (and 1 skipped on a clean copy).
+- **Tests: 576 pass** (and 1 skipped on a clean copy).
 
 ---
 

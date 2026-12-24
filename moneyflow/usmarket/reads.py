@@ -19,16 +19,16 @@ DEAD_BAND = 1e-4
 
 def stock_return(book: TodayBook, i: int, k0: int, k1: int, prev_close: float, reg: bool = False) -> float | None:
     """A stock's return over buckets [k0, k1): its last price by the window's end against its price at the window's
-    start. A window from the open or before it (TODAY) starts at the previous regular close, as the history tables'
-    index does (never at a pre-market print); a later one (1H) at its last close before k0 (else the previous
-    close). One that has not traded is unchanged (its start carried). None without a previous close. `reg`: a
-    regular-session window, priced from the regular session only (before its first regular bucket it read the
-    pre-market's move)."""
+    start. TODAY (REG's from the open, EXT's and ALL's from 04:00) starts at the previous regular close, as the
+    history tables' index does (REG never at a pre-market print); a later start (1H, before the open too) at its last
+    close before k0 (else the previous close). One that has not traded is unchanged (its start carried). None without
+    a previous close. `reg`: a regular-session window, priced from the regular session only (before its first regular
+    bucket it read the pre-market's move)."""
     lo = bvc.REG_OPEN_K if reg else 0
     end = book.price_at(i, k1 - 1, lo)
     if end != end:
         end = prev_close
-    start = book.price_at(i, k0 - 1, lo) if k0 > book.open_k else float("nan")
+    start = book.price_at(i, k0 - 1, lo) if k0 > (book.open_k if reg else 0) else float("nan")
     if start != start:
         start = prev_close
     if not start or start != start or start <= 0:

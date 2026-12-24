@@ -63,18 +63,20 @@
     if (dashed) g.setLineDash([]);
   }
 
-  // the particles of edges [{a, b, c, share}]: more and faster with the share
+  // the particles of edges [{a, b, c, share}]: more and faster with the share; from one end to the other, or over the
+  // part `span` of the curve (none where nothing of it shows)
   function particles(edges) {
     const out = [];
     for (const e of edges) {
+      if (e.span && e.span[0] >= e.span[1]) continue;
       const s = Math.min(1, e.share * 3), count = 2 + Math.round(s * 7), speed = 0.10 + 0.25 * s;
-      for (let i = 0; i < count; i++) out.push({ a: e.a, b: e.b, c: e.c, t0: i / count, speed, size: 1.6 + 2.2 * s });
+      for (let i = 0; i < count; i++) out.push({ a: e.a, b: e.b, c: e.c, t0: i / count, speed, size: 1.6 + 2.2 * s, span: e.span });
     }
     return out;
   }
   function drawParticles(ctx, parts, t) {
     for (const p of parts) {
-      const u = (p.t0 + t * p.speed) % 1, q = qpt(p.a, p.c, p.b, u);
+      const w = (p.t0 + t * p.speed) % 1, u = p.span ? p.span[0] + (p.span[1] - p.span[0]) * w : w, q = qpt(p.a, p.c, p.b, u);
       const r = Math.round(255 * (1 - u) + 34 * u), gg = Math.round(77 * (1 - u) + 211 * u), bb = Math.round(109 * (1 - u) + 138 * u);
       ctx.fillStyle = `rgba(${r},${gg},${bb},0.35)`; ctx.beginPath(); ctx.arc(q.x, q.y, p.size * 2.2, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = "rgba(255,255,255,0.92)"; ctx.beginPath(); ctx.arc(q.x, q.y, p.size, 0, Math.PI * 2); ctx.fill();
@@ -114,6 +116,18 @@
     }
     return best.c;
   }
+  // the part [from, to] of an arrow between its two circles and past their labels' boxes, where its dots run (over a
+  // circle they hid its name)
+  function span(a, b, c, boxes) {
+    const N = 80, hid = (k) => {
+      const q = qpt(a, c, b, k / N);
+      return [a, b].some((n) => Math.hypot(q.x - n.x, q.y - n.y) < n.R + 3) || boxes.some((r) => q.x > r.x0 - 4 && q.x < r.x1 + 4 && q.y > r.y0 - 4 && q.y < r.y1 + 4);
+    };
+    let i = 0, j = N;
+    while (i < N && hid(i)) i++;
+    while (j > i && hid(j)) j--;
+    return [i / N, j / N];
+  }
   // the rows a ring shows: the n largest by dollars traded, and past them one "others" node that sums the rest
   // (a stock row has no members or traded counts: one member, traded, as only traded rows are drawn; no share)
   function topN(rows, n) {
@@ -138,7 +152,7 @@
   // a node's radius: its area by the dollars traded, from rMin (none) to rMax (the largest)
   const radius = (v, vmax, rMin, rMax) => rMin + (rMax - rMin) * Math.sqrt(Math.max(0, v || 0) / (vmax || 1));
 
-  const api = { COL, hexA, qpt, color, curve, sphere, edge, particles, drawParticles, ring, route, topN, keepOrder, radius };
+  const api = { COL, hexA, qpt, color, curve, sphere, edge, particles, drawParticles, ring, route, span, topN, keepOrder, radius };
   root.MFDraw = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

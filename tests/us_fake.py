@@ -9,6 +9,7 @@ import math
 import urllib.parse
 
 from moneyflow import clock
+from moneyflow.usmarket import bvc
 
 SYMBOLS = [f"S{i:03d}" for i in range(40)]
 ETF_SYMBOLS = ["XLK", "XLF", "XLV", "XLE", "XLP", "XLI", "XLY", "XLU", "XLC", "XLB", "XLRE", "SMH", "KRE", "XBI", "IGV",
@@ -148,6 +149,7 @@ class FakeSession:
         self.now = now
         self.calls: list[str] = []
         self.splits: list[tuple] = []
+        self.cross: dict[tuple, float] = {}     # {(symbol, date): its official close over its 16:00 price}
         self.wiki_status = 200                  # (403: Wikipedia refusing, as it does without a contact)
         self.night = False                      # its SIP bars hold the night session (21:00-04:00) too
         self.bar_queries: list[dict] = []       # the bars asked for: each request's parameters
@@ -276,9 +278,10 @@ class FakeSession:
             while t <= last + 1e-6:
                 if tf == "1Day":
                     d = clock.at(t, clock.NY).date()
-                    if clock.is_us_trading_day(d):
+                    if clock.is_us_trading_day(d):          # (closed at its 16:00 price, times `cross`)
+                        c = px(s, bvc.bucket_start(d, bvc.regular_close_k(d))) * self.cross.get((s, d.isoformat()), 1.0)
                         bars.append({"t": clock.iso(t), "o": px(s, t), "h": px(s, t) * 1.01, "l": px(s, t) * 0.99,
-                                     "c": px(s, t + 3600), "v": 1e6, "vw": px(s, t), "n": 1000})
+                                     "c": c, "v": 1e6, "vw": px(s, t), "n": 1000})
                     t += 86400
                     continue
                 sess = clock.us_equity_session(t)

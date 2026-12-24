@@ -48,9 +48,9 @@ def eligible(rows: list[dict], basis: str) -> tuple[dict[str, float], dict[str, 
     return out, left
 
 
-def edges(rows: list[dict], basis: str, steps: dict[str, dict]) -> tuple[list[dict], dict]:
+def edges(rows: list[dict], basis: str, steps: dict[str, dict], parent: str = "its parent") -> tuple[list[dict], dict]:
     """The arrows among `rows` (group reads, each with id, name, net_usd and the basis' value) and the reason for
-    each row without one. `steps`: {id: {step key: excess step return}}."""
+    each row without one. `steps`: {id: {step key: excess step return}}; `parent`: what the texts call the parent."""
     if basis == "none" or not rows:
         return [], {}
     z, left = eligible(rows, basis)
@@ -70,22 +70,27 @@ def edges(rows: list[dict], basis: str, steps: dict[str, dict]) -> tuple[list[di
                  flow_confirmed=bool((src.get("net_usd") or 0.0) < 0.0 < (dst.get("net_usd") or 0.0)))
         out.append(d)
     no_edge = {gid: {**{k: v for k, v in r.items() if k in ("code", "z", "partner", "weight", "corr")},
-                     "text": no_edge_text(r, names)} for gid, r in why.items()}
+                     "text": no_edge_text(r, names, basis, parent)} for gid, r in why.items()}
     for gid, code in left.items():
         no_edge[gid] = {"code": code, "text": EXCLUDED_TEXT[code]}
     return out, no_edge
 
 
-def no_edge_text(r: dict, names: dict[str, str]) -> str:
-    """The plain-language reason a group has no arrow (the map's codes, this view's words)."""
+def no_edge_text(r: dict, names: dict[str, str], basis: str = "relative", parent: str = "its parent") -> str:
+    """The plain-language reason a group has no arrow (the map's codes, this view's words: a price's move rose or
+    fell; only net buying pressure, the flow basis, was bought or sold)."""
     nm = lambda i: names.get(i, i)  # noqa: E731
     c, z = r["code"], r.get("z")
+    by, vs = f"{z or 0.0:+.1f}", f" against {parent}" if basis == "relative" else ""
+    by = "0.0" if float(by) == 0 else by                                  # (never -0.0)
     if c == "neutral":
-        return (f"No arrow: it moved {z:+.1f}σ against its parent, inside ±{r['theta']:g}σ: too small to count as "
+        return (f"No arrow: it moved {by}σ{vs}, inside ±{r['theta']:g}σ: too small to count as "
                 f"dollars moving in or out.")
     if c == "no_counterpart":
-        return (f"No arrow: it was {'sold' if r['side'] == 'out' else 'bought'} ({z:+.1f}σ), but no group at this "
-                f"level was {'bought' if r['side'] == 'out' else 'sold'} by {r['theta']:g}σ or more to pair it with.")
+        words = ("was sold", "was bought") if basis == "flow" else ("fell", "rose")
+        mine, other = words if r["side"] == "out" else words[::-1]
+        return (f"No arrow: it {mine}{vs} ({by}σ), but no group at this level {other} by {r['theta']:g}σ or more to "
+                f"pair it with.")
     if c == "co_moved":
         return (f"No arrow: its best match, {nm(r['partner'])}, moved in step with it (ρ {r['corr']:+.2f}). "
                 f"Groups that move together are not a rotation, so the arrow would weigh only {r['weight']:.2f} "
@@ -95,10 +100,11 @@ def no_edge_text(r: dict, names: dict[str, str]) -> str:
 
 
 def book_steps(book, tree, weights, prev_close, groups: list[int], parent: int, k0: int, k1: int,
-               step: int = 1) -> dict[int, dict[int, float]]:
+               step: int = 1, reg: bool = True) -> dict[int, dict[int, float]]:
     """Each group's (and the parent's) index steps over buckets [k0, k1) of a book: `step` buckets a step (1: 5
     minutes, 6: 30 minutes, 0: the whole window), each member's price carried while it does not trade and weighted
-    as the index weights it; a window from the open starts at the previous close. {group: {step: return}}."""
+    as the index weights it; a regular session's window (`reg`) from the open, and any other from its first bucket,
+    starts at the previous close. {group: {step: return}}."""
     if k1 <= k0:
         return {g: {} for g in groups + [parent]}
     span = (k1 - k0) if step <= 0 else step
@@ -110,7 +116,7 @@ def book_steps(book, tree, weights, prev_close, groups: list[int], parent: int, 
         if w <= 0.0:
             continue
         own = next((a for a in tree.anc[i] if a in want), None)
-        last = book.price_at(i, k0 - 1) if k0 > book.open_k else NAN
+        last = book.price_at(i, k0 - 1) if k0 > (book.open_k if reg else 0) else NAN
         if last != last:
             last = prev_close[i]
         price = last

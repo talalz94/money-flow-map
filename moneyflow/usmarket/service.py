@@ -108,6 +108,23 @@ def _closes(head: dict, cols: dict, d: dt.date) -> dict[str, float]:
     return out
 
 
+OFFICIAL_WITHIN = 0.05          # how far a session's official close may be from its closing bucket's first print
+
+
+def _official(head: dict, cols: dict, d: dt.date, ix: dict[str, int], closes) -> None:
+    """The session's official closes (the daily bars') into its closing auction's bucket, in place: that bucket's first
+    print is often a late trade of the continuous session, not the cross. A stock without a trade there, or whose
+    two prices are further apart (on another scale: a split just in), keeps what it has."""
+    k = bvc.regular_close_k(d)
+    if k >= head["buckets"]:
+        return
+    row = cols["close"][k]
+    for j, s in enumerate(head["symbols"]):
+        i, p = ix.get(s), row[j]
+        if i is not None and p > 0 and closes[i] > 0 and abs(closes[i] / p - 1.0) <= OFFICIAL_WITHIN:   # (NaN: False)
+            row[j] = closes[i]
+
+
 def _rebase(bars: dict, ratio: dict[str, float]) -> None:
     """Bars fetched after a split's ex-date put back on a day file's older scale, in place: prices x the ratio,
     shares / it (the dollars unchanged)."""
@@ -234,6 +251,7 @@ class UsMarketService:
         self.book: B.TodayBook | None = None
         self.past: B.TodayBook | None = None    # the pinned last session's book (its day file), while shown
         self._past_key = None
+        self._closes_of: tuple | None = None    # the daily bars' official closes: (the file's time, columns, by date)
         self.tables: tables.Tables | None = None
         self._tables_stale = True
         self._agg_cache: dict = {}              # date -> (key, DayAgg, closes): a day aggregated once per tree
@@ -800,7 +818,8 @@ class UsMarketService:
 
     def _read_day(self, path: Path, d: dt.date) -> tuple[dict, dict]:
         """A day file on today's scale: its prices divided by each split after its session that its fetch came
-        before (store.read_day: Corrupt is raised). A file from before `fetched_ts`: its time written."""
+        before (store.read_day: Corrupt is raised). A file from before `fetched_ts`: its time written. Its closing
+        prices are the official ones once the daily bars have its session (the next morning)."""
         head, cols = store.read_day(path)
         fetched = head.get("fetched_ts")
         if fetched is None:
@@ -810,7 +829,26 @@ class UsMarketService:
                 fetched = None
         today = self.book.date if self.book is not None else sessions.current_trade_date(self.host.now())
         SP.adjust(head, cols, d, fetched, self.splits, today)
+        got = self._official_of(d)
+        if got is not None:
+            _official(head, cols, d, *got[1:])
         return head, cols
+
+    def _daily_time(self) -> int | None:
+        try:
+            return DY.path(self.base).stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _official_of(self, d: dt.date) -> tuple | None:
+        """(a checksum, {symbol: column}, closes): the daily bars' official closes of session `d`; None while they do
+        not have it. (In the worker: a new file is read here.)"""
+        m = self._daily_time()
+        if self._closes_of is None or self._closes_of[0] != m:
+            self._closes_of = (m, *(DY.closes(self.base) if m is not None else ({}, {})))
+        _, ix, rows = self._closes_of
+        row = rows.get(d.isoformat())
+        return None if row is None else (row[0], ix, row[1])
 
     # ── today's book ─────────────────────────────────────────────────────────────────────────────
     async def _ensure_book(self, td: dt.date) -> None:
@@ -1194,7 +1232,7 @@ class UsMarketService:
         def one(d, prev, prev_key):                 # a day's (key, DayAgg, closes); prev_key None: no anchor
             p = store.day_path(self.base, d)
             try:
-                key = (p.stat().st_mtime_ns, prev_key, tg, sg)
+                key = (p.stat().st_mtime_ns, prev_key, tg, sg, (self._official_of(d) or (None,))[0])
             except OSError:
                 return None
             hit = cache.get(d)
@@ -1215,11 +1253,8 @@ class UsMarketService:
             out[d] = got
             aggs.append(got[1])
             prev = {**prev, **got[2]} if anchored else dict(got[2])
-            prev_d, prev_key = d, (got[0][0], d)
-        try:
-            dkey = (DY.path(self.base).stat().st_mtime_ns, tg)
-        except OSError:
-            dkey = (None, tg)
+            prev_d, prev_key = d, (got[0][0], got[0][-1], d)
+        dkey = (self._daily_time(), tg)
         dly = (self.daily if dkey == self._daily_key else
                await self.off(DY.load, self.base, tree, sym_index, weights))
         await self.off(self.etf.build_tables, today, keep)
@@ -1427,7 +1462,7 @@ class UsMarketService:
             nxt = dt.date.fromisoformat(meta["last"]) + dt.timedelta(days=1)
             start = bvc.day_start(nxt) - 4 * 3600
         symbols = list(self.symbols) if not resplit else list(resplit)
-        meta["tried_ts"] = now
+        meta.update(tried_ts=now, tried_for=want)
         try:
             bars, bad, failed = await DY.fetch(self.host.session, self.host.keys, [s for s in symbols if s not in self.quarantine],
                                                start, end, gate=self._bars("reference"), note=self.budget.note_headers)
@@ -1749,7 +1784,8 @@ class UsMarketService:
 
     def _export_new(self, aggs: list, tree) -> None:
         """data/cache/us/exports/groups_daily.csv: each session's group summary appended once (its manifest:
-        moneyflow.us.export/1, the sessions in it, the size of their nets). Group-level derived figures only."""
+        moneyflow.us.export/1, the sessions in it, the size of their nets), after the daily bars were asked for it:
+        with its official closes. Group-level derived figures only."""
         import csv
         d = self.base / "exports"
         d.mkdir(parents=True, exist_ok=True)
@@ -1758,7 +1794,9 @@ class UsMarketService:
                                                        "sessions": []}
         self._export_size(d, man)
         have = set(man.get("sessions") or [])
-        new = [a for a in aggs if a.date.isoformat() not in have and a.stock_prev and
+        meta = store.read_json(self.base / "daily.json") or {}
+        asked = max(meta.get("last") or "", meta.get("tried_for") or "")
+        new = [a for a in aggs if a.date.isoformat() not in have and a.date.isoformat() <= asked and a.stock_prev and
                any(v == v for v in a.stock_prev.values())]
         if not new:
             return
@@ -1923,7 +1961,7 @@ class UsMarketService:
             m = path.stat().st_mtime_ns
         except OSError:
             return False
-        key = (td, m, self._tree_gen, self._splits_gen)
+        key = (td, m, self._tree_gen, self._splits_gen, self._daily_time())
         if self.past is not None and self._past_key == key:
             return False
         tree, sym_index, n = self.tree, dict(self.sym_index), len(self.symbols)
@@ -2237,7 +2275,8 @@ class UsMarketService:
             ug=reads.lane_sums(ctx[0].window(w.k0, w.k1, un, self._keep(w)), lane)[0] if un is not None else 0.0,
             rel=lambda g, par, x: tbl.rel_read(g, par, w.k0, w.k1, x) if (tbl is not None and len(tbl)) else None,
             steps=lambda gs, par: rotation.excess(
-                rotation.book_steps(ctx[0], self.tree, self.weights, ctx[1], gs, par, w.k0, w.k1, 1), gs, par))
+                rotation.book_steps(ctx[0], self.tree, self.weights, ctx[1], gs, par, w.k0, w.k1, 1,
+                                    reg=w.session == "reg"), gs, par))
 
     def _span_steps(self, w, sp, groups: list[int], par: int) -> dict:
         """1W: 30-minute steps of the window's sessions; 1M: whole sessions (today's part from its book)."""
@@ -2321,7 +2360,8 @@ class UsMarketService:
             if basis != "none" and rows:
                 part = [self.tree.index[i] for i in rotation.eligible(rows, basis)[0]]
                 steps = rd.steps(part, p) if part else {}
-                edge_list, no_edge = rotation.edges(rows, basis, {self.tree.ids[g]: s for g, s in steps.items()})
+                edge_list, no_edge = rotation.edges(rows, basis, {self.tree.ids[g]: s for g, s in steps.items()},
+                                                    "the market" if p == 0 else self.tree.name[p])
                 if w.session != "reg" and basis != "flow":      # (EXT, ALL, NIGHT: no price z at all, warmed up or not)
                     no_edge = {g: ({"code": "session", "text": rotation.EXCLUDED_TEXT["session"]}
                                    if r["code"] == "no_value" else r) for g, r in no_edge.items()}
