@@ -5,7 +5,12 @@
 // map's stream and animation paused meanwhile (app.js: MF.map.stop). Figures are estimates, not cash in or out.
 (function () {
   "use strict";
-  const U = window.MF.util, esc = U.esc, fmtUsd = U.fmtUsd, fmtPct = U.fmtPct, fmtZ = U.fmtZ, cls = U.cls;
+  const U = window.MF.util, esc = U.esc;
+  // (a figure that rounds to zero has no sign and no colour, on either page: never a red −0.0σ)
+  const nil = (v, unit) => v != null && Math.abs(v) < unit / 2;
+  const fmtUsd = (v) => nil(v, 1e3) ? "$0K" : U.fmtUsd(v), fmtZ = (v) => nil(v, 0.1) ? "0.0σ" : U.fmtZ(v);
+  const fmtPct = (v, d = 2) => nil(v, 10 ** -d) ? (0).toFixed(d) + "%" : U.fmtPct(v, d);
+  const cls = (v, unit) => U.cls(nil(v, unit) ? 0 : v);
   const known = (b) => !!b && (b.adv + b.dec + b.unch) > 0;        // (breadth with no return known: a dash, not 0 / 0)
   const tok = new URLSearchParams(location.search).get("token");
   const q = (o) => Object.entries(o).filter(([, v]) => v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")
@@ -82,12 +87,13 @@
 
   // ── data: a Server-Sent Events stream of the snapshot (sent when it changes, at most every 5 s). An open stream
   // counts as a viewer (the service's auto-stop), as the map's WebSocket does; it closes with the view. ─────
-  let es = null, statusTimer = null;
+  let es = null, statusTimer = null, waitTimer = null;
   function open() {
     close();
     if (!S.visible) return;
     S.want = true;
     stale(true);                                    // (until this window's data come: never the last one's as its)
+    waitTimer = setTimeout(() => { if (!S.data && $("usState").hidden) showState("Loading…"); }, 1500);   // (a busy PC: no word, no ring)
     // level=next: what a click on the parent opens, past any only child, in one read
     const my = es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level: "next", parent: S.parent, session: sessOf(), lane: S.lane })}`);
     es.addEventListener("snapshot", (ev) => { if (my === es) try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
@@ -103,7 +109,7 @@
     checkStatus();
   }
   function conn(ok, text) { try { window.MF.util.setConn(ok, text); } catch { /* the map's page only */ } }
-  function close() { if (es) { es.close(); es = null; } clearTimeout(statusTimer); }
+  function close() { if (es) { es.close(); es = null; } clearTimeout(statusTimer); clearTimeout(waitTimer); }
   // a stream the server refused (no reconnecting): why, from the same read over REST
   async function closedStream() {
     try {
@@ -295,8 +301,8 @@
     g.textAlign = "center"; g.font = `600 ${fs}px "Segoe UI", sans-serif`;
     text(nd.name, nd.lx, nd.y + Rn + fs + 3, C.text);
     g.font = `600 ${fs - 1}px Consolas, monospace`; g.textAlign = "left";
-    text(nd.zs, nd.fx, y2, plain ? (r.net_usd == null ? C.muted : r.net_usd >= 0 ? C.in : C.out) : r.flow_z == null ? C.muted : col);
-    text(nd.cs, nd.fx + nd.cx, y2, r.ret_pct == null || Math.abs(r.ret_pct) < 0.005 ? C.muted : r.ret_pct > 0 ? C.in : C.out);
+    text(nd.zs, nd.fx, y2, plain ? (r.net_usd == null || nil(r.net_usd, 1e3) ? C.muted : r.net_usd > 0 ? C.in : C.out) : r.flow_z == null ? C.muted : col);
+    text(nd.cs, nd.fx + nd.cx, y2, r.ret_pct == null || nil(r.ret_pct, 0.01) ? C.muted : r.ret_pct > 0 ? C.in : C.out);
   }
   function fit(g, s, w) {                                  // a label cut to its room
     if (g.measureText(s).width <= w) return s;
@@ -343,13 +349,13 @@
     $("usMarket").innerHTML = `<h3>${esc(levelName())}</h3>` +
       `<div class="row"><span>Dollars traded</span><span>${fmtUsd(pg.gross_usd).replace("+", "")}${pg.rvol != null ? ` · ${pg.rvol.toFixed(2)}× usual` : ""}</span></div>` +
       (sub && pg.share != null ? `<div class="row"><span>Share of the market's dollars</span><span>${(pg.share * 100).toFixed(1)}%</span></div>` : "") +
-      `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(pg.net_usd)}">${fmtUsd(pg.net_usd)}${pg.flow_z != null ? ` (${fmtZ(pg.flow_z)})` : ""}</span></div>` +
-      `<div class="row"><span>Return</span><span class="${cls(pg.ret_pct)}">${fmtPct(pg.ret_pct)}${pg.z != null ? ` (${fmtZ(pg.z)})` : ""}</span></div>` +
+      `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(pg.net_usd, 1e3)}">${fmtUsd(pg.net_usd)}${pg.flow_z != null ? ` (${fmtZ(pg.flow_z)})` : ""}</span></div>` +
+      `<div class="row"><span>Return</span><span class="${cls(pg.ret_pct, 0.01)}">${fmtPct(pg.ret_pct)}${pg.z != null ? ` (${fmtZ(pg.z)})` : ""}</span></div>` +
       (pg.breadth ? `<div class="row"><span>Advancers / decliners</span><span>${known(pg.breadth) ? `${pg.breadth.adv} / ${pg.breadth.dec}` : "—"}${pg.breadth.up_volume_pct != null ? ` · ${pg.breadth.up_volume_pct.toFixed(0)}% up-volume` : ""}</span></div>` : "") +
       (pg.breadth_daily ? `<div class="row"><span>52-week highs / lows</span><span>${pg.breadth_daily.new_highs} / ${pg.breadth_daily.new_lows}</span></div>` +
         `<div class="row"><span>Above 50- / 200-day average</span><span>${pg.breadth_daily.above_50dma_pct == null ? "—" : pg.breadth_daily.above_50dma_pct.toFixed(0) + "%"} / ${pg.breadth_daily.above_200dma_pct == null ? "—" : pg.breadth_daily.above_200dma_pct.toFixed(0) + "%"}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
-      legendHtml(d) + edgesHtml(d, rows) + taxHtml(d) + HOW();
+      legendHtml(d) + edgesHtml(d, rows) + taxHtml(d) + HOW(d);
     const stock = !!d.stocks;
     const head = stock ? ["Stock", "Net $ (est.)", "Dollars", "φ", "Return", "z", "rvol"] : ["Group", "Net $ (est.)", "Flow z", "Dollars", "rvol", "Δ share", "Return", "z", "A / D", "Top (share of net)"];
     const keyOf = { "Net $ (est.)": "net", "Flow z": "flow_z", "Dollars": "gross", "rvol": "rvol", "z": "z" };
@@ -358,20 +364,20 @@
         : S.sort === "z" ? Math.abs(b.z || 0) - Math.abs(a.z || 0) : (b.gross_usd || 0) - (a.gross_usd || 0));
     $("usTable").innerHTML = `<thead><tr>${head.map((h) => `<th${keyOf[h] ? ` data-sort="${keyOf[h]}" class="sortable"` : ""}>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
       sorted.map((r) => stock
-        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.symbol)}${r.approx ? ` <span class="muted" title="${esc(placedBy(r))}">approx.</span>` : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
-          `<td>${r.phi == null ? "—" : fmtPct(r.phi * 100)}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
+        ? `<tr data-sym="${esc(r.symbol)}" class="tap"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.symbol)}${r.approx ? ` <span class="muted" title="${esc(placedBy(r))}">approx.</span>` : ""} <span class="muted">${esc((r.name || "").slice(0, 28))}</span></td><td class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
+          `<td>${r.phi == null ? "—" : fmtPct(r.phi * 100)}</td><td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td></tr>`
         : `<tr data-id="${esc(r.id)}" class="drill"><td>${(r.est_share || 0) > 0.1 ? "≈ " : ""}${esc(r.name)}${r.thin ? ' <span class="muted">thin</span>' : ""}${r.dominance && r.dominance.dominated ? ` <span class="muted">◐ ${esc((r.top[0] || {}).symbol || "")}</span>` : ""}</td>` +
-          `<td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
+          `<td class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z, 0.1)}">${fmtZ(r.flow_z)}</td><td>${fmtUsd(r.gross_usd).replace("+", "")}</td>` +
           `<td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td>${r.delta_share == null ? "—" : fmtPct(r.delta_share * 100, 1)}</td>` +
-          `<td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${known(r.breadth) ? `${r.breadth.adv} / ${r.breadth.dec}` : "—"}</td>` +
+          `<td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${known(r.breadth) ? `${r.breadth.adv} / ${r.breadth.dec}` : "—"}</td>` +
           `<td>${(r.top || []).slice(0, 2).map((t) => `${esc(t.symbol)}${t.share_of_net != null ? ` ${(t.share_of_net * 100).toFixed(0)}%` : ""}`).join(", ")}</td></tr>`).join("") + "</tbody>";
     const ea = d.etf_activity;
     $("usEtf").hidden = !(ea && ea.rows && ea.rows.length);
     if (ea && ea.rows) {
       $("usEtf").innerHTML = `<h3>${esc(ea.title)}</h3><table class="us-table"><thead><tr><th>Fund</th><th>Net $ (est.)</th><th>Flow z</th><th>Dollars</th><th>rvol</th><th>Return</th></tr></thead><tbody>` +
         ea.rows.slice().sort((a, b) => (b.gross_usd || 0) - (a.gross_usd || 0)).map((r) =>
-          `<tr><td>${esc(r.symbol)} <span class="muted">${esc(r.name)}</span></td><td class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z)}">${fmtZ(r.flow_z)}</td>` +
-          `<td>${fmtUsd(r.gross_usd).replace("+", "")}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}</td></tr>`).join("") +
+          `<tr><td>${esc(r.symbol)} <span class="muted">${esc(r.name)}</span></td><td class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z, 0.1)}">${fmtZ(r.flow_z)}</td>` +
+          `<td>${fmtUsd(r.gross_usd).replace("+", "")}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td></tr>`).join("") +
         `</tbody></table><div class="note muted">A fund's trading, not its creations and redemptions; never added into the stock groups.</div>`;
     }
     $("usNotices").innerHTML = (d.notices || []).map(esc).join(" · ");
@@ -429,16 +435,25 @@
   const fold = (key, title, html, css = "") =>
     `<details class="note us-fold ${css}" data-k="${key}"${S.open[key] ? " open" : ""}><summary>${esc(title)}</summary>${html}</details>`;
   $("usMarket").addEventListener("toggle", (e) => { const k = e.target.dataset && e.target.dataset.k; if (k) S.open[k] = e.target.open; }, true);
-  const legendHtml = (d) => d.stocks
-    ? `<div class="note us-legend"><b class="up">Green</b>: net buying (est.). <b class="down">Red</b>: net selling. Size: dollars traded.</div>` +
-      `<div class="note muted">Estimated from prices and volume: one stock's side is right about 6 times in 10 (a coin toss has 5). It says what has happened, not what comes next.</div>`
-    : `<div class="note us-legend"><b class="up">Green</b>: more buying than usual for that group. <b class="down">Red</b>: more selling. Size: dollars traded.</div>` +
-      `<div class="note muted">Estimated from prices and volume: a sector's colour is right about 7 times in 10. It says what has happened, not what comes next.</div>`;
-  const HOW = () => fold("how", "How to read it, and how far to trust it",
+  // how far to trust the colours, by session: set against signed trades (README 3.10). At night nothing can check them:
+  // most trades print between the bid and the ask, and the two ways of telling a trade's side disagree
+  const trust = (d) => {
+    const who = d.stocks ? "one stock's side" : "a sector's colour", n = d.stocks ? 6 : 7;
+    if (d.session === "night") return "Estimated from prices and volume, and a weak guess at night: trading is thin, and who bought cannot be checked. Look at the dollars and returns first.";
+    return "Estimated from prices and volume while the session trades: " + (d.session === "ext"
+      ? `before the open ${who} is right about ${n} times in 10, with the hours after the close 5 to 6 (a coin toss has 5).`
+      : `over an hour or a day, ${who} is right about ${n} times in 10${d.stocks ? " (a coin toss has 5)" : ""}.`) + " A jump between two sessions is in the return, not in the colour. It says what has happened, not what comes next.";
+  };
+  const legendHtml = (d) =>
+    `<div class="note us-legend"><b class="up">Green</b>: ${d.stocks ? "net buying (est.)" : "more buying than usual for that group"}. ` +
+    `<b class="down">Red</b>: ${d.stocks ? "net selling" : "more selling"}. Size: dollars traded.</div><div class="note muted">${trust(d)}</div>`;
+  const HOW = (d) => fold("how", "How to read it, and how far to trust it",
     `<p><b>Size</b>: dollars traded. The 15 largest are drawn, the rest summed in one "others" circle; the table lists each.</p>` +
     `<p><b>Colour</b>: flow z, how unusual the window's net buying pressure is against the same hours of the past sessions. Green: more buying than usual for that group; red: more selling; grey: within ±0.5σ. The glow is the stronger the more unusual. A stock's colour is the side of its net buying pressure.</p>` +
+    `<p><b>Green and down?</b> The colour reads the moves while the session trades. The return also counts the jump from one session to the next (news overnight), so a stock can gap down, be bought all day, and show both.</p>` +
     `<p><b>Arrows</b>: rotation, from a group that fell against the others (the red end) to one that rose (the green end). Solid: net buying pressure agrees (below zero at the source, above at the destination). Dashed: only prices say so.</p>` +
     `<p><b>How sure</b>: net buying pressure is estimated from prices and volume, not a count of who bought. Set against signed trades, a sector's colour has the right side about 7 times in 10, over an hour or a whole day; a solid arrow points the right way about 7 in 10 over an hour, a dashed one 6; one stock's net has the right side about 6 in 10 (a coin toss has 5).</p>` +
+    (d.session === "night" ? `<p><b>At night</b>: that was measured by day. At night most trades print between the bid and the ask, so even the trades do not show who bought, and the colours cannot be checked. A stock's night move was, on average, still there at the open; it said nothing about the rest of the day.</p>` : "") +
     `<p><b>Not a forecast</b>: the colours did not foretell the next hour or day, nor the arrows the next day.</p>` +
     `<p>≈ estimated; a dashed ring: mostly estimated.</p>`);
   function edgesHtml(d, rows) {
@@ -568,10 +583,10 @@
   function tipHtml(r) {
     const d = S.data || {};
     return `<b>${esc(r.symbol || r.name)}</b>${r.symbol ? ` <span class="muted">${esc(r.name || "")}</span>` : ` <span class="muted">${r.traded}/${r.members} traded</span>`}` +
-      `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(r.net_usd)}">${fmtUsd(r.net_usd)} · φ ${r.phi == null ? "—" : fmtPct(r.phi * 100)}</span></div>` +
+      `<div class="row"><span>Net buying pressure (est.)</span><span class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)} · φ ${r.phi == null ? "—" : fmtPct(r.phi * 100)}</span></div>` +
       `<div class="row"><span>Flow z</span><span>${fmtZ(r.flow_z)}${r.flow_sigma_method ? ` <span class="muted">(${esc(r.flow_sigma_method)})</span>` : ""}</span></div>` +
       `<div class="row"><span>Dollars traded</span><span>${fmtUsd(r.gross_usd).replace("+", "")}${r.rvol != null ? ` · ${r.rvol.toFixed(2)}× usual` : ""}${r.share != null ? ` · ${(r.share * 100).toFixed(1)}% of the market` : ""}</span></div>` +
-      `<div class="row"><span>Return</span><span class="${cls(r.ret_pct)}">${fmtPct(r.ret_pct)}${r.ret_ew_pct != null ? ` (equal weight ${fmtPct(r.ret_ew_pct)})` : ""} · ${fmtZ(r.z)}</span></div>` +
+      `<div class="row"><span>Return</span><span class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}${r.ret_ew_pct != null ? ` (equal weight ${fmtPct(r.ret_ew_pct)})` : ""} · ${fmtZ(r.z)}</span></div>` +
       (r.top && r.top.length ? `<div class="row"><span>Top by net</span><span>${r.top.map((x) => `${esc(x.symbol)} ${fmtUsd(x.net_usd)}`).join(", ")}</span></div>` : "") +
       ((r.est_share || 0) > 0 ? `<div class="note muted">${(r.est_share * 100).toFixed(0)}% of its dollars are the live estimate (IEX), replaced by full-market data 16-21 min later.</div>` : "") +
       (r.rel_z != null ? `<div class="row"><span>Against ${esc((d.parent_group || {}).name || "its parent")}</span><span>${fmtZ(r.rel_z)}</span></div>` : "") +

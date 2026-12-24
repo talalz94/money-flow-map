@@ -450,6 +450,10 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   minutes (an overnight gap is never booked as flow), σ5 the stock's usual 5-minute move (its daily σ over √78,
   by a time-of-day profile), the 0.2 measured (next point); the closing-auction bucket (16:00-16:05) counts as
   traded, not as pressure. φ is the net as a share of the dollars traded.
+- **Green and down?** The net reads the moves while the session trades; a return also counts the jump between two
+  sessions. From 18 to 23 December 2026 eight large chip stocks lost 4 to 17% in the gaps and gained 6 to 10% while
+  they traded: green or grey, with returns down to -10%. Over that week a coloured stock had the side of its
+  trading-hours move 71% of the time, and of its whole return 63%. The page says so beside the ring.
 - **How good the estimate is.** It was set against the tape: 199 whole sessions of single stocks (19 dates,
   23 Nov to 22 Dec 2026, 16.9 million trades), each trade signed by the quote it met (above the midpoint
   bought, below it sold: itself an estimate, right for most trades). An error is the typical distance from the
@@ -486,7 +490,7 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
 
   So a coloured circle is right about 7 times in 10, over an hour or a whole day; over a day a sector's net holds up
   better than one stock's. The price move alone does about as well: the colour says which way prices moved on volume,
-  and how unusual that is for the group. Two limits:
+  and how unusual that is for the group. Three limits:
   - Green is more buying than usual for that group, not more bought than sold: the trades of both samples net 2-4%
     of the dollars to the sell side on average, signed by the quotes or by the last price change alike.
   - It describes, it does not forecast. A group's flow z over an hour or a day said nothing about its return over
@@ -494,6 +498,21 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
     correlations of -0.01 and +0.01 for the sectors, +0.03 and 0.00 for the groups below them, every 95% range
     holding 0. Nor did the trades themselves: the signed net of these 60 stocks (23 sessions) said nothing about
     their next 5 minutes, half hour, hour or session either.
+  - It is weaker outside regular hours. The same stocks before the open and after the close (22 sessions, 3.2 million
+    trades), and the busiest stocks of 13 nights (7 to 23 December: 98% of the nights' dollars, 12.2 million trades),
+    each trade's side told twice: by the quote it met and by the last price change. By day the two agree (a correlation
+    of 0.91 between a sector's two nets over a session); at night they do not, since spreads are 2 to 6 times wider and
+    most trades print between the bid and the ask, where nothing shows who bought. The page says so on EXT and NIGHT.
+
+    | Window | The two ways agree | A coloured circle is right, by the one / by the other |
+    |---|---|---|
+    | an hour before the open | 0.66 | 75% (69 to 81) / 79% (73 to 85) |
+    | the whole pre-market | 0.83 | 75% (60 to 88) / 73% (56 to 89) |
+    | an hour after the close | 0.51 | 66% (59 to 74) / 69% (61 to 79) |
+    | the whole post-market | 0.37 | 59% (43 to 76) / 59% (39 to 76) |
+    | EXT, both added up | 0.60 | 58% (43 to 78) / 49% (35 to 65) |
+    | an hour of the night | 0.05 | 61% (56 to 66) / 75% (71 to 79) |
+    | a whole night | -0.09 | 48% (36 to 61) / 62% (47 to 74) |
 - **Windows.** TODAY follows the US trade date: REG (09:30 to the close, the auction included), EXT
   (pre- and post-market) or ALL (04:00-20:00). Outside its hours a window shows its last session, marked
   final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
@@ -528,6 +547,10 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
     history and exports hold no night prints. Its return runs from the day session's last price (up to 20:00).
   - **Thin**: on four nights of December 2026 $3.1-4.6 billion traded, in 553-637 of the 1,502 stocks, the ten
     largest 67-69% of it: a group's figures are often one stock's (its largest member's share says so).
+  - **The colours are a weak guess at night** (the table above): look at the dollars and the returns first.
+  - **A night's move lasts to the open, and says no more.** On 13 nights, 351 stocks each: at 9:35 a stock's night move
+    was on average still there (0.96 of it, 0.82 to 1.12), and the rest of the session went the same way 49% of the time
+    (41 to 56). The night's net said nothing about it either.
   - The chip comes on by itself once this plan's data has shown a night's trades (`unverified` until then, in
     the API's `night`); `[us_market] night = "off"` switches it off. The funds' table is the day's only.
 - **Sector ETF activity (trading, not fund flow)**, below the market's sectors (TODAY and 1H): XLK, XLF, XLV,
@@ -2866,10 +2889,17 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
   own bow ran through one circle in five and one label in four); a thick dashed arrow no longer looks solid; a label
   stays readable over an arrow, its name whole where there is room; "Unclassified" with next to no dollars is left to
   the table. Beside it, two short lines say what green and red mean; the long notes are folded under them.
+- Outside regular hours the estimate was then checked too (22 sessions before the open and after the close, 13 nights;
+  section 3.10): good before the open, weak after the close, not to be confirmed at night. "Right about 7 times in 10"
+  stood on every window; each now says its own.
+- A stock can be green and down (it gapped down, then rose while it traded): the page now says that a jump between
+  sessions is in the return, not in the colour.
+- A figure that rounds to zero has no sign and no colour (never a red -0.0σ), whichever page shows the view; "Loading…"
+  stands over the ring when a busy PC takes more than 1.5 seconds to answer (it was an empty card).
 - Dollars just under a unit are rounded into it ($1.0M, not $1000K), on both pages.
 - A new night whose first request comes back without a trade is asked again 5 minutes later during its first hour
   (it was an hour later: the last night would have stayed on screen until then).
-- **Tests: 568 pass** (and 1 skipped on a clean copy).
+- **Tests: 570 pass** (and 1 skipped on a clean copy).
 
 ---
 

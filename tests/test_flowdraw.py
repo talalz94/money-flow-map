@@ -39,6 +39,32 @@ def test_dollars_take_the_next_unit_when_they_round_up_to_it():
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_a_figure_that_rounds_to_zero_has_no_sign_and_no_colour():
+    """In the US view, whichever page shows it (each hands it its own formatters)."""
+    own = re.search(r"  const nil = .*?\n  const cls = [^\n]*\n", (STATIC / "us.js").read_text(encoding="utf-8"), re.S).group(0)
+    for page in ("app.js", "us.html"):
+        text = (STATIC / page).read_text(encoding="utf-8")
+        fns = [re.search(r"const fmtUsd = .*?\n.*?; \};", text).group(0)] + [re.search(rf"const {n} = .*", text).group(0) for n in ("fmtPct", "fmtZ", "cls")]
+        got = run_node("const U = (() => {" + "\n".join(fns) + "\nreturn { fmtUsd, fmtPct, fmtZ, cls }; })();\n" + own + "console.log(JSON.stringify(["
+                       "fmtZ(-0.04), fmtZ(0.06), fmtZ(null), fmtPct(-0.004), fmtPct(-0.02), fmtPct(0.04, 1), fmtUsd(-300), fmtUsd(-93000),"
+                       "cls(-0.04, 0.1), cls(-0.06, 0.1), cls(-300, 1e3), cls(0.02, 0.01), cls(null, 0.1)]))")
+        assert got == ["0.0σ", "+0.1σ", "—", "0.00%", "−0.02%", "0.0%", "$0K", "−$93K", "flat", "down", "flat", "up", "flat"], page
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_how_far_to_trust_the_colours_is_said_for_the_session_shown():
+    """What was measured by day is not said of the night, nor of the hours after the close."""
+    fn = re.search(r"  const trust = .*?\n  \};\n", (STATIC / "us.js").read_text(encoding="utf-8"), re.S).group(0)
+    got = run_node(fn + "const out = {}; for (const s of ['reg', 'all', 'ext', 'night']) out[s] = [trust({ session: s }), trust({ session: s, stocks: [] })];"
+                   "console.log(JSON.stringify(out))")
+    assert "a sector's colour is right about 7 times in 10." in got["reg"][0] and "one stock's side is right about 6 times in 10" in got["reg"][1]
+    assert got["all"] == got["reg"] and "over an hour or a day" in got["reg"][0]
+    assert all("before the open" in t and "with the hours after the close 5 to 6" in t for t in got["ext"])
+    assert all("weak guess at night" in t and "times in 10" not in t for t in got["night"])
+    assert all("A jump between two sessions is in the return, not in the colour." in t for s in ("reg", "ext") for t in got[s])
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_the_rings_places_sizes_order_and_others():
     script = """
 const D = require(process.argv[1]);
@@ -281,3 +307,6 @@ def test_the_us_rings_pointer_handling():
     assert js.count("if (!S.data)") >= 3 and "const d = S.data || {};" in js
     assert "if (!S.motion || !raf) blit();" in js                              # (a hover drawn without arrows)
     assert 'root.classList.contains("us-stale")' in js                        # (no particles over a stale ring)
+    # a slow first answer: a word over the empty card, gone with the data or the view
+    assert 'if (!S.data && $("usState").hidden) showState("Loading…"); }, 1500);' in js and js.count("clearTimeout(waitTimer)") == 1
+    assert "clearTimeout(waitTimer); }" in js.split("function close()")[1].splitlines()[0]
