@@ -14,7 +14,7 @@
     : id.startsWith("us:ind:") ? "industry" : id.startsWith("us:sub:") ? "sub_industry" : "stock";
   const S = { tf: U.store.get("us.tf", "today"), session: U.store.get("us.session", "reg"), lane: U.store.get("us.lane", "live"),
     parent: "us:mkt", crumbs: [{ id: "us:mkt", name: "US market" }], data: null, want: null, rects: [], visible: false,
-    sort: "gross" };
+    sort: "gross", open: {} };
   const root = document.getElementById("usView");
 
   root.innerHTML = `
@@ -187,7 +187,7 @@
     const w = String(r.name || "").split(/[\s,&/-]+/).filter((x) => x && !/^(and|of|the|for|in)$/i.test(x));
     return (w.length === 1 ? w[0].slice(0, 4) : w.slice(0, 4).map((x) => x[0]).join("")).toUpperCase();
   }
-  const RG = { nodes: [], order: {}, layer: document.createElement("canvas"), parts: [], L: null };
+  const RG = { nodes: [], edges: [], order: {}, layer: document.createElement("canvas"), parts: [], L: null };
   function draw() {
     if (!S.data) return;
     const rect = canvas.parentElement.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -195,7 +195,9 @@
     for (const c of [canvas, RG.layer]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
     canvas.style.width = W + "px"; canvas.style.height = H + "px";
     const Rb = narrow ? 15 : Math.max(17, Math.min(34, Math.min(W * 0.6, H) * 0.046));        // (the map's node size)
-    const rows = D.topN(S.data.groups || S.data.stocks || [], RING_MAX);
+    const all = S.data.groups || S.data.stocks || [], total = all.reduce((s, r) => s + (r.gross_usd || 0), 0);
+    // (Unclassified and "other" groups under 0.5% of the level's dollars: the table lists them, the ring leaves them)
+    const rows = D.topN(all.filter((r) => !(/^us:.*(:00|x)$/.test(r.id || "") && (r.gross_usd || 0) < 0.005 * total)), RING_MAX);
     const key = `${S.parent}|${S.tf}|${sessOf()}`;      // (one level's slots kept while it shows: flowdraw.js keepOrder)
     const order = D.keepOrder(RG.order[key], rows.map(idOf));
     RG.order = { [key]: order };
@@ -207,10 +209,13 @@
     const rMax = Math.max(9, Math.min(Rb * 1.45, spacing * 0.36)), rMin = Math.max(6, rMax * 0.36);
     const vmax = Math.max(1, ...rows.map((r) => r.gross_usd || 0)), P = D.ring(n, cx, cy, rx, ry);
     RG.L = { W, H, dpr, narrow, R: Rb, cx, cy, rx, ry, cr: Math.max(28, Math.min(rx, ry) * 0.3),
+      fs: narrow ? 10 : Math.round(Math.max(11, Math.min(13, Rb * 0.4))),
       labelW: Math.max(44, Math.min(narrow ? 84 : 132, spacing * 0.95)) };
     RG.nodes = order.flatMap((id, i) => id == null ? [] :                // (an empty slot: the one a circle left)
       [{ x: P[i].x, y: P[i].y, R: D.radius(byId[id].gross_usd, vmax, rMin, rMax), r: byId[id] }]);
     S.rects = RG.nodes;                                     // (the keys move through them in the ring's order)
+    labels(RG.L);
+    RG.edges = arrows(RG.L, S.data); RG.parts = D.particles(RG.edges);
     drawStatic(); blit();
     if (S.motion) animate();
   }
@@ -220,24 +225,46 @@
     g.setTransform(L.dpr, 0, 0, L.dpr, 0, 0); g.clearRect(0, 0, L.W, L.H);
     g.strokeStyle = "rgba(140,160,190,0.07)"; g.lineWidth = 1;          // (faint rings, as the map's around the Fed)
     for (const k of [0.36, 0.64, 1]) { g.beginPath(); g.ellipse(L.cx, L.cy, L.rx * k, L.ry * k, 0, 0, Math.PI * 2); g.stroke(); }
-    const at = Object.fromEntries(RG.nodes.map((nd) => [idOf(nd.r), nd])), E = [];
-    for (const e of (d.stocks ? [] : d.edges || [])) {
-      const a = at[e.from], b = at[e.to]; if (!a || !b) continue;
-      const c = around(a, b, L), share = Math.max(0.05, e.share || 0);
-      D.edge(g, a, b, c, share, !e.flow_confirmed);
-      E.push({ a, b, c, share });
-    }
-    RG.parts = D.particles(E);
+    for (const e of RG.edges) D.edge(g, e.a, e.b, e.c, e.share, e.dashed);
     centre(g, L, d);
     for (const nd of RG.nodes) node(g, L, nd, idOf(nd.r) === S.hover, idOf(nd.r) === S.selId);
   }
-  function around(a, b, L) {                               // an edge's curve, bowed around the centre's disc
-    const c = D.curve(a, b, 1, L), q = D.qpt(a, c, b, 0.5), need = L.cr + 14;  // (across the ring it passed under it)
-    let dx = q.x - L.cx, dy = q.y - L.cy, d = Math.hypot(dx, dy);
-    if (d >= need) return c;
-    if (d < 1) { const len = Math.hypot(b.x - a.x, b.y - a.y) || 1; dx = -(b.y - a.y) / len; dy = (b.x - a.x) / len; d = 1; }
-    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;        // (the curve's middle, (m + c) / 2, put just outside it)
-    return { x: 2 * (L.cx + (dx / d) * need) - mx, y: 2 * (L.cy + (dy / d) * need) - my };
+  const disc = (nd, pad = 0) => ({ x0: nd.x - nd.R - pad, y0: nd.y - nd.R - pad, x1: nd.x + nd.R + pad, y1: nd.y + nd.R + pad });
+  function labels(L) {                                     // the two lines under each circle: its name (whole where
+    const g = RG.layer.getContext("2d"), NAME = `600 ${L.fs}px "Segoe UI", sans-serif`;     // there is room), its figures
+    const clash = (p, q) => p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1;
+    const put = (nd, w) => {
+      g.font = NAME; nd.name = fit(g, nd.full, w);
+      const lw = g.measureText(nd.name).width;              // (never clipped at the edges)
+      nd.lx = Math.max(lw / 2 + 2, Math.min(L.W - lw / 2 - 2, nd.x));
+      nd.fx = Math.max(2, Math.min(L.W - nd.fw - 2, nd.lx - nd.fw / 2));
+      nd.box = { x0: Math.min(nd.lx - lw / 2, nd.fx), x1: Math.max(nd.lx + lw / 2, nd.fx + nd.fw), y0: nd.y + nd.R + 3, y1: nd.y + nd.R + 2 * L.fs + 8 };
+    };
+    for (const nd of RG.nodes) {
+      const r = nd.r;
+      nd.full = ((r.est_share || 0) > 0.1 ? "≈ " : "") + (r.symbol || r.name || "");
+      nd.zs = r.symbol || r.others ? fmtUsd(r.net_usd) : fmtZ(r.flow_z); nd.cs = fmtPct(r.ret_pct);
+      g.font = `600 ${L.fs - 1}px Consolas, monospace`; nd.cx = g.measureText(nd.zs).width + 7; nd.fw = nd.cx + g.measureText(nd.cs).width;
+      put(nd, L.labelW);
+    }
+    const hub = disc({ x: L.cx, y: L.cy, R: L.cr });
+    for (const nd of RG.nodes) {
+      if (nd.name === nd.full) continue;
+      put(nd, Infinity);
+      if (clash(nd.box, hub) || RG.nodes.some((o) => o !== nd && (clash(nd.box, o.box) || clash(nd.box, disc(o, 2))))) put(nd, L.labelW);
+    }
+  }
+  function arrows(L, d) {                                  // the level's arrows, each routed clear of what is between
+    const at = Object.fromEntries(RG.nodes.map((nd) => [idOf(nd.r), nd]));
+    return (d.stocks ? [] : d.edges || []).flatMap((e) => {
+      const a = at[e.from], b = at[e.to]; if (!a || !b) return [];
+      const share = Math.max(0.05, e.share || 0), pad = 4 + (2 + 11 * share) / 2;
+      const boxes = RG.nodes.flatMap((nd) => {
+        const own = nd === a || nd === b, t = nd.box, lab = { x0: t.x0 - pad, y0: t.y0 - pad, x1: t.x1 + pad, y1: t.y1 + pad, own };
+        return own ? [lab] : [lab, disc(nd, pad)];
+      });
+      return [{ a, b, share, dashed: !e.flow_confirmed, c: D.route(a, b, L, boxes) }];
+    });
   }
   function centre(g, L, d) {                                // the level's own figures, where the map has the Fed
     const pg = d.parent_group || d.market || {}, cr = L.cr, C = D.COL;
@@ -262,18 +289,14 @@
       : D.color(r.flow_z, r.direction);
     D.sphere(g, nd, Rn, { col, z: plain ? null : r.flow_z, dashed: (r.est_share || 0) > 0.5, short: shortName(r) });
     if (sel) { g.strokeStyle = C.text; g.lineWidth = 2; g.beginPath(); g.arc(nd.x, nd.y, Rn + 5, 0, Math.PI * 2); g.stroke(); }
-    const fs = L.narrow ? 10 : Math.round(Math.max(11, Math.min(13, L.R * 0.4)));
-    g.textAlign = "center"; g.fillStyle = C.text; g.font = `600 ${fs}px "Segoe UI", sans-serif`;
-    const name = fit(g, ((r.est_share || 0) > 0.1 ? "≈ " : "") + (r.symbol || r.name || ""), L.labelW), lw = g.measureText(name).width;
-    const lx = Math.max(lw / 2 + 2, Math.min(L.W - lw / 2 - 2, nd.x));          // (never clipped at the edges)
-    g.fillText(name, lx, nd.y + Rn + fs + 3);
-    g.font = `600 ${fs - 1}px Consolas, monospace`;
-    const zs = plain ? fmtUsd(r.net_usd) : fmtZ(r.flow_z), cs = fmtPct(r.ret_pct), wz = g.measureText(zs).width, wc = g.measureText(cs).width, gap = 7;
-    const x0 = Math.max(2, Math.min(L.W - wz - wc - gap - 2, lx - (wz + wc + gap) / 2)), y2 = nd.y + Rn + 2 * fs + 6;
-    g.textAlign = "left";
-    g.fillStyle = plain ? (r.net_usd == null ? C.muted : r.net_usd >= 0 ? C.in : C.out) : r.flow_z == null ? C.muted : col;
-    g.fillText(zs, x0, y2);
-    g.fillStyle = r.ret_pct == null ? C.muted : r.ret_pct >= 0 ? C.in : C.out; g.fillText(cs, x0 + wz + gap, y2);
+    const fs = L.fs, y2 = nd.y + Rn + 2 * fs + 6;             // (laid out by labels())
+    const text = (s, x, y, fill) => { g.strokeText(s, x, y); g.fillStyle = fill; g.fillText(s, x, y); };
+    g.strokeStyle = "rgba(7,9,12,0.88)"; g.lineWidth = 3.5; g.lineJoin = "round";          // (an arrow behind a label never hides it)
+    g.textAlign = "center"; g.font = `600 ${fs}px "Segoe UI", sans-serif`;
+    text(nd.name, nd.lx, nd.y + Rn + fs + 3, C.text);
+    g.font = `600 ${fs - 1}px Consolas, monospace`; g.textAlign = "left";
+    text(nd.zs, nd.fx, y2, plain ? (r.net_usd == null ? C.muted : r.net_usd >= 0 ? C.in : C.out) : r.flow_z == null ? C.muted : col);
+    text(nd.cs, nd.fx + nd.cx, y2, r.ret_pct == null || Math.abs(r.ret_pct) < 0.005 ? C.muted : r.ret_pct > 0 ? C.in : C.out);
   }
   function fit(g, s, w) {                                  // a label cut to its room
     if (g.measureText(s).width <= w) return s;
@@ -326,8 +349,7 @@
       (pg.breadth_daily ? `<div class="row"><span>52-week highs / lows</span><span>${pg.breadth_daily.new_highs} / ${pg.breadth_daily.new_lows}</span></div>` +
         `<div class="row"><span>Above 50- / 200-day average</span><span>${pg.breadth_daily.above_50dma_pct == null ? "—" : pg.breadth_daily.above_50dma_pct.toFixed(0) + "%"} / ${pg.breadth_daily.above_200dma_pct == null ? "—" : pg.breadth_daily.above_200dma_pct.toFixed(0) + "%"}</span></div>` : "") +
       (sub ? `<div class="row muted"><span>US market</span><span>${fmtUsd(m.gross_usd).replace("+", "")} · net ${fmtUsd(m.net_usd)} · ${fmtPct(m.ret_pct)}</span></div>` : "") +
-      edgesHtml(d, rows) + taxHtml(d) +
-      `<div class="note muted">Circle size: dollars traded (the 15 largest; the rest in one "others" circle, each in the table). Colour: flow z, how unusual the window's net buying pressure is (green: more buying than usual for that group, red: more selling; grey within ±0.5σ), the glow the stronger the more unusual; a stock's, the side of its net buying pressure. Arrows: rotation from red (the source) to green (the destination). Net buying pressure is estimated from prices and volume, not a count of who bought. Set against signed trades, a sector's colour has the right side about 7 times in 10, over an hour or a whole day; one stock's net about 2 times in 3 within an hour, little better than chance over a whole day. It says what has happened: it did not foretell the next hour or day. ≈ estimated; a dashed ring: mostly estimated.</div>`;
+      legendHtml(d) + edgesHtml(d, rows) + taxHtml(d) + HOW();
     const stock = !!d.stocks;
     const head = stock ? ["Stock", "Net $ (est.)", "Dollars", "φ", "Return", "z", "rvol"] : ["Group", "Net $ (est.)", "Flow z", "Dollars", "rvol", "Δ share", "Return", "z", "A / D", "Top (share of net)"];
     const keyOf = { "Net $ (est.)": "net", "Flow z": "flow_z", "Dollars": "gross", "rvol": "rvol", "z": "z" };
@@ -391,15 +413,34 @@
   const placedBy = (r) => PLACED[r.class_source] || "Placed by Finnhub (peers or its industry), not by an S&P list";
   function taxHtml(d) {                                   // how much of the dollars is placed approximately
     const t = d.taxonomy || {}, bits = [];
-    const prompt = (t.prompt || t.review) ? `<div class="note us-prompt">${esc(t.prompt || t.review)}</div>` : "";
+    const review = t.review ? `<div class="note us-prompt">${esc(t.review)}</div>` : "";
     if (t.id === "sectors-approx" && t.approx_share) {     // (no contact: the S&P 500 by the SPDR funds, the rest by Finnhub)
       const f = t.ssga_share || 0;
       bits.push(`sectors approximate: ${(f * 100).toFixed(1)}% of the dollars placed by the SPDR sector funds' holdings, ` +
         `${(Math.max(0, t.approx_share - f) * 100).toFixed(1)}% by Finnhub's industry`);
     } else if (t.approx_share) bits.push(`${(t.approx_share * 100).toFixed(1)}% of the dollars in stocks placed approximately (Finnhub)`);
     if (t.unclassified_share) bits.push(`${(t.unclassified_share * 100).toFixed(1)}% Unclassified`);
-    return prompt + (bits.length ? `<div class="note muted">${esc(bits.join(" · "))}</div>` : "");
+    const part = bits.length ? `<div class="note muted">${esc(bits.join(" · "))}</div>` : "";
+    if (!t.prompt) return review + part;
+    const cut = t.prompt.indexOf(": "), title = cut > 0 && cut < 60 ? t.prompt.slice(0, cut) : "About the sectors";
+    return review + fold("tax", title, `<p>${esc(title === t.prompt.slice(0, cut) ? t.prompt.slice(cut + 2) : t.prompt)}</p>${part}`, "us-prompt");
   }
+  // the side panel's words: what the map shows, always there; the longer notes folded, each kept as the reader left it
+  const fold = (key, title, html, css = "") =>
+    `<details class="note us-fold ${css}" data-k="${key}"${S.open[key] ? " open" : ""}><summary>${esc(title)}</summary>${html}</details>`;
+  $("usMarket").addEventListener("toggle", (e) => { const k = e.target.dataset && e.target.dataset.k; if (k) S.open[k] = e.target.open; }, true);
+  const legendHtml = (d) => d.stocks
+    ? `<div class="note us-legend"><b class="up">Green</b>: net buying (est.). <b class="down">Red</b>: net selling. Size: dollars traded.</div>` +
+      `<div class="note muted">Estimated from prices and volume: one stock's side is right about 6 times in 10 (a coin toss has 5). It says what has happened, not what comes next.</div>`
+    : `<div class="note us-legend"><b class="up">Green</b>: more buying than usual for that group. <b class="down">Red</b>: more selling. Size: dollars traded.</div>` +
+      `<div class="note muted">Estimated from prices and volume: a sector's colour is right about 7 times in 10. It says what has happened, not what comes next.</div>`;
+  const HOW = () => fold("how", "How to read it, and how far to trust it",
+    `<p><b>Size</b>: dollars traded. The 15 largest are drawn, the rest summed in one "others" circle; the table lists each.</p>` +
+    `<p><b>Colour</b>: flow z, how unusual the window's net buying pressure is against the same hours of the past sessions. Green: more buying than usual for that group; red: more selling; grey: within ±0.5σ. The glow is the stronger the more unusual. A stock's colour is the side of its net buying pressure.</p>` +
+    `<p><b>Arrows</b>: rotation, from a group that fell against the others (the red end) to one that rose (the green end). Solid: net buying pressure agrees (below zero at the source, above at the destination). Dashed: only prices say so.</p>` +
+    `<p><b>How sure</b>: net buying pressure is estimated from prices and volume, not a count of who bought. Set against signed trades, a sector's colour has the right side about 7 times in 10, over an hour or a whole day; a solid arrow points the right way about 7 in 10 over an hour, a dashed one 6; one stock's net has the right side about 6 in 10 (a coin toss has 5).</p>` +
+    `<p><b>Not a forecast</b>: the colours did not foretell the next hour or day, nor the arrows the next day.</p>` +
+    `<p>≈ estimated; a dashed ring: mostly estimated.</p>`);
   function edgesHtml(d, rows) {
     const E = d.edges || [];
     if (d.stocks) return "";
@@ -407,8 +448,8 @@
     const basis = d.edges_basis === "flow" ? "by flow z" : d.edges_basis === "absolute" ? "by z" : "relative to " + esc((d.parent_group || {}).name || "the market");
     if (!E.length) return `<div class="note muted">No rotation arrows (${basis}): hover a circle for why.</div>`;
     return `<h3 style="margin-top:12px">Rotation (${basis})</h3>` + E.map((e) =>
-      `<div class="row"><span>${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}</span><span>${e.weight.toFixed(2)}${e.flow_confirmed ? " · flow-confirmed" : " · price only"}</span></div>`).join("") +
-      `<div class="note muted">Inferred, never observed: solid when net buying pressure agrees (the source sold, the destination bought), dashed when only prices say so.</div>`;
+      `<div class="row"><span>${esc(nm[e.from] || e.from)} → ${esc(nm[e.to] || e.to)}</span><span class="us-nowrap">${e.weight.toFixed(2)} · ${e.flow_confirmed ? "solid" : "dashed"}</span></div>`).join("") +
+      `<div class="note muted">Inferred, never observed. Solid: net buying pressure agrees; dashed: only prices say so.</div>`;
   }
 
   // ── interaction ────────────────────────────────────────────────────────────────────────

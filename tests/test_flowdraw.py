@@ -79,6 +79,44 @@ console.log(JSON.stringify({
     assert j["col"] == ["#8b97a8", "#22d38a", "#ff4d6d", "#8b97a8"]
 
 
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_rings_arrows_keep_clear():
+    """An arrow between any two circles of the US ring crosses no other circle, no other label, not the centre, and
+    stays inside the card (the map's own bow ran through one circle in five, and one label in four)."""
+    script = """
+const D = require(process.argv[1]), out = [];
+for (const [W, H, n] of [[970, 567, 11], [970, 567, 16], [1140, 680, 12], [700, 420, 11]]) {
+  const Rb = Math.max(17, Math.min(34, Math.min(W * 0.6, H) * 0.046)), top = Rb * 1.5 + 6, bot = Rb * 1.3 + 38, fs = 12;
+  const L = { W, H, R: Rb, cx: W / 2, cy: top + (H - top - bot) / 2, rx: W / 2 - 70, ry: (H - top - bot) / 2 }; L.cr = L.ry * 0.3;
+  const lw = Math.min(132, (2 * Math.PI * L.ry / n) * 0.95), hits = { circle: 0, label: 0, centre: 0, out: 0 };
+  const P = D.ring(n, L.cx, L.cy, L.rx, L.ry).map((p, i) => ({ x: p.x, y: p.y, R: D.radius(n - i, n, Rb * 0.5, Math.min(Rb * 1.45, lw * 0.38)) }));
+  for (const p of P) { const x = Math.max(lw / 2 + 2, Math.min(W - lw / 2 - 2, p.x)); p.box = { x0: x - lw / 2, x1: x + lw / 2, y0: p.y + p.R + 3, y1: p.y + p.R + 2 * fs + 8 }; }
+  for (const a of P) for (const b of P) {
+    if (a === b) continue;
+    const grow = (r, own) => ({ x0: r.x0 - 6, y0: r.y0 - 6, x1: r.x1 + 6, y1: r.y1 + 6, own });
+    const c = D.route(a, b, L, P.flatMap((p) => p === a || p === b ? [grow(p.box, true)] : [grow(p.box), grow({ x0: p.x - p.R, y0: p.y - p.R, x1: p.x + p.R, y1: p.y + p.R })]));
+    const h = { circle: 0, label: 0, centre: 0, out: 0 };
+    for (let k = 1; k < 100; k++) {
+      const q = D.qpt(a, c, b, k / 100);
+      if (Math.hypot(q.x - L.cx, q.y - L.cy) < L.cr) h.centre = 1;
+      if (q.x < 0 || q.y < 0 || q.x > W || q.y > H) h.out = 1;
+      for (const p of P) if (p !== a && p !== b) {
+        if (Math.hypot(q.x - p.x, q.y - p.y) < p.R) h.circle = 1;
+        if (q.x > p.box.x0 && q.x < p.box.x1 && q.y > p.box.y0 && q.y < p.box.y1) h.label = 1;
+      }
+    }
+    for (const k in h) hits[k] += h[k];
+  }
+  out.push(hits);
+}
+console.log(JSON.stringify(out));
+"""
+    for hits in run_node(script):
+        assert hits == {"circle": 0, "label": 0, "centre": 0, "out": 0}
+    us = (STATIC / "us.js").read_text(encoding="utf-8")
+    assert "D.route(a, b, L, boxes)" in us and "D.curve(" not in us
+
+
 # 68fbb06's app.js (the map before its drawing moved): its curve over S.layout, its particles, its node's glow,
 # sphere, ring and short name, its edge and its frame's particles, with hexA and the node's colour as inputs
 OLD_MAP = """
@@ -197,7 +235,7 @@ for (let i = 0; i < 500; i++) {
   D.edge(A.g, pa, pb, c, share, false); oldEdge(B.g, pa, pb, c, share);
   edgeSame += JSON.stringify(A.ops) === JSON.stringify(B.ops); edgeN++;
 }
-const dashed = rec(); D.edge(dashed.g, { x: 0, y: 0 }, { x: 10, y: 0 }, { x: 5, y: 5 }, 0.3, true);
+const dashed = rec(); for (const s of [0.05, 0.3, 1]) D.edge(dashed.g, { x: 0, y: 0 }, { x: 10, y: 0 }, { x: 5, y: 5 }, s, true);
 let frameSame = 0;
 for (const t of [0, 0.37, 1.9, 12.25, 3600.5]) {
   const A = rec(), B = rec(); D.drawParticles(A.g, parts, t); oldFrame(B.g, partsRef, t);
@@ -212,8 +250,10 @@ console.log(JSON.stringify({ curveDiff, curveN, ring: [ring, ringRef], partsSame
     assert j["partsSame"] and j["partsN"] > 300                               # (count, speed and size by share)
     assert j["sphereSame"] == j["sphereN"] == 1050, j["firstDiff"]            # (glow, body, ring, dash, short name)
     assert j["edgeSame"] == j["edgeN"] == 500 and j["frameSame"] == 5
-    stroke = [op for op in j["dashed"] if op[0] == "stroke"][0]
-    assert stroke[4] == [9, 7]                                                # (the US view's unconfirmed rotation)
+    strokes = [op for op in j["dashed"] if op[0] == "stroke"]                 # (the US view's "only prices say so")
+    assert [op[2] for op in strokes] == [2.55, 5.3, 13]
+    for _, _, width, cap, (dash, gap) in strokes:                             # the round ends eat a width of each gap:
+        assert cap == "round" and gap - width >= 6 and dash > 0               # the widest looked solid (gaps of 7 px)
 
 
 def test_the_dark_cards_keep_the_dark_themes_colours_in_the_light_theme():

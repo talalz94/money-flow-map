@@ -58,7 +58,7 @@
     const al = 0.4 + 0.5 * Math.min(1, share * 4);                // (even a minor flow stays readable)
     grad.addColorStop(0, `rgba(255,77,109,${al})`); grad.addColorStop(1, `rgba(34,211,138,${al})`);
     g.strokeStyle = grad; g.lineWidth = 2 + 11 * share; g.lineCap = "round";
-    if (dashed) g.setLineDash([9, 7]);
+    if (dashed) g.setLineDash([8, 6 + 1.5 * g.lineWidth]);          // (the round ends eat a line's width of each gap)
     g.beginPath(); g.moveTo(pa.x, pa.y); g.quadraticCurveTo(c.x, c.y, pb.x, pb.y); g.stroke();
     if (dashed) g.setLineDash([]);
   }
@@ -91,6 +91,29 @@
     }
     return out;
   }
+  // an arrow's control point on the ring: of a fan of curves, bowed either way, the one that crosses the least of
+  // `boxes` ([{x0, y0, x1, y1, own}]: the circles and labels it should clear; own: its two ends' labels, which count
+  // less), keeps off the centre's disc and inside the card, and is nearest the map's own bow
+  function route(a, b, L, boxes) {
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+    const most = 1.9 * Math.min(L.rx, L.ry), bow = Math.min(90, len * 0.16), N = 48;
+    const side = ((mx - L.cx) * -dy + (my - L.cy) * dx) >= 0 ? 1 : -1;      // (away from the centre, as the map bows)
+    let best = null;
+    for (let i = 0; i <= 40; i++) {
+      const off = side * (i % 2 ? -1 : 1) * (Math.ceil(i / 2) / 20) * most;
+      const c = { x: mx - (dy / len) * off, y: my + (dx / len) * off };
+      let cost = 1.5 * Math.abs(Math.abs(off) - bow) / most;
+      for (let k = 1; k < N; k++) {
+        const q = qpt(a, c, b, k / N);
+        if (Math.hypot(q.x - a.x, q.y - a.y) < a.R || Math.hypot(q.x - b.x, q.y - b.y) < b.R) continue;
+        if (Math.hypot(q.x - L.cx, q.y - L.cy) < L.cr + 12) cost += 2;
+        if (q.x < 6 || q.y < 6 || q.x > L.W - 6 || q.y > L.H - 6) cost += 3;
+        for (const r of boxes) if (q.x > r.x0 && q.x < r.x1 && q.y > r.y0 && q.y < r.y1) cost += r.own ? 0.4 : 1;
+      }
+      if (!best || cost < best.cost - 1e-9) best = { cost, c };
+    }
+    return best.c;
+  }
   // the rows a ring shows: the n largest by dollars traded, and past them one "others" node that sums the rest
   // (a stock row has no members or traded counts: one member, traded, as only traded rows are drawn; no share)
   function topN(rows, n) {
@@ -115,7 +138,7 @@
   // a node's radius: its area by the dollars traded, from rMin (none) to rMax (the largest)
   const radius = (v, vmax, rMin, rMax) => rMin + (rMax - rMin) * Math.sqrt(Math.max(0, v || 0) / (vmax || 1));
 
-  const api = { COL, hexA, qpt, color, curve, sphere, edge, particles, drawParticles, ring, topN, keepOrder, radius };
+  const api = { COL, hexA, qpt, color, curve, sphere, edge, particles, drawParticles, ring, route, topN, keepOrder, radius };
   root.MFDraw = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

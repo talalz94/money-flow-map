@@ -30,6 +30,10 @@
 .us-side h3 { margin: 0 0 8px; font: 600 13px var(--wide); }
 .us-side .row, .tip .row { display: flex; justify-content: space-between; gap: 10px; font: 12px var(--sans); padding: 3px 0; }
 .us-side .note { margin-top: 10px; font: 11px var(--sans); line-height: 1.45; }
+.us-side .us-legend { font-size: 12px; }
+.us-nowrap { white-space: nowrap; }
+.us-fold summary { cursor: pointer; color: var(--text); }
+.us-fold p { margin: 6px 0 0; color: var(--muted); }
 .us-tablewrap { overflow-x: auto; padding: 6px; }
 .us-table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
 .us-table th { text-align: left; color: var(--muted); font: 600 11px var(--sans); padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }

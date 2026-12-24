@@ -437,7 +437,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   sessions (green: more buying than usual for that group, red: more selling, grey within ±0.5σ), the glow the
   stronger the more unusual; a stock has no z
   of its own, so its colour is the side of its net buying pressure (|φ| 0.4% or more) and its label says its
-  net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each);
+  net dollars. The 15 largest are drawn and the rest summed in one "others" circle (the table lists each; an
+  Unclassified or "other" group under 0.5% of the level's dollars is left to the table);
   each circle keeps its place while the level shows (a newcomer takes the place of one that left). Click to
   drill down (a level with a single group is skipped); the breadcrumb, Back or Escape goes up. Beside it, the
   group's own figures and the market's; below, a table: the net dollars, flow z,
@@ -471,16 +472,17 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   5 minutes, against 0.33 on the same windows; six other ways to add up an hour or a session did no better. Dollars
   traded, returns, rvol and breadth are not estimates of this kind.
   `python -m moneyflow.usmarket tape` measures it again on other stocks and sessions, and adds to its own sample.
-- **How good a sector's colour is.** A second sample: the 12 largest stocks of Energy, Health Care and Utilities, each
-  sector's 12 as one group with its flow z worked out as the view does (63 sector-sessions of 23 sessions,
-  761 stock-sessions, 63 million trades). "Right" is a coloured circle (flow z beyond ±0.5) on the
-  trades' side, against that sector's own average (214 coloured hours, 36 coloured sessions; ranges resample days):
+- **How good a sector's colour is.** A second sample: 12 stocks each of five sectors (the largest of Energy, Health
+  Care, Utilities and Financials, mid-sized ones of Technology), each 12 as one group with its flow z worked out as
+  the view does (90 sector-sessions of 27 sessions, 1,094 stock-sessions, 105 million trades). "Right" is a
+  coloured circle (flow z beyond ±0.5) on the trades' side, against that sector's own average (280 coloured hours,
+  48 coloured sessions; ranges resample days):
 
   | Over | Correlation, a sector's net | One stock's net | A coloured circle is right | By the price move's z instead |
   |---|---|---|---|---|
-  | 5 minutes | 0.44 (0.40 to 0.48) | 0.38 (0.37 to 0.39) | 77% (75 to 79) | 77% (75 to 79) |
-  | an hour | 0.29 (0.19 to 0.38) | 0.24 (0.20 to 0.27) | 66% (60 to 72) | 68% (62 to 74) |
-  | a session | 0.46 (0.29 to 0.66) | 0.16 (0.09 to 0.23) | 75% (62 to 86) | 62% (47 to 78) |
+  | 5 minutes | 0.47 (0.44 to 0.50) | 0.37 (0.37 to 0.38) | 78% (76 to 79) | 78% (76 to 80) |
+  | an hour | 0.34 (0.26 to 0.41) | 0.25 (0.22 to 0.28) | 69% (64 to 73) | 69% (64 to 74) |
+  | a session | 0.44 (0.29 to 0.61) | 0.22 (0.15 to 0.28) | 71% (60 to 82) | 61% (47 to 78) |
 
   So a coloured circle is right about 7 times in 10, over an hour or a whole day; over a day a sector's net holds up
   better than one stock's. The price move alone does about as well: the colour says which way prices moved on volume,
@@ -490,8 +492,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   - It describes, it does not forecast. A group's flow z over an hour or a day said nothing about its return over
     the next hour (19 sessions) or the next day (202 days, the same formula on daily bars), less the market's: rank
     correlations of -0.01 and +0.01 for the sectors, +0.03 and 0.00 for the groups below them, every 95% range
-    holding 0. Nor did the trades themselves: the signed net of these 36 stocks said nothing about their next 5
-    minutes, half hour, hour or session either.
+    holding 0. Nor did the trades themselves: the signed net of these 60 stocks (23 sessions) said nothing about
+    their next 5 minutes, half hour, hour or session either.
 - **Windows.** TODAY follows the US trade date: REG (09:30 to the close, the auction included), EXT
   (pre- and post-market) or ALL (04:00-20:00). Outside its hours a window shows its last session, marked
   final, with the next open in your time ("LAST SESSION · Tue 1 Dec · regular · final · next session Wed
@@ -504,7 +506,8 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   RMS ÷ √sessions: an iid approximation, which persistent flow makes understate σ (it says so). rvol
   compares the earlier blocks of as many sessions, each cut at the same clock time on its last (1M: a year
   of daily bars, completed sessions); z divides by the daily returns' RMS × √sessions (1M: a year's).
-- **Beside the ring**: the group's own figures with the market's, its members at a 52-week high and low
+- **Beside the ring**: what the colours mean, with the longer notes folded under it (how to read the map and how
+  far to trust it; how the sectors were placed); the group's own figures with the market's, its members at a 52-week high and low
   and the share above their 50- and 200-day averages (as of the last session, from the daily bars), and on
   TODAY a strip of today's 5-minute net buying pressure under today's line against its usual range (the
   same clock's p10-p90 over the past sessions).
@@ -534,13 +537,21 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   groups; leveraged and inverse funds left out.
 - **Rotation arrows** between the circles of a level (the 11 sectors, or a group's children), as the map draws
   its own (red at the source to green at the destination, wider with the weight, the map's particles when
-  MOTION is on; an arrow to a group summed in "others" is listed under the ring, not drawn) (section 3.4's rule, unchanged): from groups that fell against their parent to groups that rose
+  MOTION is on; each led clear of the other circles, their labels and the centre; an arrow to a group summed in
+  "others" is listed beside the ring, not drawn) (section 3.4's rule, unchanged): from groups that fell against
+  their parent to groups that rose
   against it, each group's move in its own σ (`rel_z`: its return less the parent's, over that excess's
   typical move in the same window), weighted by how oppositely they moved step by step (5-minute steps for
   TODAY and 1H, 30-minute for 1W, whole sessions for 1M); at most 8, 3 a group. **Solid** when net buying
   pressure agrees (the source's net negative, the destination's positive), **dashed** when only prices say
   so. Left out: Unclassified and "other" groups, a group whose top stock carries over 80% of its dollars,
-  one priced under 80% of its weight. A circle without an arrow says why. Inferred, never observed.
+  one priced under 80% of its weight. A circle without an arrow says why. Inferred, never observed. Set
+  against the five sectors' signed trades (above), an arrow drawn by this rule pointed the right way (the
+  destination's net, against its own average, above the source's) 65% of the time over an hour (82 arrows on
+  18 days; 50 to 78): a solid one 69% (53 to 88), a dashed one 59% (30 to 78), hardly better than a coin toss;
+  over half a session 76% (34 arrows; 57 to 89). Arrows do not forecast: the day after one, the destination
+  beat the source 50% of the time between sectors (1,196 arrows on 189 days) and 49% between industry groups
+  (3,511).
 - **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
   *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
@@ -2846,14 +2857,19 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
 - How a trade is signed mattered as much as the formula: by the quote at the trade's own time, buys that lifted the
   ask read as sells (an exchange stamps the new quote first). An exchange's trades are at the bid or the ask most
   often 0.05 ms before their time (58%, 54% at the time itself), off-exchange ones around 1 ms.
-- A sector's colour was then set against the trades as well (63 sector-sessions; section 3.10's second table): right
-  about 7 times in 10 over an hour or a whole day. A first look at 20 of them had said 9 in 10 for a day. What the
-  colour means, and that it does not forecast, is now said on the page.
+- A sector's colour and the arrows were then set against the trades as well (90 sector-sessions; section 3.10): a
+  coloured circle is right about 7 times in 10 over an hour or a whole day (a first look at 20 sector-sessions had
+  said 9 in 10 for a day), a solid arrow about 7 in 10 over an hour, a dashed one 6. What they mean, and that they
+  do not forecast, is now said on the page.
 - `python -m moneyflow.usmarket tape` measures it again (section 10's tools).
+- The US ring reads more easily. An arrow is led clear of the other circles, their labels and the centre (the map's
+  own bow ran through one circle in five and one label in four); a thick dashed arrow no longer looks solid; a label
+  stays readable over an arrow, its name whole where there is room; "Unclassified" with next to no dollars is left to
+  the table. Beside it, two short lines say what green and red mean; the long notes are folded under them.
 - Dollars just under a unit are rounded into it ($1.0M, not $1000K), on both pages.
 - A new night whose first request comes back without a trade is asked again 5 minutes later during its first hour
   (it was an hour later: the last night would have stayed on screen until then).
-- **Tests: 567 pass** (and 1 skipped on a clean copy).
+- **Tests: 568 pass** (and 1 skipped on a clean copy).
 
 ---
 
