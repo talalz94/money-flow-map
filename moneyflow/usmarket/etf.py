@@ -12,7 +12,8 @@ import datetime as dt
 import math
 from pathlib import Path
 
-from . import book as B, bvc, reads, sessions, store, tables, tree as T
+from .. import stats
+from . import book as B, bvc, reads, sessions, signed, store, tables, tree as T
 
 ETFS = {"XLK": "Technology", "XLF": "Financials", "XLV": "Health Care", "XLE": "Energy",
         "XLP": "Consumer Staples", "XLI": "Industrials", "XLY": "Consumer Discretionary", "XLU": "Utilities",
@@ -28,7 +29,8 @@ NAN = float("nan")
 
 
 class EtfLayer:
-    def __init__(self, base: Path):
+    def __init__(self, base: Path, by_trades: bool = False):
+        self.by_trades = by_trades              # their net from their own trades (signed.py), where those are in
         self.symbols = list(ETFS)
         self.sym_index = {s: i for i, s in enumerate(self.symbols)}
         codes = [f"e{i:x}" if i < 16 else f"f{i - 16:x}" for i in range(len(self.symbols))]
@@ -48,6 +50,7 @@ class EtfLayer:
         self.tail: dict[tuple[int, int], dict] = {}
         self._past: tuple | None = None
         self._sig = None                        # (today, the day files' dates and times): rebuilt when it changes
+        self._signed: dict[dt.date, signed.Day] = {}    # each session's nets by the funds' own trades (signed.py)
 
     # ── the book ─────────────────────────────────────────────────────────────────────────────────
     def ensure_book(self, td: dt.date) -> None:
@@ -188,10 +191,33 @@ class EtfLayer:
                     px, p0 = a.stock_px.get(s), a.stock_prev.get(s)
                     if px is not None and p0 and p0 == p0 and p0 > 0 and px[a.close_k] == px[a.close_k]:
                         rets[s].append(math.log(px[a.close_k] / p0))
-            from .. import stats
             self.s5 = [(stats.robust_rms(rets[s]) if len(rets[s]) >= 5 else SIGMA_DAILY) / math.sqrt(78)
                        for s in self.symbols]
         self._past = None
+
+    # ── the net by their own trades ──────────────────────────────────────────────────────────────
+    def day(self, d: dt.date) -> signed.Day:
+        return self._signed.get(d) or self._signed.setdefault(d, signed.Day(self.base, d))
+
+    def net_to(self, w) -> int | None:
+        """The bucket a window's net is their own trades' up to (what follows, and the extended hours: the bars' estimate).
+        None: all of it is the bars'."""
+        if not self.by_trades or w.dates or w.session not in ("reg", "all"):
+            return None
+        k = min(w.k1, self.day(w.trade_date).k)
+        return k if k > max(w.k0, bvc.REG_OPEN_K) else None
+
+    def _flow_z(self, i: int, w, phi: float | None, tbl) -> float | None:
+        """A window's net by trades, as a share of its dollars, over the robust RMS of the same clock window's on the
+        sessions whose trades are in."""
+        close, xs = bvc.regular_close_k(w.trade_date), []
+        for a in tbl.days:
+            d, runs = self.day(a.date), tables.like(close, a, [(w.k0, w.k1)])
+            cum = d.cum(self.symbols[i]) if d.whole and runs is not None else None
+            if cum is not None and (gross := tables.part(a.cum_g[self.group_of[i]], runs, w.frac)) > 0:
+                xs.append(tables.part(cum, runs, w.frac) / gross)
+        rms = stats.robust_rms(xs) if len(xs) >= tables.MIN_Z_DAYS else None
+        return phi / rms if (rms and phi is not None) else None
 
     # ── reads ────────────────────────────────────────────────────────────────────────────────────
     def _book_for(self, td: dt.date):
@@ -227,6 +253,8 @@ class EtfLayer:
         bk, prev, tbl = got
         bk = book or bk
         stocks = reads.stock_rows(bk, w.k0, w.k1, prev, keep, lane)
+        to, lo = self.net_to(w), max(w.k0, bvc.REG_OPEN_K)
+        rest = None if to is None else bk.stock_sums(w.k0, w.k1, lambda k: not lo <= k < to and (keep is None or keep(k)))
         out = []
         for i, s in enumerate(self.symbols):
             g = self.group_of[i]
@@ -236,6 +264,11 @@ class EtfLayer:
             if tbl is not None and len(tbl) and w.session == "reg":
                 ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
                 base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac, bvc.regular_close_k(w.trade_date))
+            if to is not None and (cum := self.day(w.trade_date).cum(s)) is not None:
+                r["net_usd"] = cum[to] - cum[lo] + reads.lane_sums(rest[i], lane)[1]
+                r["phi"] = B.phi(r["net_usd"], r["gross_usd"])
+                if base:
+                    base["flow_z"] = self._flow_z(i, w, r["phi"], tbl)
             out.append({"id": f"us:etf:{s}", "symbol": s, "name": ETFS[s], "gross_usd": r["gross_usd"],
                         "net_usd": r["net_usd"], "phi": r["phi"], "est_share": r["est_share"], "ret_pct": r["ret_pct"],
                         "rvol": base.get("rvol"), "flow_z": base.get("flow_z"), "z": base.get("z"),

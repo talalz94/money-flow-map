@@ -137,6 +137,20 @@ class _BinResp(_Resp):
         return self._data
 
 
+def trades_of(sym: str, t0: float, t1: float) -> list[dict]:
+    """A fund's single trades from t0 to t1 (both counted, as Alpaca does), one every 75 s of the regular session: a price that wobbles
+    by a few cents, some twice the same, odd lots; now and then a late print far off the market (never to be counted)."""
+    out, n = [], math.ceil(t0 / 75.0)
+    while n * 75.0 <= t1:
+        t, h = n * 75.0, (n * 7919 + 104729 * _ix(sym)) % 1009
+        if clock.us_equity_session(t) == "regular":
+            late = h % 31 == 0
+            out.append({"t": clock.iso(t), "x": "V" if h % 11 == 0 else "D", "p": round(price(sym, t) * (1.2 if late else 1.0) + (h % 5) / 100.0, 2),
+                        "s": 10 + h, "c": ["@", "Z"] if late else ["@", "I"] if h < 90 else ["@"], "i": n, "z": "B"})
+        n += 1
+    return out
+
+
 def trades_at_night(sym: str) -> bool:
     """Two stocks in three print in the night session."""
     return sym in SYMBOLS and _ix(sym) % 3 != 0
@@ -156,6 +170,8 @@ class FakeSession:
         self.wiki_status = 200                  # (403: Wikipedia refusing, as it does without a contact)
         self.night = False                      # its SIP bars hold the night session (21:00-04:00) too
         self.bar_queries: list[dict] = []       # the bars asked for: each request's parameters
+        self.trade_queries: list[dict] = []     # ...and the single trades
+        self.trade_page, self.trades_status = 400, 200
 
     def get(self, url, params=None, headers=None, timeout=None):
         if params:
@@ -190,6 +206,8 @@ class FakeSession:
             return _Resp(200, {"parse": {"text": wiki_html(key), "revid": 1}})
         if "/v2/stocks/bars" in url:
             return self._bars(q)
+        if "/v2/stocks/trades" in url:
+            return self._trades(q)
         if "finnhub.io" in url:
             return self._finnhub(urllib.parse.urlsplit(url).path, q, headers or {})
         if "sec.gov" in url:
@@ -258,6 +276,21 @@ class FakeSession:
             return _Resp(200, {"ticker": sym, "name": name, "currency": "USD", "shareOutstanding": shares,
                                "finnhubIndustry": FH_INDUSTRY[SECTORS[i % 11]]})
         return _Resp(404, "{}")
+
+    def _trades(self, q):
+        """SIP's single trades (trades_of), `trade_page` an answer; `trades_status` other than 200: refused."""
+        self.trade_queries.append(q)
+        if self.trades_status != 200:
+            return _Resp(self.trades_status, '{"message":"no"}')
+        t0, t1, at = clock.parse_iso(q["start"]), clock.parse_iso(q["end"]), int(q.get("page_token") or 0)
+        if t1 > self.now() - 15 * 60:
+            return _Resp(403, '{"message":"subscription does not permit querying recent SIP data"}')
+        every = [(s, x) for s in sorted(q["symbols"].split(",")) for x in trades_of(s, t0, t1)]
+        out = {}
+        for s, x in every[at:at + self.trade_page]:
+            out.setdefault(s, []).append(x)
+        nxt = at + self.trade_page
+        return _Resp(200, {"trades": out, "next_page_token": str(nxt) if nxt < len(every) else None})
 
     def _bars(self, q):
         self.bar_queries.append(q)

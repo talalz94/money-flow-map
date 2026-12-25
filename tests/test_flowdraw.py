@@ -67,6 +67,20 @@ def test_how_far_to_trust_the_colours_is_said_for_the_session_shown():
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_funds_table_says_how_far_their_net_is_from_their_own_trades():
+    us = (STATIC / "us.js").read_text(encoding="utf-8")
+    fn = us[us.index("  const nyTime = "):us.index("  function fundsTable(ea)")]
+    at = "2026-12-08T{}:00.000Z".format
+    ask = [[{}, {"window": {"end": at("16:01")}}], [{"net_through": at("15:45")}, {"session": "reg", "window": {"end": at("16:01")}}],
+           [{"net_through": at("15:45")}, {"session": "reg", "window": {"end": at("15:45")}}],
+           [{"net_through": at("15:45"), "through": at("16:01")}, {"session": "all", "window": {"end": at("15:45")}}]]
+    got = run_node(fn + f"console.log(JSON.stringify({json.dumps(ask)}.map(([ea, d]) => netOf(ea, d))))")
+    assert got[0] == "" and "to 10:45 New York; since then estimated from its price." in got[1]
+    assert "New York" not in got[2] and "from the fund's own trades (bought above the last price, sold below it)." in got[2]
+    assert "own trades of the regular session (bought" in got[3] and "to 10:45 New York" in got[3]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
 def test_a_level_without_arrows_says_why_in_a_sentence():
     us = (STATIC / "us.js").read_text(encoding="utf-8")
     fn = us[us.index("  function whyNone(d)"):us.index("  function edgesHtml(d, rows)")]

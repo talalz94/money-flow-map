@@ -49,6 +49,7 @@
     "etf_activity": {"type": "object", "description": "the sector and industry funds' trading (not their creations and redemptions), at the sector level of the market (TODAY and 1H)",
       "required": ["title", "rows"], "properties": {"title": {"type": "string"},
       "through": {"type": "string", "description": "how far the funds' own trades (the map's stream) reach, past the minute estimate; not there: as far as the rest"},
+      "net_through": {"type": "string", "description": "how far net_usd, phi and flow_z are from the funds' own trades (each a buy or a sell by the last price change); what follows, and the extended hours, is the bars' estimate; not there: all of it"},
       "rows": {"type": "array", "items": {"type": "object", "required": ["id", "symbol", "gross_usd", "net_usd"], "properties": {
         "id": {"type": "string"}, "symbol": {"type": "string"}, "name": {"type": "string"}, "gross_usd": {"type": "number"},
         "net_usd": {"type": "number"}, "phi": {"$ref": "#/$defs/num"}, "est_share": {"$ref": "#/$defs/num"},

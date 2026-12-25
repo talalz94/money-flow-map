@@ -100,6 +100,27 @@ async def get(session, path: str, params: dict, keys, *, base: str = DATA_URL, t
     return jsonutil.loads(text), rl, n
 
 
+async def trades(session, keys, symbols: list[str], *, feed: str, start: str, end: str, take, gate=None, note=None,
+                 limit: int = 10000, max_pages: int = 300) -> None:
+    """Every trade of `symbols` from `start` to `end`, a page at a time into `take({symbol: [trade]})`, in a thread (millions
+    a day: never all held). Raises the module's errors: a part of them is no answer."""
+    def page(text: str) -> str | None:
+        j = jsonutil.loads(text)
+        take(j.get("trades") or {})
+        return j.get("next_page_token")
+    q, token = {"symbols": ",".join(symbols), "feed": feed, "start": start, "end": end, "limit": limit, "sort": "asc"}, None
+    for _ in range(max_pages):
+        if gate is not None:
+            await gate()
+        text, rl, _ = await get_text(session, "/v2/stocks/trades", {**q, "page_token": token}, keys, timeout=60.0)
+        if note is not None:
+            note(rl)
+        token = await asyncio.to_thread(page, text)
+        if not token:
+            return
+    raise AlpacaError(f"trades from {start}: more than {max_pages} pages", 200)
+
+
 def _ingest(text: str, out: dict) -> str | None:
     """A bars page into `out` ({symbol: Bars}): its next_page_token. (In a worker thread: a 10,000-bar page's JSON
     and bars are ~0.1-0.3 s of CPU, held the map's tick while parsed on the event loop.)"""

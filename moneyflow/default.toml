@@ -23,6 +23,8 @@ enabled = false
 fund_stream = true                # while you watch its live estimate, the sector funds' trades come over the map's
                                   # own Alpaca stream too, on the channels the map's symbols leave free (30 in all on
                                   # the free plan; the map's come first and never wait). false: every minute only
+fund_trades = true                # the sector funds' net from their own trades, not from their bars: 170 more requests
+                                  # and 25 MB a session, and ten sessions of history once. false: from their bars
 
 [server]
 host = "127.0.0.1"                # localhost only; set "0.0.0.0" AND a token to share on your LAN

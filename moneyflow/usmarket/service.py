@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .. import clock, stats
 from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, etf as ETF, labels as LB, night as NT, reads
-from . import rotation, sectors as SX, sessions, splits as SP
+from . import rotation, sectors as SX, sessions, signed, splits as SP
 from . import store, tables, tap, taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
@@ -314,7 +314,10 @@ class UsMarketService:
         self._refused_until = 0.0
         self.connector = None                   # (set by create(): its kick() starts a round now)
         self.counters = {"requests": 0}
-        self.etf = ETF.EtfLayer(self.base)     # the sector funds' own book and history (never in the stock groups)
+        self.etf = ETF.EtfLayer(self.base, self.s["fund_trades"])   # the sector funds' own book and history (never in
+                                               # the stock groups)
+        self._signed_task: asyncio.Task | None = None       # ...and the task that asks for their trades (signed.py)
+        self._signed_after = 0.0
         self.tap = tap.Tap(self.etf.symbols)   # ...their trades from the map's stream, past the minute lane
         self._lent: list[str] = []             # the funds asked of it now
         self.night = NT.NightLane(self)         # the night session's own book, files and baselines (session=night)
@@ -332,7 +335,8 @@ class UsMarketService:
         go (a job under way finishes, nothing new starts): no request of the view during the final save."""
         self.active = False
         self._listen([])
-        tasks = [t for t in (self._backfill_task, self._labels_task, self._sec_task) if t is not None and not t.done()]
+        tasks = [t for t in (self._backfill_task, self._labels_task, self._sec_task, self._signed_task)
+                 if t is not None and not t.done()]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -449,8 +453,9 @@ class UsMarketService:
             # ...and the night session: the one in progress as it is confirmed, else the last one
             if await self._job_night(now):
                 return True
-            # 4. history, beside the rounds
+            # 4. history, beside the rounds, and the funds' own trades
             self._ensure_backfill(now)
+            self._ensure_signed(now)
             # 5. the weekly refresh, outside the US day session, once history is in (the re-rank's requests are
             #    the budget's last: behind a running back-fill they would hold this round, and the lanes, up)
             backfilling = self._backfill_task is not None and not self._backfill_task.done()
@@ -563,7 +568,55 @@ class UsMarketService:
         if t is not None and len(on := set(self.tap.symbols)) < len(rows):      # (no free channel for some: the minute's)
             w = self._window(tf, w.session, now, lane)
             rows = [a if a["symbol"] in on else b for a, b in zip(rows, self.etf.rows(w, lane, self._keep(w)))]
-        return {"title": ETF.TITLE, "rows": rows, **({"through": _iso(t)} if t is not None else {})}
+        to = self.etf.net_to(w)                                                 # (whole: to the window's own end)
+        by = None if to is None else w.end if to >= min(w.k1, bvc.regular_close_k(w.trade_date)) else bvc.bucket_start(w.trade_date, to)
+        return {"title": ETF.TITLE, "rows": rows, **({"through": _iso(t)} if t is not None else {}),
+                **({"net_through": _iso(by)} if by is not None else {})}
+
+    # ── the sector funds' net from their own trades (signed.py) ───────────────────────────────────
+    def _sign_next(self) -> tuple | None:
+        """(a session of the funds, the bucket its next slice ends at, the budget's lane): today's confirmed buckets,
+        then history's newest sessions once its bars are in."""
+        bk = self.book
+        if bk is None:
+            return None
+        day = self.etf.day(bk.date)
+        hi = day.close_k if bk.date in self.closed_out else min(self.confirmed_k or 0, day.close_k)
+        if day.k < hi:
+            return day, min(hi, day.k + signed.SLICE), "catchup"
+        for d in self._history_dates(bk.date)[:signed.SESSIONS] if self.backfill["state"] == "done" else ():
+            day = self.etf.day(d)
+            if not day.whole:
+                return day, min(day.close_k, day.k + signed.SLICE), "backfill"
+        return None
+
+    def _ensure_signed(self, now: float) -> None:
+        t = self._signed_task
+        if (self.etf.by_trades and (t is None or t.done()) and now >= self._signed_after and self._etf_asked()
+                and self._sign_next() is not None):
+            self._signed_task = asyncio.get_running_loop().create_task(self._sign_funds(), name="us_market funds' trades")
+
+    async def _sign_funds(self) -> None:
+        """The funds' trades, a slice at a time, until none is due. What fails is asked for again later: the net is the
+        bars' estimate until then."""
+        try:
+            while self.active and (job := self._sign_next()) is not None:
+                day, hi, lane = job
+                got = signed.Slice(day, hi)
+                await A.trades(self.host.session, self.host.keys, self._etf_asked(), feed="sip", start=got.start,
+                               end=got.end, take=got.page, gate=self._bars(lane), note=self.budget.note_headers)
+                await self.off(day.take, got)
+                if day.whole:
+                    await self.off(signed.prune, self.etf.base)
+                if day.whole or day.date == self.book.date:
+                    self.bump()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - the network, a 429, a plan without trades: the bars' estimate stays
+            if isinstance(e, A.RateLimited):
+                self.budget.note_429(e.retry_after)
+            self._err("the funds' trades", e)
+            self._signed_after = self.host.now() + (self.RETRY_S if isinstance(e, A.AuthRefused) else BACKFILL_RETRY_S)
 
     def _etf_asked(self) -> list[str]:
         return [s for s in self.etf.symbols if s not in self.quarantine]
@@ -1171,8 +1224,9 @@ class UsMarketService:
 
     def _stop_backfill(self) -> None:
         t, self._backfill_task = self._backfill_task, None
-        if t is not None and not t.done():
-            t.cancel()
+        for t in (t, self._signed_task):
+            if t is not None and not t.done():
+                t.cancel()
         if self.backfill["state"] == "running":
             self.backfill["state"] = "idle"
 
@@ -2684,6 +2738,14 @@ class UsMarketService:
                 "nowcast_sector_median_err_pct": (statistics.median(sec) * 100.0) if sec else None,
                 "nowcast_buckets": len(err)}
 
+    def _signed_state(self) -> dict:
+        """How far the funds' own trades are in: today, and how many of history's newest sessions."""
+        if not self.etf.by_trades or self.book is None:
+            return {"on": self.etf.by_trades, "through": None, "sessions": 0, "of": signed.SESSIONS}
+        d = self.etf.day(self.book.date)
+        return {"on": True, "through": _iso(bvc.bucket_start(d.date, d.k)) if d.k > signed.OPEN else None, "of": signed.SESSIONS,
+                "sessions": sum(self.etf.day(x).whole for x in self._history_dates(d.date)[:signed.SESSIONS])}
+
     def status(self) -> dict:
         return {"schema": CONTRACT_ID, "state": self.state, "detail": self.detail, "active": self.active,
                 "night": self.night_state(),
@@ -2700,5 +2762,6 @@ class UsMarketService:
                 "fund_stream": {"funds": len(self.tap.symbols), "trades": self.tap.trades,
                                 "why": self.tap.why or ("" if self.tap.symbols else "waiting for the map's stream"
                                                         if self._lent else "nobody watches the live estimate now")},
+                "fund_trades": self._signed_state(),
                 "budget": self.budget.status(), "quarantined": sorted(self.quarantine), "errors": list(self.errors),
                 "requests": self.counters["requests"]}

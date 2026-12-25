@@ -419,14 +419,21 @@
 
   // the sector funds: with each snapshot, and between two of them as they trade (`through`: over the map's stream)
   const nyTime = new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  // (their net: from their own trades as far as those are in, `net_through`; the bars' estimate since, and without them)
+  const netOf = (ea, d) => {
+    if (!ea.net_through) return "";
+    const to = nyTime.format(new Date(ea.net_through)).slice(0, 5), all = ea.net_through >= (ea.through || d.window.end);
+    return `Net: from the fund's own trades${d.session === "all" ? " of the regular session" : ""} (bought above the last price, sold below it)` +
+      `${all ? "" : `, to ${to} New York; since then estimated from its price`}. A fund's price follows what it holds, so the two can point different ways. `;
+  };
   function fundsTable(ea) {
     $("usEtf").hidden = !(ea && ea.rows && ea.rows.length);
     if (!ea || !ea.rows) return;
-    $("usEtf").innerHTML = `<h3>${esc(ea.title)}</h3><table class="us-table"><thead><tr><th>Fund</th><th>Net $ (est.)</th><th>Flow z</th><th>Dollars</th><th>rvol</th><th>Return</th></tr></thead><tbody>` +
+    $("usEtf").innerHTML = `<h3>${esc(ea.title)}</h3><table class="us-table"><thead><tr><th>Fund</th><th>${ea.net_through ? "Net $" : "Net $ (est.)"}</th><th>Flow z</th><th>Dollars</th><th>rvol</th><th>Return</th></tr></thead><tbody>` +
       ea.rows.slice().sort((a, b) => (b.gross_usd || 0) - (a.gross_usd || 0)).map((r) =>
         `<tr><td>${esc(r.symbol)} <span class="muted">${esc(r.name)}</span></td><td class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z, 0.1)}">${fmtZ(r.flow_z)}</td>` +
         `<td>${fmtUsd(r.gross_usd).replace("+", "")}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td></tr>`).join("") +
-      `</tbody></table><div class="note muted">${ea.through ? `Live to ${nyTime.format(new Date(ea.through))} New York, trade by trade. ` : ""}A fund's trading, not its creations and redemptions; never added into the stock groups.</div>`;
+      `</tbody></table><div class="note muted">${ea.through ? `Live to ${nyTime.format(new Date(ea.through))} New York, trade by trade. ` : ""}${netOf(ea, S.data)}A fund's trading, not its creations and redemptions; never added into the stock groups.</div>`;
   }
 
   let sparkAt = {}, sparkAsk = "";

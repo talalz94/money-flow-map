@@ -16,6 +16,7 @@ DEFAULTS: dict = {
     "api_default_lane": "confirmed",    # other apps get confirmed (SIP) data unless they ask for the live estimate
     "edges_basis": "relative",          # rotation arrows: relative (to the market) | absolute | flow
     "fund_stream": True,                # the sector funds' trades from the map's own stream (its free channels: tap.py)
+    "fund_trades": True,                # their net from their own SIP trades, 16-21 minutes late (signed.py)
 }
 CLASSIFIERS = {"overrides", "gics_wikipedia", "peers", "finnhub_label", "sec_sic", "ssga"}
 
@@ -33,7 +34,7 @@ def check(cfg: dict) -> str | None:
     if u is not None and not isinstance(u, dict):
         return "us_market must be a table: [us_market] with enabled = true under it"
     s = settings(cfg)
-    for k in ("enabled", "history_ext_hours", "fund_stream"):
+    for k in ("enabled", "history_ext_hours", "fund_stream", "fund_trades"):
         if not isinstance(s[k], bool):
             return f"us_market.{k} must be true or false (not in quotes)"
     for k in ("contact", "sec_user_agent"):

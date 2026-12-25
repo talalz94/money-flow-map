@@ -57,7 +57,8 @@ def small(monkeypatch):
 
 def make_service(tmp_path, keys, now, **cfg):
     host = StubHost(now, tmp_path, keys)
-    svc = svcmod.UsMarketService(host, {"us_market": {"enabled": True, "history_sessions": 8, **cfg}})
+    # (the funds' own trades, some 200 requests a session: test_us_signed.py's)
+    svc = svcmod.UsMarketService(host, {"us_market": {"enabled": True, "history_sessions": 8, "fund_trades": False, **cfg}})
     svc.budget = _FastBudget()
     svc.fh_budget = _FastBudget()
     return host, svc
@@ -69,7 +70,7 @@ def run_until_ready(svc, rounds=60):
         idle = 0
         for _ in range(rounds):
             worked = await svc.round()
-            for t in (svc._backfill_task, svc._labels_task, svc._sec_task):
+            for t in (svc._backfill_task, svc._labels_task, svc._sec_task, svc._signed_task):
                 if t is not None and not t.done():
                     await t
                     worked = True

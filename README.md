@@ -560,6 +560,15 @@ sector funds, below). The dashboard pauses the map's updates while the tab shows
   net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
   requests a session). A fund's trading is not its creations and redemptions; never added into the stock
   groups; leveraged and inverse funds left out.
+  - **Their net is from their own trades**, not from their bars as the stocks' is. A fund's price follows what it holds,
+    whoever trades the fund: its bars say which way its sector went, not who bought the fund. Set against every trade
+    signed by the quote it met (56 fund sessions, 15 to 22 December 2026), the bars' net had the right side 59% of the
+    time over 5 minutes, 58% over an hour and 39% over a session (a coin toss has 50). So the view asks for the funds'
+    single trades (SIP, about 170 requests and 25 MB a session, 16-21 minutes late as the bars are) and counts each as
+    bought above the last different price, as sold below it: the right side 83%, 84% and 89% of the time.
+  - The newest minutes, and the hours before the open and after the close, are the bars' estimate still; the table says to
+    when the trades reach (`net_through`). The flow z is against the same trades of the last 10 sessions, asked for once
+    (it shows from 8 on). `[us_market] fund_trades = false` switches it off: the bars' net again.
   - While you watch the live estimate in the regular session, their single trades come too, over the map's own Alpaca
     stream (IEX) on the channels its symbols leave free (the free plan has 30, the map takes 12, the funds 18): the
     table then runs to the second and says so. Its newest price was 16 s old instead of 58 s (the median of 7 sessions)
@@ -694,6 +703,8 @@ sector funds, below). The dashboard pauses the map's updates while the tab shows
   one. **A first run is about 1,500 requests, about 40 minutes at 40 a minute** (measured live): the view is usable after
   about 2 minutes (today first), rvol after about 4, z after about 12, 1W and 1M once history is in; a
   later start takes seconds, and in market hours the download of today's bars so far (33 requests at 13:00).
+  The sector funds' trades (section above) come behind all of it: their last 10 sessions once, about 1,700 requests
+  and 250 MB more (worked out from four sessions' trades, not timed), then about 170 requests a session.
 - **Beside the map**: all of its CPU work (its reads, the lanes' updates, the tables, Alpaca's pages) runs in a
   worker thread of its own, never on the map's event loop, one short job at a time (a history session each: a read
   waits for the one under way); its tasks stop with the map. Measured at full size
@@ -3024,6 +3035,15 @@ again minute by minute through the view's own live lane, its net set against the
 - A test on the map's own object: the view finds its stream, and the map's default symbols leave room for all 18 funds.
 - **Tests: 594 pass** (and 1 skipped on a clean copy).
 
+**The US stocks view: the sector funds' net from their own trades (25 Dec 2026).** Their net from bars was set against
+their trades (56 fund sessions of 15 to 22 December 2026, 4.7 million trades, each signed by the quote it met):
+- It said little about them: a correlation of 0.25 over 5 minutes, 0.12 over an hour and -0.54 over a session (four
+  dates only: anything from -0.74 to 0.09). On single stocks the same method has 0.38, 0.30 and 0.18 (section 3.10).
+- Each trade signed by the last price change, no quotes needed: 0.84, 0.90 and 0.95. That is what the table shows now
+  (section 3.10, Sector ETF activity). IEX's trades alone, the only ones without delay, do not do (0.21, 0.06, 0.21):
+  the newest minutes stay the bars' estimate.
+- **Tests: 601 pass** (and 1 skipped on a clean copy).
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -3137,7 +3157,7 @@ and their baselines, `sessions.py` its windows on the shared calendar, `taxonomy
 `store.py` its files, `budget.py`, `sources/` its own Alpaca client and the reference data, `service.py`,
 `connector.py`, `host.py`, `api.py`, `probe.py`, `tape.py` the net against signed trades; then `daily.py` a year
 of daily bars, `rotation.py` the arrows, `labels.py` Finnhub's labels and caps, `etf.py` the sector funds,
-`tap.py` their trades from the map's stream, `sec.py` the SEC option,
+`signed.py` their net from their own trades, `tap.py` their trades from the map's stream, `sec.py` the SEC option,
 `standalone.py` the view on its own), `moneyflow/schema/us.schema.json`, `moneyflow/static/us.js` and `us.css`
 (loaded on the tab's first visit), `moneyflow/static/us.html` (the standalone page), `examples/us_client.py`,
 `tools/us_validate_flow.py`.
