@@ -1,7 +1,8 @@
 """The US stock-market money-flow view: where dollars traded in US stocks and which way they leaned, from
 the market down to sectors, industry groups, industries, sub-industries and single stocks (its own tab and
 API). A module of its own beside the map: its own Alpaca REST lanes, request budget and cache folder; the
-map's stream, REST helpers, Hub, tick and saves are not touched. Off unless `[us_market] enabled`.
+map's REST helpers, Hub, tick and saves are not touched, and of its stream only the channels its own symbols leave
+free are used (the sector funds' trades, while someone watches: tap.py). Off unless `[us_market] enabled`.
 
 Phase 0: the shared session calendar (moneyflow.clock: the US sessions, the night from 23/5's launch, the
 20:00 trade date) and a read-only probe of what the keys' plan gives (python -m moneyflow.usmarket probe)."""

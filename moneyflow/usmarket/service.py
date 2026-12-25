@@ -30,7 +30,7 @@ from pathlib import Path
 from .. import clock, stats
 from . import CONTRACT_ID, book as B, bvc, config as uscfg, daily as DY, etf as ETF, labels as LB, night as NT, reads
 from . import rotation, sectors as SX, sessions, splits as SP
-from . import store, tables, taxonomy as tx, tree as T
+from . import store, tables, tap, taxonomy as tx, tree as T
 from . import universe as U
 from .budget import Budget
 from .sources import alpaca as A, reference
@@ -314,6 +314,8 @@ class UsMarketService:
         self.connector = None                   # (set by create(): its kick() starts a round now)
         self.counters = {"requests": 0}
         self.etf = ETF.EtfLayer(self.base)     # the sector funds' own book and history (never in the stock groups)
+        self.tap = tap.Tap(self.etf.symbols)   # ...their trades from the map's stream, past the minute lane
+        self._lent: list[str] = []             # the funds asked of it now
         self.night = NT.NightLane(self)         # the night session's own book, files and baselines (session=night)
         self.webhooks = None                    # the map's Webhooks (server.py), when it has targets
         self._listing_for, self._listing_tried = None, -1e18
@@ -328,6 +330,7 @@ class UsMarketService:
         """With the map's stop: the tasks beside the rounds (history, the labels, SEC) cancelled and the worker let
         go (a job under way finishes, nothing new starts): no request of the view during the final save."""
         self.active = False
+        self._listen([])
         tasks = [t for t in (self._backfill_task, self._labels_task, self._sec_task) if t is not None and not t.done()]
         for t in tasks:
             t.cancel()
@@ -382,6 +385,7 @@ class UsMarketService:
         self.state, self.detail = "failed", "Alpaca refused the keys (US view): standing by, asked again in 10 minutes"
         self._refused_until = self.host.now() + REFUSED_RETRY_S
         self._stop_backfill()
+        self._listen([])
         self._err("auth", e)
 
     # ── the rounds (the connector calls this) ────────────────────────────────────────────────────
@@ -393,6 +397,7 @@ class UsMarketService:
         if flags.get("auth_failed") or flags.get("rest_refused"):
             self.state, self.detail = "failed", "Alpaca refused the keys (the map's flags): standing by, read-only"
             self._stop_backfill()
+            self._listen([])
             return False
         if not self.host.map_ready():
             self.detail = "waiting for the map's history"
@@ -423,6 +428,7 @@ class UsMarketService:
                     self._regroup = True
                     raise
             await self._ensure_book(sessions.current_trade_date(now))
+            self._listen(self._funds_wanted(now))
             if await self._job_splits(now):
                 return True
             if self.book.date == sessions.current_trade_date(now) and await self._job_listing(now):
@@ -503,6 +509,60 @@ class UsMarketService:
         if self.backfill["state"] == "waiting":
             waits.append(self._backfill_after - now)
         return max(1.0, min(60.0, min(waits)))
+
+    # ── the sector funds on the map's stream (tap.py) ─────────────────────────────────────────────
+    def _funds_wanted(self, now: float) -> list[str]:
+        """The funds whose trades the map's stream is asked for: all while someone watches the live estimate in the
+        regular session (from 5 minutes before it on: its first minutes heard whole), else none."""
+        bk = self.book
+        if not (self.s["fund_stream"] and self.hot()) or bk is None:
+            return []
+        first, end = (bvc.bucket_start(bk.date, k) for k in (bvc.REG_OPEN_K, bk.auction_k))
+        return self._etf_asked() if first - 300 <= now < end else []
+
+    def _listen(self, symbols: list[str]) -> None:
+        if symbols != self._lent:
+            self._lent = symbols
+            if not self.host.lend_stream(symbols, self.tap):
+                self.tap.closed("no stream")
+
+    def _funds_edge(self, now: float) -> float | None:
+        """How far the stream's trades carry the funds past the minute lane: to now, where they run on from its last minute
+        without a break. None: they do not (the lane's edge then)."""
+        cov, edge = self.live_cov, self.data_edge("live")
+        if cov is None or edge != cov[1] or not self.tap.runs_on(int(edge // 60)):
+            return None
+        t = min(now, bvc.bucket_start(self.book.date, self.book.auction_k))
+        return t if t > edge else None
+
+    def funds_version(self, p: dict) -> tuple | None:
+        """What the funds' rows follow between two snapshots: their trades. None: nothing newer than the snapshot has."""
+        if p.get("lane") != "live" or p.get("session", "reg") not in ("reg", "all"):
+            return None
+        return None if self._funds_edge(self.host.now()) is None else (self.tap.trades,)
+
+    def funds(self, tf: str = "today", session: str = "reg", lane: str = "live") -> dict | None:
+        """The sector funds' part of a snapshot of the market, as of now."""
+        now = self.host.now()
+        return self._funds(tf, self._window(tf, session, now, lane), lane, now)
+
+    def _funds(self, tf: str, w, lane: str, now: float) -> dict | None:
+        """The sector funds' figures over a window (None: the night's, their book is the day's; 1W and 1M), on the live lane as
+        far as the stream's trades reach (`through`): their window and its usual then end there too."""
+        t = bk = None
+        if lane == "live" and w.session in ("reg", "all") and not w.dates and not w.pinned and w.trade_date == self.book.date:
+            t = self._funds_edge(now)
+        if t is not None:
+            edge = int(self.live_cov[1] // 60)
+            bk = self.etf.ahead(self.tap.newer(edge), self._m0(self.book), edge, t)
+            w = self._window(tf, w.session, now, lane, t)
+        rows = None if w.session == "night" else self.etf.rows(w, lane, self._keep(w), bk)
+        if rows is None:
+            return None
+        if t is not None and len(on := set(self.tap.symbols)) < len(rows):      # (no free channel for some: the minute's)
+            w = self._window(tf, w.session, now, lane)
+            rows = [a if a["symbol"] in on else b for a, b in zip(rows, self.etf.rows(w, lane, self._keep(w)))]
+        return {"title": ETF.TITLE, "rows": rows, **({"through": _iso(t)} if t is not None else {})}
 
     def _etf_asked(self) -> list[str]:
         return [s for s in self.etf.symbols if s not in self.quarantine]
@@ -2142,7 +2202,7 @@ class UsMarketService:
         t = self.tree
         return None if t is None else gid in t.index
 
-    def _window(self, tf: str, session: str, now: float, lane: str = "live") -> sessions.Window:
+    def _window(self, tf: str, session: str, now: float, lane: str = "live", edge: float | None = None) -> sessions.Window:
         if tf in sessions.SPAN_DAYS:
             w = sessions.span_window(now, tf)
         elif session == "night":                        # (the night shown, as far as it is confirmed: no lane to cut at)
@@ -2151,7 +2211,7 @@ class UsMarketService:
             return sessions.night_window(self.night.book.date, self.night.through, tf)
         else:
             w = sessions.today_window(now, session) if tf == "today" else sessions.hour_window(now, session)
-        return self._cut(w, lane)
+        return self._cut(w, lane, edge)
 
     def data_edge(self, lane: str, session: str = "reg") -> float | None:
         """Where today's data reach on a lane: the confirmed lane's SIP edge (whole buckets), or the live lane's last
@@ -2168,17 +2228,18 @@ class UsMarketService:
             return cov[1]
         return edge
 
-    def _cut(self, w: sessions.Window, lane: str) -> sessions.Window:
+    def _cut(self, w: sessions.Window, lane: str, edge: float | None = None) -> sessions.Window:
         """Today's live window cut where its lane's data reach (data_edge), so that its baselines cover the buckets
         its figures do: cut at the window's end instead, the confirmed lane's 1H read about 0.67x usual on an
         as-usual day and TODAY 0 at 09:50, and EXT about 0.8x before 08:00 on either lane. The bucket in progress
         counts as far as the live lane's minutes cover it (`frac`). A pinned window of today whose last buckets are
-        not confirmed yet (the auction's) is not final until they are."""
+        not confirmed yet (the auction's) is not final until they are. `edge`: where the data reach, when it is not the
+        lane's (the sector funds on the stream)."""
         import dataclasses
         bk = self.book
         if bk is None or w.trade_date != bk.date:
             return w
-        t = self.data_edge(lane, w.session)
+        t = self.data_edge(lane, w.session) if edge is None else edge
         if t is None:
             return w
         if w.session == "all" and self.confirmed_k < bvc.REG_OPEN_K and t > bvc.bucket_start(bk.date, bvc.REG_OPEN_K):
@@ -2547,9 +2608,7 @@ class UsMarketService:
                                                        "rvol", "ret_pct", "z", "breadth", "est_share", "members",
                                                        "traded", "share", "baseline_sessions", "breadth_daily")},
                "path": path[::-1],
-               **({"etf_activity": {"title": ETF.TITLE, "rows": er}} if (
-                   level == "sector" and p == 0 and w.session != "night"        # (the funds' book is the day's)
-                   and (er := self.etf.rows(w, lane, self._keep(w))) is not None) else {}),
+               **({"etf_activity": ea} if level == "sector" and p == 0 and (ea := self._funds(tf, w, lane, now)) else {}),
                "edges": edge_list, "no_edge": no_edge, "edges_basis": basis,
                ("stocks" if level == "stock" else "groups"): rows, "rows_total": total, "truncated": len(rows) < total,
                "method": {"flow": f"BVC on 5-min buckets: net = {bvc.NET_SIZE:g}·$·(2Φ(r/σ5)−1), a weak estimate "
@@ -2637,5 +2696,8 @@ class UsMarketService:
                              "review_reason": (self.taxonomy or {}).get("review_reason")},
                 "history_sessions": len(self.tables or []), "backfill": dict(self.backfill),
                 "warmup": self._warmup(self.tables), "freshness": self.freshness() if self.book else None,
+                "fund_stream": {"funds": len(self.tap.symbols), "trades": self.tap.trades,
+                                "why": self.tap.why or ("" if self.tap.symbols else "waiting for the map's stream"
+                                                        if self._lent else "nobody watches the live estimate now")},
                 "budget": self.budget.status(), "quarantined": sorted(self.quarantine), "errors": list(self.errors),
                 "requests": self.counters["requests"]}

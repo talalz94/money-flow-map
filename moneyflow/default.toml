@@ -17,9 +17,12 @@ log_level = "INFO"
 
 [us_market]
 # The US stock-market view (sector, industry and sub-industry flows and volumes, its own tab and API): off
-# until it is built and measured. Alpaca REST only, with its own request budget and cache folder; the map's
-# stream is never touched. `python -m moneyflow.usmarket probe` checks once what the keys' plan gives it.
+# until it is built and measured. Alpaca REST, with its own request budget and cache folder.
+# `python -m moneyflow.usmarket probe` checks once what the keys' plan gives it.
 enabled = false
+fund_stream = true                # while you watch its live estimate, the sector funds' trades come over the map's
+                                  # own Alpaca stream too, on the channels the map's symbols leave free (30 in all on
+                                  # the free plan; the map's come first and never wait). false: every minute only
 
 [server]
 host = "127.0.0.1"                # localhost only; set "0.0.0.0" AND a token to share on your LAN

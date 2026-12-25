@@ -66,6 +66,16 @@ class TodayBook:
         nb.gen = self.gen + 1
         return nb
 
+    def over(self, k0: int, k1: int) -> "TodayBook":
+        """A copy to write on in buckets [k0, k1), this book left as it is (the other buckets are shared)."""
+        nb = object.__new__(type(self))
+        nb.__dict__.update(self.__dict__)
+        for name in ("o", "c", "gross", "net", "sig", "state", "groups"):
+            cols = list(getattr(self, name))
+            cols[k0:k1] = [x.copy() if isinstance(x, Sums) else x[:] for x in cols[k0:k1]]
+            setattr(nb, name, cols)
+        return nb
+
     def sum_groups(self) -> None:
         """Every bucket's group sums, from the stocks' columns (what adding each change gives): at the stocks' last
         groups, then rolled up."""

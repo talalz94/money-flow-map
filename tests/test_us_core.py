@@ -92,6 +92,14 @@ def test_sip_replaces_an_estimate_and_leaves_nothing_of_it():
     assert w["est"] == 0.0 and w["gross"] == 7e5 and bk.state[k][0] == B.SIP
     assert not bk.apply(0, k, 100.0, 90.0, 9e9, "live", 0.002)            # an estimate never overwrites SIP
     assert bk.window(k, k + 1, 0)["gross"] == 7e5
+    # laid over a copy (the sector funds' trades ahead of the minute lane): what it gives there, this one left as it is
+    was = (bk.window(0, 192, 0), [list(c) for c in bk.gross], [bytes(x) for x in bk.state])
+    up = bk.over(k, k + 3)
+    assert up.apply(0, k + 1, 100.1, 100.4, 3e5, "live", 0.002) and up.apply(1, k + 2, 50.0, 49.0, 1e5, "live", 0.002)
+    assert (bk.window(0, 192, 0), [list(c) for c in bk.gross], [bytes(x) for x in bk.state]) == was
+    assert up.window(0, 192, 0)["gross"] == pytest.approx(was[0]["gross"] + 4e5) and up.window(0, 192, 0)["est"] == pytest.approx(4e5)
+    assert bk.apply(0, k + 1, 100.1, 100.4, 3e5, "live", 0.002) and bk.apply(1, k + 2, 50.0, 49.0, 1e5, "live", 0.002)
+    assert bk.window(0, 192, 0) == up.window(0, 192, 0) and bk.net == up.net
 
 
 def test_no_trade_is_zero_a_failed_fetch_is_unknown():

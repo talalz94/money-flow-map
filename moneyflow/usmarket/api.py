@@ -18,6 +18,8 @@ v1 are additive. Any request but the index and the schema is a use (it turns the
   /api/v1/us/export/{date}?format=json|csv|jsonl                         a session's group summary
   /api/v1/us/schema                the JSON Schema
   /api/v1/us/sse?topic=snapshot|group|movers|status&...   Server-Sent Events (event = the topic), on change, >= 5 s apart
+                                   (&funds=1 on a live snapshot of the market: "funds" events between two snapshots,
+                                   its etf_activity as the funds trade, >= 2 s apart, while the map's stream has them)
   /api/v1/us/ws                    WebSocket: {"op": "subscribe", "id", "topic", ...the same parameters; topic=group:
                                    "group": its id} and {"op": "unsubscribe", "id"}; "hello" first, then
                                    {"type": topic, "sub", "gen", "data"} when its data change (5 s apart at most)
@@ -50,7 +52,7 @@ ALLOWED = {"tf": ("today", "1h", "1w", "1m"), "session": sessions.SESSIONS, "lan
            "edges": ("relative", "absolute", "flow", "none"), "format": ("json", "csv", "jsonl"),
            "res": ("1d", "5m"), "topic": ("snapshot", "group", "movers", "status")}
 SPANS = ("1w", "1m")                    # whole regular sessions: session=reg only
-SSE_MIN_S, KEEPALIVE_S = 5.0, 15.0
+SSE_MIN_S, FUNDS_MIN_S, KEEPALIVE_S = 5.0, 2.0, 15.0
 WS_MAX_SOCKETS, WS_MAX_SUBS, WS_MAX_IN, WS_SEND_S = 32, 8, 64 * 1024, 5.0
 ROWS = ("groups", "stocks", "top", "bottom", "children")
 
@@ -314,6 +316,10 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         await resp.prepare(request)
         idle.stream_opened()
         sent_ver, last_send, last_beat, sent_why = None, 0.0, 0.0, None
+        # the sector funds' rows between two snapshots, for a page that shows them (the market's, TODAY and 1H)
+        funds = (request.query.get("funds") == "1" and topic == "snapshot" and p.get("tf", "today") not in SPANS
+                 and p.get("level", "sector") in ("sector", "next") and (gid or MARKET) == MARKET)
+        sent_funds, last_funds = None, 0.0
         loop = asyncio.get_running_loop()
         try:
             while not stopping.is_set():
@@ -349,6 +355,20 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
                 elif t - last_beat >= KEEPALIVE_S:
                     await resp.write(b": keep-alive\n\n")
                     last_beat = t
+                if (funds and sent_ver is not None and data is None and t - last_funds >= FUNDS_MIN_S and service.ready()
+                        and (fv := service.funds_version(p)) != sent_funds):       # (None after some: the minute's again)
+                    sent_funds, last_funds, rows = fv, t, None
+                    try:
+                        rows = await service.off(service.funds, p.get("tf", "today"), p.get("session", "reg"))
+                    except (NotReady, KeyError):
+                        pass
+                    except RuntimeError:
+                        raise
+                    except Exception:  # noqa: BLE001 - the next snapshot has them
+                        _log.warning("US view stream: the funds' read failed", exc_info=True)
+                    if rows is not None:
+                        await resp.write(f"event: funds\ndata: {_body(rows)}\n\n".encode())
+                        last_beat = t
                 try:
                     await asyncio.wait_for(stopping.wait(), timeout=1.0)
                 except asyncio.TimeoutError:

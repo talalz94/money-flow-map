@@ -129,6 +129,11 @@ class Sums:
         self.tree = tree
         self.f = {name: array("d", [0.0]) * len(tree) for name in fields}
 
+    def copy(self) -> "Sums":
+        s = Sums(self.tree, ())
+        s.f = {name: col[:] for name, col in self.f.items()}
+        return s
+
     def add(self, i: int, **deltas: float) -> None:
         anc = self.tree.anc[i]
         for name, d in deltas.items():

@@ -1,6 +1,6 @@
 """The US view's connector: a poller run (and restarted on failure) by the map's supervisor like any other, which
 asks the service to do its next due job each round. Before first use it stands by and asks nothing; it never
-counts as the map's feed (heard: None), never touches the map's stream, REST helpers or flags."""
+counts as the map's feed (heard: None), never touches the map's REST helpers or flags, nor its own symbols' stream."""
 from __future__ import annotations
 
 from ..connectors.base import STANDBY, PollConnector

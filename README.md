@@ -428,8 +428,9 @@ A tab of its own, **US STOCKS**, beside the map (and an API for other apps, sect
 traded in US stocks and which way they leaned, from the market down to 11 sectors, 25 industry groups,
 74 industries, 163 sub-industries and single stocks. **Off until you turn it on** (`[us_market] enabled
 = true`, section 5); once on, it runs only after its first use in a run (the tab, or an app asking it),
-then for the rest of that run. The map's stream, history and saves are untouched: the view has its own
-requests, budget and cache folder, and the map pauses its stream while the tab shows.
+then for the rest of that run. The map's history, saves and live prices are untouched: the view has its own
+requests, budget and cache folder, and of the map's Alpaca stream it uses only what the map leaves free (the
+sector funds, below). The dashboard pauses the map's updates while the tab shows.
 
 - **What the map shows.** The money flow map's own view: a level's groups are circles on a ring around its
   own figures (its name, net dollars and σ, dollars traded). Size: dollars traded in the window. Colour:
@@ -559,6 +560,13 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   net buying pressure, flow z, rvol, return), in the stocks' own requests, with their own history (1-2
   requests a session). A fund's trading is not its creations and redemptions; never added into the stock
   groups; leveraged and inverse funds left out.
+  - While you watch the live estimate in the regular session, their single trades come too, over the map's own Alpaca
+    stream (IEX) on the channels its symbols leave free (the free plan has 30, the map takes 12, the funds 18): the
+    table then runs to the second and says so. Its newest price was 16 s old instead of 58 s (the median of 7 sessions)
+    and 0.01 instead of 0.02 percentage points from the market's (4 funds, 2 sessions): fresher, not another picture, the
+    dollars and the net being IEX's 8% scaled up as before until SIP is in. The map's symbols come first and never wait; without
+    free channels, or while the stream reconnects, the table moves with the minutes. `[us_market] fund_stream = false`
+    switches it off.
 - **Rotation arrows** between the circles of a level (the 11 sectors, or a group's children), as the map draws
   its own (red at the source to green at the destination, wider with the weight on one scale for every window, the
   map's moving dots when MOTION is on, between the circles and never over their names; each led clear of the other
@@ -580,7 +588,7 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   over half a session 76% (34 arrows; 57 to 89). Arrows do not forecast: the day after one, the destination
   beat the source 50% of the time between sectors (1,196 arrows on 189 days) and 49% between industry groups
   (3,511).
-- **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
+- **Two data lanes, over Alpaca's REST** (never a second stream: the key allows one, the map's).
   *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
   *Live estimate* (while you watch, the regular session's newest minutes): IEX 1-minute bars every minute,
@@ -877,6 +885,8 @@ Run `python -m moneyflow check --seconds 120` to measure again. It writes a JSON
   - Market data only. API Terms of Use: <https://www.binance.com/en/terms>
 - **Alpaca Basic (free)**
   - Real-time IEX feed; **one** connection per stream type; 200 REST calls/min.
+  - The stream takes 30 channels: a symbol's trades are one, its quotes another, minute bars none; one more is refused
+    (error 405) and the others stay (measured 25 Dec 2026). The map uses 12 (11 ETFs' trades, TLT's quotes).
   - For personal, non-redistributed use.
   - If another app holds the stream (error 406), the service retries every 5 min and polls the latest trades over REST meanwhile.
 - **Finnhub free**
@@ -1082,7 +1092,7 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 | `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]`, and for 5m `band_lo, band_hi` too (the past sessions' p10 and p90 at the same clock; `columns` names them); `session_points`: how many rows the whole session has (79; 43 when it closes at 13:00) |
 | `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds, or today's once its day is over: from about 20:20 New York, 17:20 after an early close) |
 | `GET /api/v1/us/search?q=&limit=` | stocks (by symbol and name) and groups (by name), each with its path |
-| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason; an unknown id: 404 before the stream (a group gone mid-stream: a `not_found` event, then the end) |
+| `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason; an unknown id: 404 before the stream (a group gone mid-stream: a `not_found` event, then the end). `&funds=1` on a `lane=live` snapshot of the market (TODAY, 1H): between two snapshots also `funds` events, its `etf_activity` as the funds trade, at most every 2 s (`through`: how far it reaches) |
 | `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s (while they are not in, `{"type": "unavailable", "sub", "error"}` with the reason, once a reason); `fields` as a list or a comma-separated string; a socket that does not read for 5 s is closed (reconnect); at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
 
 `fields=core` (the main figures of each row) or `fields=net_usd,flow_z,...` trims the rows; `format=csv` gives
@@ -2651,9 +2661,9 @@ its own work now.
 and its sheet, search and the keys, prefetch, the heat strip and the usual-range band, 52-week highs and lows and
 moving-average breadth, the map's US card, the night chip (off until the probe's check). Phase 4's options,
 each off unless set up: the standalone server, the SEC rung, the validation tool; 3,000 stocks are a setting
-(`universe_size`, history about twice the requests). Not built: the ETF stream tap (it would share the map's
-one Alpaca stream: only with your explicit OK) and SSGA's holdings labels (optional; Finnhub's cover the same
-stocks); the most-actives calibration either: it ranks by shares or trades, so its top names are low-priced
+(`universe_size`, history about twice the requests). Not built then: the ETF stream tap (it shares the map's
+one Alpaca stream: built on 25 Dec 2026, with the user's OK) and SSGA's holdings labels (optional; Finnhub's cover the
+same stocks); the most-actives calibration either: it ranks by shares or trades, so its top names are low-priced
 ones, few among the 1,500 by dollars (checked live). Found in the tab: the US chips never showed which was selected, and the night chip came back
 enabled; both fixed.
 - **Checked**: in the browser pane, on a synthetic market served by a scratch server: drilling down and back,
@@ -2986,6 +2996,20 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
   that group (it opened the market).
 - **Tests: 585 pass** (and 1 skipped on a clean copy).
 
+**The US stocks view: the sector funds trade by trade (25 Dec 2026).** With the user's OK, their single trades come over
+the map's own Alpaca stream while someone watches the live estimate (section 3.10, Sector ETF activity).
+- Alpaca's stream takes 30 channels: a symbol's trades are one, its quotes another, minute bars none. The map uses 12, the
+  18 funds fill the rest. One more is refused (error 405) and what was there stays: tried on the real server.
+- **The map's symbols come first.** The funds are asked for in a message of their own, only once Alpaca has confirmed the
+  map's, and again so after each reconnect. A refusal, a map with more symbols of its own, or a fault in the view changes
+  nothing for the map: nothing of the map's is given back, and the funds' trades never count as a sign of life of its own.
+- A minute built from the trades is the bar Alpaca builds from them: over 12,162 minutes of two sessions the same open in
+  all, the same close in 99.9% and the same volume in 99.8% (an odd lot counts by its dollars and sets no price).
+- **What it brings,** over 7 sessions: the newest price shown is 16 s old instead of 58 s (the median), and 0.01 instead of
+  0.02 percentage points from the market's (4 funds on 2 sessions). Fresher; the dollars and the net are as rough as before.
+- The trades are laid over a copy of the funds' figures: what is saved and confirmed comes from Alpaca's bars alone.
+- **Tests: 593 pass** (and 1 skipped on a clean copy).
+
 ---
 
 ## 11. Limits: what is real-time and what is not
@@ -3099,7 +3123,7 @@ and their baselines, `sessions.py` its windows on the shared calendar, `taxonomy
 `store.py` its files, `budget.py`, `sources/` its own Alpaca client and the reference data, `service.py`,
 `connector.py`, `host.py`, `api.py`, `probe.py`, `tape.py` the net against signed trades; then `daily.py` a year
 of daily bars, `rotation.py` the arrows, `labels.py` Finnhub's labels and caps, `etf.py` the sector funds,
-`sec.py` the SEC option,
+`tap.py` their trades from the map's stream, `sec.py` the SEC option,
 `standalone.py` the view on its own), `moneyflow/schema/us.schema.json`, `moneyflow/static/us.js` and `us.css`
 (loaded on the tab's first visit), `moneyflow/static/us.html` (the standalone page), `examples/us_client.py`,
 `tools/us_validate_flow.py`.

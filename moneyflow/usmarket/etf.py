@@ -90,7 +90,6 @@ class EtfLayer:
         """IEX 1-minute bars up to the minute `last_min` (`m0`: the day's first): each bucket's IEX dollars over the
         fund's IEX share (an estimate, replaced by SIP), all of them again each round: its share is learned meanwhile."""
         from .. import clock
-        from .service import _sigma5_of
         if self.book is None:
             return
         for sym, bs in bars.items():
@@ -102,12 +101,30 @@ class EtfLayer:
                 k = (m - m0) // 5
                 if bvc.REG_OPEN_K <= k < self.book.auction_k:       # (the regular session's: service._live_at)
                     self.tail.setdefault((i, k), {})[m] = [b["o"], b["c"], b["v"] * b["vw"]]
-        k_now, part = (last_min - m0) // 5, ((last_min - m0) % 5 + 1) / 5.0     # the bucket in progress: its minutes
-        for (i, k), got in self.tail.items():
+        self._estimate(self.book, self.tail, m0, (last_min + 1) * 60.0)
+
+    def ahead(self, minutes: dict, m0: int, edge: int, until: float) -> B.TodayBook:
+        """The book as far as the moment `until`: the stream's minutes (tap.Tap.newer: from the minute `edge` on, the first
+        one the minute lane has not got) laid over a copy. The book itself holds the lanes' alone."""
+        k0 = max(bvc.REG_OPEN_K, (edge - m0) // 5)
+        got = {key: dict(v) for key, v in self.tail.items() if key[1] >= k0}
+        for (i, m), x in minutes.items():
+            if k0 <= (k := (m - m0) // 5) < self.book.auction_k:
+                got.setdefault((i, k), {})[m] = x
+        bk = self.book.over(k0, self.book.auction_k)
+        self._estimate(bk, got, m0, until)
+        return bk
+
+    def _estimate(self, bk: B.TodayBook, minutes: dict, m0: int, until: float) -> None:
+        """The buckets not confirmed yet from their minutes ({(fund, bucket): {minute: (open, close, IEX dollars)}}), the one
+        in progress with its sigma as far as it goes (`until`; a minute's at least: a cent is much in a second)."""
+        from .service import _sigma5_of
+        for (i, k), got in minutes.items():
             mins = sorted(got.items())
             o, c = mins[0][1][0], mins[-1][1][1]
-            self.book.apply(i, k, o, c, sum(v[2] for _, v in mins) / self.iex_share(i), "live",
-                            _sigma5_of(self.s5, self.u, i, k, c, self.book.date, part if k == k_now else 1.0))
+            part = min(1.0, max(0.2, (until / 60.0 - m0) / 5.0 - k))
+            bk.apply(i, k, o, c, sum(v[2] for _, v in mins) / self.iex_share(i), "live",
+                     _sigma5_of(self.s5, self.u, i, k, c, bk.date, part))
 
     def write_day(self, bk: B.TodayBook | None = None) -> None:
         bk = bk or self.book
@@ -199,14 +216,16 @@ class EtfLayer:
         self._past = (bk, prev, tables.Tables(self.tree, [a for a in days if a.date < td]))
         return self._past
 
-    def rows(self, w, lane: str, keep=None) -> list[dict] | None:
-        """The funds' figures over a TODAY / 1H window (None for 1W / 1M, or while its session is not in)."""
+    def rows(self, w, lane: str, keep=None, book: B.TodayBook | None = None) -> list[dict] | None:
+        """The funds' figures over a TODAY / 1H window (None for 1W / 1M, or while its session is not in). `book`: today's
+        as the stream has it (ahead)."""
         if w.dates:
             return None
         got = self._book_for(w.trade_date)
         if got is None:
             return None
         bk, prev, tbl = got
+        bk = book or bk
         stocks = reads.stock_rows(bk, w.k0, w.k1, prev, keep, lane)
         out = []
         for i, s in enumerate(self.symbols):

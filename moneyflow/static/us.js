@@ -95,8 +95,9 @@
     stale(true);                                    // (until this window's data come: never the last one's as its)
     waitTimer = setTimeout(() => { if (!S.data && $("usState").hidden) showState("Loading…"); }, 1500);   // (a busy PC: no word, no ring)
     // level=next: what a click on the parent opens, past any only child, in one read
-    const my = es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level: "next", parent: S.parent, session: sessOf(), lane: S.lane })}`);
+    const my = es = new EventSource(`/api/v1/us/sse?${q({ topic: "snapshot", tf: S.tf, level: "next", parent: S.parent, session: sessOf(), lane: S.lane, funds: S.lane === "live" ? 1 : null })}`);
     es.addEventListener("snapshot", (ev) => { if (my === es) try { onData(JSON.parse(ev.data)); } catch (e) { console.error(e); } });
+    es.addEventListener("funds", (ev) => { if (my === es && S.data) try { fundsTable(S.data.etf_activity = JSON.parse(ev.data)); } catch (e) { console.error(e); } });
     es.addEventListener("unavailable", (ev) => { try { showState(esc(JSON.parse(ev.data).message)); } catch (e) { console.error(e); } });
     es.addEventListener("not_found", () => gone());     // (the group vanished mid-stream: a regrouping)
     es.onopen = () => conn(true, "US view: live");
@@ -409,19 +410,23 @@
           `<td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td>${r.delta_share == null ? "—" : fmtPct(r.delta_share * 100, 1)}</td>` +
           `<td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td><td>${fmtZ(r.z)}</td><td>${known(r.breadth) ? `${r.breadth.adv} / ${r.breadth.dec}` : "—"}</td>` +
           `<td>${(r.top || []).slice(0, 2).map((t) => `${esc(t.symbol)}${t.share_of_net != null ? ` ${(t.share_of_net * 100).toFixed(0)}%` : ""}`).join(", ")}</td></tr>`).join("") + "</tbody>";
-    const ea = d.etf_activity;
-    $("usEtf").hidden = !(ea && ea.rows && ea.rows.length);
-    if (ea && ea.rows) {
-      $("usEtf").innerHTML = `<h3>${esc(ea.title)}</h3><table class="us-table"><thead><tr><th>Fund</th><th>Net $ (est.)</th><th>Flow z</th><th>Dollars</th><th>rvol</th><th>Return</th></tr></thead><tbody>` +
-        ea.rows.slice().sort((a, b) => (b.gross_usd || 0) - (a.gross_usd || 0)).map((r) =>
-          `<tr><td>${esc(r.symbol)} <span class="muted">${esc(r.name)}</span></td><td class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z, 0.1)}">${fmtZ(r.flow_z)}</td>` +
-          `<td>${fmtUsd(r.gross_usd).replace("+", "")}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td></tr>`).join("") +
-        `</tbody></table><div class="note muted">A fund's trading, not its creations and redemptions; never added into the stock groups.</div>`;
-    }
+    fundsTable(d.etf_activity);
     $("usNotices").innerHTML = (d.notices || []).map(esc).join(" · ");
     draw();
     spark();
     if (S.focus) { const tr = document.querySelector(`#usTable tr[data-sym="${CSS.escape(S.focus)}"]`); if (tr) { tr.classList.add("focus"); tr.scrollIntoView({ block: "nearest" }); } S.focus = null; }
+  }
+
+  // the sector funds: with each snapshot, and between two of them as they trade (`through`: over the map's stream)
+  const nyTime = new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  function fundsTable(ea) {
+    $("usEtf").hidden = !(ea && ea.rows && ea.rows.length);
+    if (!ea || !ea.rows) return;
+    $("usEtf").innerHTML = `<h3>${esc(ea.title)}</h3><table class="us-table"><thead><tr><th>Fund</th><th>Net $ (est.)</th><th>Flow z</th><th>Dollars</th><th>rvol</th><th>Return</th></tr></thead><tbody>` +
+      ea.rows.slice().sort((a, b) => (b.gross_usd || 0) - (a.gross_usd || 0)).map((r) =>
+        `<tr><td>${esc(r.symbol)} <span class="muted">${esc(r.name)}</span></td><td class="${cls(r.net_usd, 1e3)}">${fmtUsd(r.net_usd)}</td><td class="${cls(r.flow_z, 0.1)}">${fmtZ(r.flow_z)}</td>` +
+        `<td>${fmtUsd(r.gross_usd).replace("+", "")}</td><td>${r.rvol == null ? "—" : r.rvol.toFixed(2) + "×"}</td><td class="${cls(r.ret_pct, 0.01)}">${fmtPct(r.ret_pct)}</td></tr>`).join("") +
+      `</tbody></table><div class="note muted">${ea.through ? `Live to ${nyTime.format(new Date(ea.through))} New York, trade by trade. ` : ""}A fund's trading, not its creations and redemptions; never added into the stock groups.</div>`;
   }
 
   let sparkAt = {}, sparkAsk = "";

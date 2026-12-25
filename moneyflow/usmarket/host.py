@@ -1,6 +1,6 @@
 """What the US view needs from its host, and the adapter over the map's engine (the only module that touches it):
-the HTTP session, the keys, the clock, the data folder, whether the map's history is in, and the map's Alpaca
-flags (read-only: the US view never sets them)."""
+the HTTP session, the keys, the clock, the data folder, whether the map's history is in, the map's Alpaca flags
+(read-only: the US view never sets them) and the free channels of the map's Alpaca stream (the sector funds: tap.py)."""
 from __future__ import annotations
 
 from .. import clock
@@ -45,3 +45,11 @@ class EngineHost:
         st = (self.engine.connectors or {}).get("alpaca")
         return {"auth_failed": bool(getattr(st, "auth_failed", False)),
                 "rest_refused": bool(getattr(st, "rest_refused", False))}
+
+    def lend_stream(self, symbols: list[str], guest) -> bool:
+        """The channels the map's stream has free, for the trades of `symbols` (none: given back). False: no stream."""
+        free = getattr((self.engine.connectors or {}).get("alpaca"), "free", None)
+        if free is None:
+            return False
+        free.lend(symbols, guest)
+        return True

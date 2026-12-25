@@ -3,6 +3,7 @@
 IEX real-time stream: trades for every configured symbol, bid/ask for a few thin ones (mid price).
 IEX is one exchange (~2-3% of US volume), so prices are real-time but volume is a SAMPLE.
 News stream (v1beta1/news): real-time headlines.
+The channels the map's own symbols leave free can be lent (FreeChannels: the US stocks view's sector funds).
 History: 5-minute and 1-minute IEX bars over REST (the free SIP feed has a 15-minute embargo).
 The free plan allows one connection per stream; if Alpaca refuses it (code 406, e.g. another app
 holds it), the connector waits and retries every few minutes, and prices fall back to REST polls
@@ -10,6 +11,7 @@ of the latest IEX trade every 20 s meanwhile.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import math
 
@@ -86,6 +88,112 @@ async def fetch_latest_trades(conn, symbols: list[str], feed: str = "iex") -> di
     return {s: clock.parse_iso(t["t"]) for s, t in (j.get("trades") or {}).items() if t and t.get("t")}
 
 
+class FreeChannels:
+    """The stream's channels that the map's own symbols leave free, lent to one guest (the US view's sector funds, while
+    someone watches its live estimate) for the trades of its symbols: as many as fit, in its order; one the map has anyway
+    takes none. Asked for on each connection once Alpaca has confirmed the map's own, in a message of their own: a refusal
+    (405) then changes nothing of the map's, and no symbol of the map's is ever given back.
+
+    The guest is told opened(now, symbols), trade(message), closed(why). One that fails is let go: the map's own trades come
+    in the same messages."""
+    # The free plan's: a symbol's trades take one, its quotes another (minute bars none). Measured on 25 Dec 2026: 30 are
+    # taken, one more is refused and what was subscribed before stays as it was.
+    CHANNELS = 30
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.guest, self.wanted = None, []      # (its symbols, the ones that matter most first)
+        self.on: set[str] = set()               # every trade Alpaca has confirmed on this connection
+        self.asked: list[str] = []              # ...what was asked for the guest on it
+        self.heard: set[str] = set()            # ...the guest's symbols whose trades come in
+        self.full = False                       # ...refused: not asked again before the next
+        self._sending: set = set()
+
+    def lend(self, symbols, guest) -> None:
+        """To `guest` from now on, over reconnects too (no symbols: given back)."""
+        wanted = [s.upper() for s in symbols]
+        if self.guest is not None and (guest is not self.guest or not wanted):
+            self._close("")
+        self.wanted, self.guest = wanted, guest if wanted else None
+        self._ask()
+        self._hear()
+
+    # ── what the stream says ─────────────────────────────────────────────────────────────────────
+    def confirmed(self, trades) -> None:
+        """Alpaca's list of every trade subscribed on this connection: the map's own first, then the guest's."""
+        first, self.on = not self.on, {str(s).upper() for s in trades or ()}
+        if first:
+            self._ask()
+        self._hear()
+
+    def refused(self) -> bool:
+        """Too many symbols (405). True: they were the guest's."""
+        if not self.on:
+            return False
+        self.full, self.asked = True, []
+        self._close("no free channels")
+        return True
+
+    def trade(self, m: dict) -> None:
+        if m["S"] in self.heard:
+            self._tell("trade", m)
+
+    def gone(self) -> None:
+        """The connection ended, the guest's trades with it."""
+        self.on, self.asked, self.full = set(), [], False
+        if self.heard:
+            self._close("the stream reconnects")
+
+    # ── asking, telling ──────────────────────────────────────────────────────────────────────────
+    def _ask(self) -> None:
+        ws, own = self.stream.ws, self.stream.subs
+        if ws is None or ws.closed or not self.on or self.full:
+            return
+        free = max(0, self.CHANNELS - len(own) - len(self.stream.quote_syms & set(own)))
+        want = [s for s in self.wanted if s not in own][:free]
+        for action, syms in (("unsubscribe", [s for s in self.asked if s not in want]),
+                             ("subscribe", [s for s in want if s not in self.asked])):
+            if syms:
+                t = asyncio.ensure_future(self._send(ws, {"action": action, "trades": syms}))
+                self._sending.add(t)
+                t.add_done_callback(self._sending.discard)
+        self.asked = want
+        if self.wanted and not free and not self.on & set(self.wanted):
+            self._close("no free channels")
+
+    async def _send(self, ws, msg: dict) -> None:
+        try:
+            await ws.send_str(jsonutil.dumps(msg))
+        except Exception as e:  # noqa: BLE001 - the connection is going: the next one asks again
+            self.stream.log.debug("not sent (%s): %s", msg["action"], e)
+
+    def _hear(self) -> None:
+        on = self.on & set(self.wanted)
+        if on != self.heard:
+            self.heard = on
+            self._tell("opened", self.stream.now(), sorted(on)) if on else self._close("no free channels")
+
+    def _close(self, why: str) -> None:
+        self.heard = set()
+        self._tell("closed", why)
+
+    def _tell(self, what: str, *a) -> None:
+        g = self.guest
+        if g is None:
+            return
+        try:
+            getattr(g, what)(*a)
+        except Exception:  # noqa: BLE001 - its own fault, never the map's
+            self.stream.log.warning("the free channels' guest failed (%s): let go", what, exc_info=True)
+            self.guest, self.wanted, self.heard = None, [], set()
+            self._ask()                         # (given back)
+            if what != "closed":
+                try:
+                    g.closed("it failed")
+                except Exception:  # noqa: BLE001
+                    pass
+
+
 class AlpacaStream(StreamConnector):
     name = "alpaca"
     title = "Alpaca IEX (real-time)"
@@ -103,9 +211,16 @@ class AlpacaStream(StreamConnector):
         self.rest_refused = False
         self.accepted = False               # a login of the stream's accepted (auth_failed: refused since)
         self.last_print = None              # the newest trade or quote received (the REST fallback's silence check)
+        self.free = FreeChannels(self)      # (its guest's trades never count as one)
 
     def add(self, symbol: str, inst) -> None:
         self.subs[symbol.upper()] = inst
+
+    async def _session_once(self) -> None:
+        try:
+            await super()._session_once()
+        finally:
+            self.free.gone()
 
     def idle_limit(self) -> float:
         # Outside its feed's own hours the stream is silent by design: rely on the heartbeat, not on silence.
@@ -203,12 +318,16 @@ class AlpacaStream(StreamConnector):
     def on_text(self, data, recv):
         for m in jsonutil.loads(data):
             T = m.get("T")
+            if T == "subscription":
+                self.free.confirmed(m.get("trades"))
+                continue
             if T in ("t", "q") and self.auth_failed:
                 # the keys refused: the ETFs are read without a key, whatever a session opened before
                 # still sends. Taken, its last prints armed their feed again, and once it closed every
                 # session minute was a gap, back-filled from Yahoo each minute (keys revoked mid-run)
                 continue
             if T == "t":
+                self.free.trade(m)
                 inst = self.subs.get(m["S"])
                 if inst is None:
                     continue
@@ -232,6 +351,9 @@ class AlpacaStream(StreamConnector):
                     inst.on_price((bp + ap) / 2.0, clock.parse_iso(m["t"]), recv, kind="mid")
             elif T == "error":
                 code, msg = m.get("code"), m.get("msg")
+                if code == 405 and self.free.refused():     # (the map's own stay as they were)
+                    self.log.info("Alpaca has no free channels for the US view's sector funds (%s)", msg)
+                    continue
                 self.error(f"Alpaca error {code}: {msg}")
                 self.refused(code, f"Alpaca error {code}: {msg}")
 

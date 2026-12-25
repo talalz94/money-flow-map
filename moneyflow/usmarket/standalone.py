@@ -30,6 +30,9 @@ class StandaloneHost:
     def alpaca_flags(self) -> dict:
         return {}
 
+    def lend_stream(self, symbols: list[str], guest) -> bool:
+        return False                            # (no map, no stream: the key's one is the map's)
+
 
 class _Kick:
     """The connector's kick() for the round loop below: a new use or a finished history session wakes it."""

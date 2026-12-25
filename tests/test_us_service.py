@@ -26,6 +26,8 @@ class StubHost:
         self.session = us_fake.FakeSession(self.now)
         self.ready = True
         self.flags = {}
+        self.stream = False                     # (True: the map has its Alpaca stream; `lent`: what is asked of it)
+        self.lent = []
 
     def now(self):
         return self.t
@@ -35,6 +37,12 @@ class StubHost:
 
     def alpaca_flags(self):
         return self.flags
+
+    def lend_stream(self, symbols, guest):
+        self.lent.append(list(symbols))
+        if self.stream:
+            guest.opened(self.now(), list(symbols)) if symbols else guest.closed("given back")
+        return self.stream
 
 
 class _FastBudget(Budget):
