@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from array import array
+from operator import add
 
 from . import bvc
 from .tree import Sums, Tree
@@ -190,21 +191,27 @@ class TodayBook:
                 out[f] += col[f][g]
         return out
 
-    def stock_window(self, i: int, k0: int, k1: int, keep=None) -> dict:
-        """Stock i's sums over buckets [k0, k1) (`keep(k)`: only those buckets)."""
-        gross = net = est = net_est = 0.0
-        states = 0
+    def stock_sums(self, k0: int, k1: int, keep=None) -> list[dict]:
+        """Every stock's sums over buckets [k0, k1) (`keep(k)`: only those buckets), and whether one of them is
+        unknown: a bucket at a time over all the stocks (stock by stock, 1,500 of them took 0.4 s a read)."""
+        gross, net, est, net_est = ([0.0] * self.n for _ in range(4))
+        unknown = [False] * self.n
         for k in range(max(0, k0), min(self.K, k1)):
             if keep is not None and not keep(k):
                 continue
-            g, n, st = self.gross[k][i], self.net[k][i], self.state[k][i]
-            gross += g
-            net += n
-            if st == EST:
-                est += g
-                net_est += n
-            states |= 1 << st
-        return {"gross": gross, "net": net, "est": est, "net_est": net_est, "unknown": bool(states & (1 << UNKNOWN))}
+            g, n, state = self.gross[k], self.net[k], self.state[k]
+            gross, net = list(map(add, gross, g)), list(map(add, net, n))
+            i = state.find(EST)
+            while i >= 0:
+                est[i] += g[i]
+                net_est[i] += n[i]
+                i = state.find(EST, i + 1)
+            i = state.find(UNKNOWN)
+            while i >= 0:
+                unknown[i] = True
+                i = state.find(UNKNOWN, i + 1)
+        return [{"gross": a, "net": b, "est": c, "net_est": d, "unknown": u}
+                for a, b, c, d, u in zip(gross, net, est, net_est, unknown)]
 
 
 def phi(net: float, gross: float) -> float | None:

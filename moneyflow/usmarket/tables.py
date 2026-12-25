@@ -230,6 +230,33 @@ def upto(cum, k0: int, k1: int, frac: float = 1.0) -> float:
     return cum[k1 - 1] - cum[k0] + max(0.0, frac) * (cum[k1] - cum[k1 - 1])
 
 
+def like(close: int | None, d: "DayAgg", runs: list[tuple[int, int]]) -> list[tuple[int, int]] | None:
+    """Today's buckets (runs [k0, k1)) on a past session: the same clock, unless one of the two closed at 13:00 (`close`:
+    today's closing auction's bucket). Then its auction stands against the other's, what follows against as long after
+    the other's, and a last hour up to it against the other's last hour. None: that session has nothing like it (a day
+    in progress at 14:00 against one that was over at 13:00)."""
+    if close is None or close == d.close_k:
+        return runs
+    by, out = d.close_k - close, []
+    for k0, k1 in runs:
+        if k1 > close and k0 > bvc.REG_OPEN_K:          # up to the close from a point after the open, or after it
+            out.append((k0 + by, k1 + by))
+            continue
+        b = min(k1, close)
+        if b > d.close_k:
+            return None
+        if b > k0:
+            out.append((k0, b))
+        if k1 > close:
+            out.append((d.close_k, k1 + by))
+    return out or runs[:1]                              # (a window with nothing in it yet: the same nothing)
+
+
+def part(cum, runs: list[tuple[int, int]], frac: float = 1.0) -> float:
+    """A cumulative array's sum over runs of buckets, the last one's last bucket counted `frac` of."""
+    return sum(upto(cum, a, b, frac if j == len(runs) - 1 else 1.0) for j, (a, b) in enumerate(runs))
+
+
 def index_return(idx, k0: int, k1: int) -> float:
     """The index's return over buckets [k0, k1): from the end of bucket k0-1 (1.0 = the previous close when the
     window starts at the open) to the end of bucket k1-1."""
@@ -243,32 +270,33 @@ def index_return(idx, k0: int, k1: int) -> float:
 class Tables:
     def __init__(self, tree: Tree, days: list[DayAgg], set_name: str = "sessions with extended hours"):
         self.tree, self.days, self.set_name = tree, days, set_name      # (what read_set's sessions are called)
+        self._stock_days: dict[str, tuple] = {}                          # (_stock_yards, asked again each read)
 
     def __len__(self) -> int:
         return len(self.days)
 
-    def _window(self, d: DayAgg, g: int, k0: int, k1: int, frac: float = 1.0) -> tuple[float, float]:
-        return upto(d.cum_g[g], k0, k1, frac), upto(d.cum_n[g], k0, k1, frac)
-
-    def baselines(self, g: int, k0: int, k1: int, frac: float = 1.0) -> dict:
-        """The previous sessions' figures for group g over the same buckets (the last one `frac` of)."""
+    def baselines(self, g: int, k0: int, k1: int, frac: float = 1.0, close: int | None = None) -> dict:
+        """The previous sessions' figures for group g over the same buckets (the last one `frac` of; `close`: today's
+        closing auction's bucket, for a day that closed early: like())."""
         gross, phis, shares, rets = [], [], [], []
         for d in self.days:
-            gr, ne = self._window(d, g, k0, k1, frac)
-            mg, _ = self._window(d, 0, k0, k1, frac)
+            runs = like(close, d, [(k0, k1)])
+            if runs is None:
+                continue
+            gr, ne, mg = part(d.cum_g[g], runs, frac), part(d.cum_n[g], runs, frac), part(d.cum_g[0], runs, frac)
             if gr > 0:
                 gross.append(gr)
                 phis.append(ne / gr)
                 if mg > 0:
                     shares.append(gr / mg)
-            r = index_return(d.idx[g], k0, min(k1, d.close_k + 1))
+            r = index_return(d.idx[g], runs[0][0], min(runs[0][1], d.close_k + 1))
             if r == r:
                 rets.append(r)
         return {"gross": gross, "phi": phis, "share": shares, "ret": rets, "sessions": len(self.days)}
 
     def read(self, g: int, k0: int, k1: int, gross_today: float, net_today: float, ret_today: float | None,
-             frac: float = 1.0) -> dict:
-        b = self.baselines(g, k0, k1, frac)
+             frac: float = 1.0, close: int | None = None) -> dict:
+        b = self.baselines(g, k0, k1, frac, close)
         med = _median(b["gross"]) if len(b["gross"]) >= MIN_RVOL_DAYS else None
         phi_t = (net_today / gross_today) if gross_today > 0 else None
         rms_phi = stats.robust_rms(b["phi"]) if len(b["phi"]) >= MIN_Z_DAYS else None
@@ -284,20 +312,20 @@ class Tables:
         }
 
     def stock_read(self, sym: str, k0: int, k1: int, gross_today: float, ret_today: float | None,
-                   frac: float = 1.0) -> dict:
+                   frac: float = 1.0, close: int | None = None) -> dict:
         """A stock's rvol and z over the same window (its own day files)."""
         gross, rets = [], []
         for d in self.days:
-            cg = d.stock_cum.get(sym)
-            if cg is None:
+            cg, runs = d.stock_cum.get(sym), like(close, d, [(k0, k1)])
+            if cg is None or runs is None:
                 continue
-            v = upto(cg, k0, k1, frac)
+            v = part(cg, runs, frac)
             if v > 0:
                 gross.append(v)
             px, p0 = d.stock_px.get(sym), d.stock_prev.get(sym)
             if px is not None:
-                a = p0 if k0 <= bvc.REG_OPEN_K else px[k0 - 1]
-                b = px[min(k1, d.close_k + 1) - 1]
+                a = p0 if runs[0][0] <= bvc.REG_OPEN_K else px[runs[0][0] - 1]
+                b = px[min(runs[0][1], d.close_k + 1) - 1]
                 if a and a == a and a > 0 and b == b:
                     rets.append(b / a - 1.0)
         med = _median(gross) if len(gross) >= MIN_RVOL_DAYS else None
@@ -308,18 +336,18 @@ class Tables:
 
     # ── EXT and ALL: the sessions that hold their extended hours ────────────────────────────────
     def read_set(self, g: int, ranges: list[tuple[int, int]], gross_today: float, net_today: float,
-                 frac: float = 1.0) -> dict:
+                 frac: float = 1.0, close: int | None = None) -> dict:
         """A pre/post-market (or whole-day) window's baselines, from the sessions that hold their extended hours (a
         night's, from the nights before it: night.py):
         rvol (3 or more), the usual share, and flow z (8 or more, and only when 70% or more of them traded in the
         30 minutes before the window's end: thin extended hours otherwise make a yardstick of noise). No price
         z: the extended hours' prices are indicative only."""
-        days = [d for d in self.days if d.ext]
+        days = [(d, runs) for d in self.days if d.ext and (runs := like(close, d, ranges)) is not None]
         gross, phis, shares, near = [], [], [], 0
-        end = max(k1 for _, k1 in ranges) if ranges else 0
-        for d in days:
+        for d, runs in days:
+            end = max(k1 for _, k1 in runs) if runs else 0
             gr = ne = mg = 0.0
-            for k0, k1 in ranges:
+            for k0, k1 in runs:
                 k1d = min(k1, d.late_k)
                 if k1d <= k0:
                     continue
@@ -347,9 +375,15 @@ class Tables:
 
     # ── 1W / 1M: whole regular sessions ─────────────────────────────────────────────────────────
     @staticmethod
-    def day_reg(d: DayAgg, g: int, k1: int | None = None, frac: float = 1.0) -> tuple[float, float, float]:
+    def day_reg(d: DayAgg, g: int, k1: int | None = None, frac: float = 1.0,
+                close: int | None = None) -> tuple[float, float, float]:
         """A session's regular totals for group g, to bucket k1 (default: its close, the auction included; the last
-        bucket `frac` of when cut at k1): (dollars, net, the index's return)."""
+        bucket `frac` of when cut at k1; `close`: k1's own day's, when it closed early: like()): (dollars, net, the
+        index's return)."""
+        if k1 is not None and close is not None and close != d.close_k:
+            runs = like(close, d, [(bvc.REG_OPEN_K, k1)]) or [(bvc.REG_OPEN_K, d.close_k + 1)]
+            return (part(d.cum_g[g], runs, frac), part(d.cum_n[g], runs, frac),
+                    index_return(d.idx[g], bvc.REG_OPEN_K, runs[0][1]))
         end = d.close_k + 1 if k1 is None else min(k1, d.close_k + 1)
         end = min(end, len(d.cum_g[g]) - 1)
         f = frac if (k1 is not None and end == k1) else 1.0
@@ -368,7 +402,7 @@ class Tables:
         return out
 
     def span_read(self, g: int, first, k: int, k1_last: int, gross_w: float, net_w: float, ret_w: float | None,
-                  daily=None, frac: float = 1.0) -> dict:
+                  daily=None, frac: float = 1.0, close: int | None = None) -> dict:
         """Group g's 1W / 1M baselines. `first`: the window's first session (earlier blocks are before it), `k`:
         its sessions, `k1_last`: the bucket its last session runs to, `daily`: a year of daily bars (daily.py)."""
         phis, rets = [], []
@@ -378,8 +412,8 @@ class Tables:
                 phis.append(ne / gr)
             if r == r:
                 rets.append(r)
-        bg = self._blocks(first, k, k1_last, lambda d, k1: self.day_reg(d, g, k1, frac)[0])
-        bm = self._blocks(first, k, k1_last, lambda d, k1: self.day_reg(d, 0, k1, frac)[0])
+        bg = self._blocks(first, k, k1_last, lambda d, k1: self.day_reg(d, g, k1, frac, close)[0])
+        bm = self._blocks(first, k, k1_last, lambda d, k1: self.day_reg(d, 0, k1, frac, close)[0])
         out = {"rvol": None, "rvol_basis": None, "share_usual": None, "flow_z": None, "flow_sigma_method": None,
                "sigma_pct": None, "z": None, "baseline_sessions": len(phis)}
         if len(bg) >= MIN_RVOL_BLOCKS:
@@ -411,15 +445,18 @@ class Tables:
         return out
 
     # ── rotation: a group against its parent ────────────────────────────────────────────────────
-    def rel_read(self, g: int, p: int, k0: int, k1: int, excess: float | None) -> float | None:
+    def rel_read(self, g: int, p: int, k0: int, k1: int, excess: float | None, close: int | None = None) -> float | None:
         """rel_z over a TODAY / 1H window: g's return less its parent p's, over the robust RMS of the same clock
         window's excess on the sessions (at least 8)."""
         if excess is None or excess != excess:
             return None
         xs = []
         for d in self.days:
-            k1d = min(k1, d.close_k + 1)
-            a, b = index_return(d.idx[g], k0, k1d), index_return(d.idx[p], k0, k1d)
+            runs = like(close, d, [(k0, k1)])
+            if runs is None:
+                continue
+            k0d, k1d = runs[0][0], min(runs[0][1], d.close_k + 1)
+            a, b = index_return(d.idx[g], k0d, k1d), index_return(d.idx[p], k0d, k1d)
             if a == a and b == b:
                 xs.append(a - b)
         if len(xs) < MIN_Z_DAYS:
@@ -466,30 +503,42 @@ class Tables:
                 prev = v
         return out
 
+    @staticmethod
+    def _stock_gross(d: DayAgg, sym: str, k1: int | None = None, frac: float = 1.0, close: int | None = None) -> float:
+        """A stock's regular dollars of a session, cut as day_reg cuts a group's."""
+        cg = d.stock_cum.get(sym)
+        if cg is None:
+            return 0.0
+        if k1 is not None and close is not None and close != d.close_k:
+            return part(cg, like(close, d, [(bvc.REG_OPEN_K, k1)]) or [(bvc.REG_OPEN_K, d.close_k + 1)], frac)
+        end = d.close_k + 1 if k1 is None else min(k1, d.close_k + 1)
+        return upto(cg, bvc.REG_OPEN_K, end, frac if (k1 is not None and end == k1) else 1.0)
+
+    def _stock_yards(self, sym: str) -> tuple[float | None, float | None]:
+        """A stock's day: the robust RMS of its daily returns and of its daily phi (None: under 14 sessions)."""
+        if sym not in self._stock_days:
+            rets, phis = [], []
+            for d in self.days:
+                px, p0 = d.stock_px.get(sym), d.stock_prev.get(sym)
+                if px is not None and p0 and p0 == p0 and p0 > 0:
+                    c = px[d.close_k]
+                    if c == c and c > 0:
+                        rets.append(c / p0 - 1.0)
+                gr = self._stock_gross(d, sym)
+                if gr > 0:
+                    phis.append(d.stock_net.get(sym, 0.0) / gr)
+            self._stock_days[sym] = tuple(stats.robust_rms(x) if len(x) >= MIN_SPAN_DAYS else None for x in (rets, phis))
+        return self._stock_days[sym]
+
     def stock_span_read(self, sym: str, first, k: int, k1_last: int, gross_w: float, net_w: float,
-                        ret_w: float | None, frac: float = 1.0) -> dict:
+                        ret_w: float | None, frac: float = 1.0, close: int | None = None) -> dict:
         """A stock's 1W / 1M rvol (its earlier blocks), flow z (its daily phi, iid) and z (its daily returns x
         sqrt k), each from 14 sessions."""
-        def gross_of(d, k1):
-            cg = d.stock_cum.get(sym)
-            if cg is None:
-                return 0.0
-            end = d.close_k + 1 if k1 is None else min(k1, d.close_k + 1)
-            return upto(cg, bvc.REG_OPEN_K, end, frac if (k1 is not None and end == k1) else 1.0)
-        bg = self._blocks(first, k, k1_last, gross_of)
-        rets, phis = [], []
-        for d in self.days:
-            px, p0 = d.stock_px.get(sym), d.stock_prev.get(sym)
-            if px is not None and p0 and p0 == p0 and p0 > 0:
-                c = px[d.close_k]
-                if c == c and c > 0:
-                    rets.append(c / p0 - 1.0)
-            gr = gross_of(d, None)
-            if gr > 0:
-                phis.append(d.stock_net.get(sym, 0.0) / gr)
+        bg = self._blocks(first, k, k1_last, lambda d, k1: self._stock_gross(d, sym, k1, frac, close))
         med = _median(bg) if len(bg) >= MIN_RVOL_BLOCKS else None
-        sig = stats.robust_rms(rets) * math.sqrt(k) if len(rets) >= MIN_SPAN_DAYS else None
-        fs = stats.robust_rms(phis) / math.sqrt(k) if len(phis) >= MIN_SPAN_DAYS else 0.0
+        day, day_phi = self._stock_yards(sym)
+        sig = None if day is None else day * math.sqrt(k)
+        fs = 0.0 if day_phi is None else day_phi / math.sqrt(k)
         return {"rvol": (gross_w / med) if med else None,
                 "z": (ret_w / sig) if (sig and ret_w is not None) else None,
                 "sigma_pct": (sig * 100.0) if sig else None,

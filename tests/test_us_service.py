@@ -529,6 +529,9 @@ def test_week_and_month_through_the_api(tmp_path, keys, small):
             assert r.status == 200 and len(body["top"]) == 2 and body["by"] == "flow_z"
             jsonschema.validate(body, {**US_SCHEMA["$defs"]["movers"], "$defs": US_SCHEMA["$defs"]})
             assert (await c.get("/api/v1/us/movers?by=volume")).status == 400
+            for path, by in (("", "net"), ("?tf=1h", "net"), ("?tf=1w", "flow_z"), ("?level=sector", "flow_z")):
+                body = await (await c.get(f"/api/v1/us/movers{path}")).json()           # (`by` not said)
+                assert body["by"] == by and (body["top"] or by == "flow_z")
     asyncio.run(go())
 
 
@@ -663,6 +666,8 @@ def test_fields_csv_history_and_export(tmp_path, keys, small):
             assert h["points"][-1][0] == "2026-12-08" and h["points"][1][1] is not None
             h5 = await (await c.get("/api/v1/us/history/us:sec:10?res=5m")).json()
             assert h5["points"][0][0].startswith("2026-12-08T14:30") and len(h5["points"]) == 85 - 66
+            assert h5["session_points"] == 79 and "session_points" not in h
+            assert [p[4] for p in h5["points"]] == [66 + j < svc.confirmed_k for j in range(19)]   # (an empty one is not confirmed)
             assert (await c.get("/api/v1/us/history/us:sec:99")).status == 404
             r = await c.get(f"/api/v1/us/export/{day}?format=csv")
             lines = (await r.text()).splitlines()
@@ -678,6 +683,31 @@ def test_fields_csv_history_and_export(tmp_path, keys, small):
     asyncio.run(go())
     man = json.loads((svc.base / "exports" / "manifest.json").read_text())
     assert man["schema"] == "moneyflow.us.export/1" and day in man["sessions"] and man["net_size"] == bvc.NET_SIZE
+
+
+def test_a_session_can_be_exported_once_its_day_is_over(tmp_path, keys, small):
+    """Found live on Christmas Eve: other apps could not have the finished session until the next trading day, on
+    Monday. From its close-out on it is there, the same rows history gives later."""
+    day = "2026-12-07"
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 7, 19, 0))
+    svc.activate()
+    run_until_ready(svc)
+    with pytest.raises(KeyError):
+        svc.export(day)                                      # (its day still runs)
+    host.t = ny_ts(2026, 12, 7, 20, 40)
+    svc.activate()
+    run_until_ready(svc)
+    assert not any(a.date.isoformat() == day for a in svc.tables.days)
+    rows = svc.export(day)
+    host.t = ny_ts(2026, 12, 8, 6, 0)
+    svc.activate()
+    run_until_ready(svc)
+    assert any(a.date.isoformat() == day for a in svc.tables.days)
+    later = svc.export(day)
+    assert len(rows) == len(later) == len(svc.tree) and rows[0]["gross_usd"] > 0
+    for a, b in zip(rows, later):
+        assert (a["id"], a["gross_usd"], a["net_usd"]) == (b["id"], b["gross_usd"], b["net_usd"])
+        assert a["ret_pct"] == pytest.approx(b["ret_pct"], abs=0.01), a["id"]
 
 
 def test_the_exports_older_nets_are_converted_once(tmp_path, monkeypatch):
@@ -843,6 +873,63 @@ def test_sector_etf_activity_beside_the_groups(tmp_path, keys, small):
     fund_calls = [u for u in host.session.calls if "symbols=XLK" in u or "%2CXLK" in u or ",XLK" in u]
     history_only = [u for u in fund_calls if "S000" not in u]
     assert len(history_only) == 9                                           # one request a session (40-stock test)
+
+
+def test_a_first_runs_estimates_follow_the_iex_shares_once_learned(tmp_path, keys, small):
+    """A first run just after the open: its first live round knows no share yet (2.5% for every stock, 8% for every
+    fund). Once they are learned the next round estimates all that is not confirmed again, not its newest minutes only."""
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 9, 42) + 30)
+    svc.activate("live")
+    run_until_ready(svc)
+    read = lambda: svc.snapshot("today", "sector", "us:mkt", "reg", "live")                                 # noqa: E731
+    d = read()
+    assert abs(d["market"]["rvol"] - 1.0) > 0.1 and d["market"]["est_share"] == 1.0
+    host.t += 60                                             # (its newest minutes: 09:41 and 09:42, one bucket of three)
+    svc.activate("live")
+    run_until_ready(svc)
+    d = read()
+    assert d["market"]["rvol"] == pytest.approx(1.0, abs=0.03) and d["market"]["est_share"] == 1.0
+    assert all(r["rvol"] == pytest.approx(1.0, abs=0.1) for r in d["etf_activity"]["rows"])
+
+
+def test_a_sector_funds_live_estimate_uses_its_own_iex_share(tmp_path, keys, small):
+    """Found by measuring: IEX has 8% of the sector funds' dollars (4 to 13% by fund), and each was scaled up as if it
+    had 2.5%: their newest 16-21 minutes read about 3 times too high, 1H about 1.7x usual on a usual day. Learned from
+    the priors' sessions in the stocks' own requests; a priors file from before that is asked for again, once."""
+    import us_fake as F
+    from moneyflow.usmarket import book as B
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 0) + 30)
+    svc.activate("live")
+    run_until_ready(svc)
+    asked = lambda h: [q for q in h.session.bar_queries if q["feed"] == "iex" and q["timeframe"] == "5Min"    # noqa: E731
+                       and q["start"] < "2026-12-08"]
+    assert len(asked(host)) == 3 and all("XLK" in q["symbols"] and "S000" in q["symbols"] for q in asked(host))
+    host.t += 60                                             # (a round after the priors came)
+    svc.activate("live")
+    run_until_ready(svc)
+    for tf in ("today", "1h"):
+        rows = svc.snapshot(tf, "sector", "us:mkt", "reg", "live")["etf_activity"]["rows"]
+        assert all(r["est_share"] > 0.1 and r["rvol"] == pytest.approx(1.0, abs=0.05) for r in rows), (tf, [r["rvol"] for r in rows])
+    for i, s in enumerate(svc.etf.symbols):
+        assert svc.etf.iex_share(i) == pytest.approx(F.iex_share(s), rel=0.12), s
+    bk, before = svc.etf.book, list(svc.etf.iex_b)           # the live lane's own buckets teach it too
+    phi = lambda: [bk.net[k][i] / bk.gross[k][i] for k in (81, 82, 83) for i in range(18)]    # noqa: E731
+    est = phi()
+    assert all(bk.state[k][i] == B.EST for k in (81, 82, 83) for i in range(18))
+    host.t += 25 * 60
+    svc.activate("live")
+    run_until_ready(svc)
+    assert all(b > a for a, b in zip(before, svc.etf.iex_b))
+    assert all(bk.state[k][i] == B.SIP for k in (81, 82, 83) for i in range(18)) and phi() == pytest.approx(est, abs=1e-6)
+    p = svc.base / "iex_priors.json"                         # (from the version before: no funds in it)
+    pri = json.loads(p.read_text())
+    old = {"dates": pri["dates"], **{x: {s: v for s, v in pri[x].items() if s not in F.ETF_SYMBOLS} for x in ("a", "b")}}
+    p.write_text(json.dumps(old))
+    host2, svc2 = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 11, 30))
+    svc2.activate()
+    run_until_ready(svc2)
+    assert len(asked(host2)) == 3 and json.loads(p.read_text())["funds"] is True
+    assert svc2.etf.iex_share(17) == pytest.approx(F.iex_share("GDX"), rel=0.12)
 
 
 def test_sector_etfs_before_the_open_read_the_last_session(tmp_path, keys, small):
@@ -1219,6 +1306,104 @@ def test_the_live_lanes_first_round_estimates_from_the_sip_edge(tmp_path, keys, 
         assert _mkt(svc, tf, "live")[0]["rvol"] == pytest.approx(1.0, abs=0.02), tf
 
 
+def test_the_live_estimate_follows_todays_own_iex_share(tmp_path, keys, small, monkeypatch):
+    """Christmas Eve 2026: IEX had a quarter less of the trading than in the sessions before, and each live dollar was
+    about 20% too low all day. The last hour's confirmed buckets show it: from the first live round (IEX's bars of
+    that hour, asked for once), then by the buckets the live lane held; in the regular session only."""
+    from moneyflow.usmarket import book as B, bvc
+    t0, asked, real = ny_ts(2026, 12, 8, 11, 0) + 30, [], svcmod.A.bars
+
+    async def bars(*a, **k):
+        if k["feed"] == "iex" and k["timeframe"] == "5Min" and k["start"] >= "2026-12-08":
+            asked.append((k["start"], k["end"]))
+        return await real(*a, **k)
+    monkeypatch.setattr(svcmod.A, "bars", bars)
+    host, svc = make_service(tmp_path, keys, t0)
+    host.session.iex_day, host.session.iex_from = 0.75, ny_ts(2026, 12, 8, 0, 0)
+
+    def off(scale=True):                                    # what is not confirmed yet, against its true dollars
+        bk, ks = svc.book, range(svc.confirmed_k, bvc.bucket_of(host.t, svc.book.date))
+        assert len(ks) >= 3 and all(bk.state[k][0] == B.EST for k in ks)
+        return sum(bk.gross[k][i] / (1.0 if scale else svc.day_scale[svc.tree.anc[i][1]]) for k in ks
+                   for i in range(len(svc.symbols))) / (len(ks) * sum(us_fake.dollars(s, 0, 300) for s in svc.symbols)) - 1
+    svc.activate("live")
+    run_until_ready(svc)
+    k = svc.confirmed_k
+    assert asked == [(svcmod._z(bvc.bucket_start(svc.book.date, k - 12)), svcmod._z(bvc.bucket_start(svc.book.date, k) - 1))]
+    assert sorted(svc.hour) == list(range(k - 12, k)) and abs(off()) < 0.09
+    for m in range(1, 41):
+        host.t = t0 + 60 * m
+        svc.activate("live")
+        run_until_ready(svc)
+    assert len(asked) == 1 and sorted(svc.hour) == list(range(svc.confirmed_k - 12, svc.confirmed_k))
+    assert all(any(iex > 0 for iex, _ in x.values()) for x in svc.hour.values())   # (none read again without its minutes)
+    assert abs(off()) < 0.07 and off(scale=False) < -0.15   # (the learned shares alone: far too low)
+    assert svc.freshness()["nowcast_median_err_pct"] < 9
+    # IEX's share rises into the close (the last hour's, 28 sessions): one that runs as usual leaves the scale at 1
+    rise = [svcmod.close_rise(k, 144) for k in (131, 132, 137, 138, 140, 141, 143, 144, 150)]
+    assert rise == [1.0, 1.06, 1.06, 1.15, 1.15, 1.24, 1.24, 1.0, 1.0] and svcmod.close_rise(107, 108) == 1.24
+    ak, mkt = svc.book.auction_k, svc.iex_market()
+    svc.hour = {k: {i: (svc.iex_share(i, mkt) * svcmod.close_rise(k, ak) * 1e6, 1e6) for i in range(len(svc.symbols))}
+                for k in range(ak - 12, ak)}
+    svc._rescale()
+    assert all(x == pytest.approx(1.0) for x in svc.day_scale.values())
+    # the stocks regrouped during the day (labels came in): the factors move with them, to the sectors of the new tree
+    ones = lambda: {svc.tree.ids[g]: x for g, x in svc.day_scale.items()}            # noqa: E731
+    sec = lambda i: svc.tree.ids[svc.tree.anc[i][1]]                                 # noqa: E731
+    svc.hour = {k: {i: (iex * (0.5 if sec(i) == "us:sec:10" else 1.0), d) for i, (iex, d) in x.items()}
+                for k, x in svc.hour.items()}
+    svc._rescale()
+    before, moved = ones(), next(i for i in range(len(svc.symbols)) if sec(i) == "us:sec:10")
+    assert max(before, key=before.get) == "us:sec:10"
+    over = Path(host.data_dir) / "us" / "overrides.csv"
+    over.parent.mkdir(parents=True, exist_ok=True)
+    over.write_text(f"{svc.symbols[moved]},55\n", encoding="utf-8")
+    asyncio.run(svc._setup())
+    after = ones()
+    assert sec(moved) == "us:sec:55" and set(after) >= set(before) and after["us:sec:55"] > before["us:sec:55"]
+    assert max(after, key=after.get) == "us:sec:10"
+
+
+def test_the_live_lane_is_the_regular_sessions(tmp_path, keys, small, monkeypatch):
+    """Before the open and after the close IEX has 0.15% and 0.01% of the dollars (about 5% in the session): scaled up by
+    the session's shares, the newest minutes were next to nothing and EXT's last hour read 0.42 to 0.77 of what had
+    traded. No estimate there: EXT is what the confirmed lane has, on either lane, and IEX is not asked. From 09:31
+    the session's own minutes count, whatever of the pre-market is not confirmed yet (ALL leaves that out, of its
+    baselines too), until SIP has its last bucket."""
+    from moneyflow.usmarket import book as B
+    asked, real = [], svcmod.A.bars
+
+    async def bars(*a, **k):
+        if k["feed"] == "iex" and k["start"] >= "2026-12-08":
+            asked.append(k["timeframe"])
+        return await real(*a, **k)
+    monkeypatch.setattr(svcmod.A, "bars", bars)
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 9, 0))
+
+    def at(h, m):                                           # (the buckets estimated then)
+        host.t = ny_ts(2026, 12, 8, h, m) + 30
+        svc.activate("live")
+        run_until_ready(svc)
+        for tf in ("today", "1h"):
+            live, conf = (svc.snapshot(tf, "sector", "us:mkt", "ext", lane) for lane in ("live", "confirmed"))
+            assert live["window"] == conf["window"] and live["groups"] == conf["groups"], (h, m, tf)
+            assert live["freshness"]["live_through"] is None and live["market"]["rvol"] in (None, pytest.approx(1.0, abs=1e-4))
+        return [k for k in range(svc.book.K) if B.EST in svc.book.state[k]]
+    assert at(9, 0) == [] and at(9, 30) == [] and not asked and svc.confirmed_k == 62
+    assert at(9, 33) == [66] and set(asked) == {"1Min"} and svc.confirmed_k == 63
+    m, w = _mkt(svc, "today", "live")
+    assert m["est_share"] == 1.0 and w["start"] == "2026-12-08T14:30:00.000Z" and w["end"] == "2026-12-08T14:33:00.000Z"
+    for tf in ("today", "1h"):                              # (the pre-market's last 15 minutes: neither here nor in the usual)
+        m, w = _mkt(svc, tf, "live", "all")
+        assert m["rvol"] == pytest.approx(1.0, abs=0.03) and w["end"] == "2026-12-08T14:33:00.000Z", tf
+    assert at(9, 53) == [67, 68, 69, 70] and not svc.hour and "5Min" not in asked       # (the cross's bucket is no guide)
+    assert at(16, 10) == [142, 143] and sorted(svc.hour) == list(range(130, 142))
+    m, w = _mkt(svc, "today", "live", "all")
+    assert w["auction_pending"] and m["rvol"] == pytest.approx(1.0, abs=0.02) and w["end"] == "2026-12-08T21:00:00.000Z"
+    n = len(asked)
+    assert at(16, 14) == [143] and at(16, 22) == [] and svc.confirmed_k == 145 and at(16, 50) == [] and len(asked) == n
+
+
 def test_a_live_round_that_fails_is_asked_again_from_the_same_minute(tmp_path, keys, small, monkeypatch):
     """A failed chunk (or a round run late) lost its minutes for good: the next round asked the last 2 minutes."""
     t0 = ny_ts(2026, 12, 8, 11, 0) + 30
@@ -1298,9 +1483,14 @@ def test_the_regular_hour_starts_at_the_open_and_is_final_once_the_auction_is_in
     w = sessions.hour_window(ny_ts(2026, 12, 8, 16, 10), "reg")
     assert not w.pinned and w.k1 == svcmod.bvc.regular_close_k(w.trade_date) + 1
     assert sessions.hour_window(ny_ts(2026, 12, 8, 16, 30), "reg").pinned
-    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 16, 10))
-    svc.activate("live")
-    run_until_ready(svc)
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 16, 2))
+    rounds = lambda: sum(q["feed"] == "iex" and q["timeframe"] == "1Min" and q["start"] >= "2026-12-08"    # noqa: E731
+                         for q in host.session.bar_queries)
+    for h, m in ((16, 2), (16, 10)):                    # (the close's minutes held: a round a minute, then none)
+        host.t = ny_ts(2026, 12, 8, h, m)
+        svc.activate("live")
+        run_until_ready(svc)
+        assert rounds() == 1, (h, m)
     ak = svc.book.auction_k
     assert all(svc.book.state[ak][i] != B.EST for i in range(len(svc.symbols)))   # (IEX takes no part in the cross)
     for lane in ("live", "confirmed"):
@@ -1595,6 +1785,63 @@ def test_the_official_closes_reach_what_was_read_before_them(tmp_path, keys, sma
     assert day4.stock_prev["S003"] == pytest.approx(_p16("S003", 3, 1.01), rel=1e-6)
 
 
+def test_a_sessions_own_official_closes_come_the_same_evening(tmp_path, keys, small, monkeypatch):
+    """The daily bars proper come the next trading morning (after Christmas Eve: on the 28th). The session's own
+    are asked for once its closing auction is no longer asked again, and the close-out's file has them; a bar that
+    is not out yet is asked for again an hour later, and a restart over the holiday asks once."""
+    import datetime as dt
+    from moneyflow.usmarket import store
+    eve, out = dt.date(2026, 12, 24), [False]                            # (13:00: an early close)
+    real = svcmod.DY.fetch
+    asked = []
+
+    async def fetch(session, keys_, symbols, start, end, **k):
+        asked.append((start, end))
+        bars, bad, failed = await real(session, keys_, symbols, start, end, **k)
+        return (bars if out[0] or start != ny_ts(2026, 12, 24, 0, 0) else {}), bad, failed
+    monkeypatch.setattr(svcmod.DY, "fetch", fetch)
+    own = lambda: [e for s, e in asked if s == ny_ts(2026, 12, 24, 0, 0)]   # noqa: E731
+    host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 24, 13, 28))
+    host.session.cross = {("S003", "2026-12-24"): 1.004, ("S004", "2026-12-24"): 1.3}
+    p13 = lambda s: us_fake.price(s, ny_ts(2026, 12, 24, 13, 0))            # noqa: E731
+    svc.activate()
+    run_until_ready(svc)
+    i, j, ak = svc.sym_index["S003"], svc.sym_index["S004"], svc.book.auction_k
+    assert ak == 108 and svc.confirmed_k < ak + 3 and not own()
+    assert svc.history("us:mkt", "5m")["session_points"] == 43           # (the strip is drawn to 13:00, not to 16:00)
+    assert svc.book.price_at(i, ak) == pytest.approx(p13("S003"), rel=1e-6)
+    host.t = ny_ts(2026, 12, 24, 13, 33)
+    run_until_ready(svc)                                                 # (asked, up to 16 min 20 s ago: not out yet)
+    assert own() == [host.t - svcmod.CONFIRMED_LAG_S] and svc.official_for is None
+    out[0] = True
+    host.t = ny_ts(2026, 12, 24, 14, 34)
+    run_until_ready(svc)
+    assert len(own()) == 2 and svc.official_for == eve
+    # after 13:00 the extended hours stand against as long after the other days' close, not their regular afternoon
+    # (the synthetic market trades alike every session: 1.0; it read a tenth of it)
+    for tf, sess in (("today", "ext"), ("1h", "ext"), ("today", "all"), ("today", "reg"), ("1h", "reg")):
+        m = _mkt(svc, tf, "confirmed", sess)[0]
+        assert m["rvol"] == pytest.approx(1.0, abs=0.06), (tf, sess)
+    assert svc.book.price_at(i, ak) == pytest.approx(p13("S003") * 1.004, rel=1e-6)
+    assert svc.book.price_at(j, ak) == pytest.approx(p13("S004"), rel=1e-6)      # (30% away: not believed)
+    prev = svc.prev_close[i]
+    assert svc.stock("S003", "today", "reg", "confirmed")["stock"]["ret_pct"] == pytest.approx(
+        (p13("S003") * 1.004 / prev - 1) * 100, abs=1e-4)
+    svc.book = None                                                      # (as after a new list of stocks: built again)
+    run_until_ready(svc)
+    assert len(own()) == 3 and svc.book.price_at(i, ak) == pytest.approx(p13("S003") * 1.004, rel=1e-6)
+    host.t = ny_ts(2026, 12, 24, 17, 40)                                 # the close-out (17:00 + 20 minutes)
+    run_until_ready(svc)
+    head, cols = store.read_day(store.day_path(svc.base, eve))
+    assert len(own()) == 3 and cols["close"][ak][head["symbols"].index("S003")] == pytest.approx(p13("S003") * 1.004, rel=1e-6)
+    h2, again = make_service(tmp_path, keys, ny_ts(2026, 12, 25, 12, 0))   # Christmas Day, a new start
+    h2.session.cross = {("S003", "2026-12-24"): 1.005}
+    again.activate()
+    run_until_ready(again)
+    assert again.book.date == eve and len(own()) == 4 and own()[-1] == ny_ts(2026, 12, 24, 23, 59) + 59
+    assert again.book.price_at(again.sym_index["S003"], ak) == pytest.approx(p13("S003") * 1.005, rel=1e-6)
+
+
 def test_before_the_first_regular_bucket_a_regular_return_is_unchanged(tmp_path, keys, small):
     """Found in review: on the confirmed lane no regular bucket exists until ~09:51, and REG returns were the
     pre-market's moves (a +6% pre-market read +5.5% for 'the regular session'). A regular-session window is priced
@@ -1727,7 +1974,7 @@ def test_the_standalone_servers_token_rules_and_the_contracts_errors(tmp_path, k
         app = standalone.make_app(svc, {"server": {"token": "t0k3n"}})
         async with TestClient(TestServer(app)) as c:
             r = await c.get("/?token=t0k3n", allow_redirects=False)
-            assert r.headers["Location"] == "/us.html?token=t0k3n#/us"
+            assert r.headers["Location"] == "/us.html?token=t0k3n"            # (a fragment here would replace the asked one)
             r = await c.get("/api/v1/us/snapshot")
             assert r.status == 401 and (await r.json())["error"]["code"] == "unauthorized"
             r = await c.get("/api/v1/us/nope?token=t0k3n")

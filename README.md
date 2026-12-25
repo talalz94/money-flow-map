@@ -583,8 +583,13 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
 - **Two data lanes, Alpaca REST only** (never a second stream: the key allows one, the map's).
   *Confirmed*: SIP 5-minute bars, every venue, 16-21 minutes late (the free plan's embargo), asked a
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
-  *Live estimate* (while you watch): IEX 1-minute bars every minute, 08:00-17:00, scaled up by each
-  stock's own IEX share learned from the confirmed bars (shrunk to the market's, itself to 2.5%),
+  *Live estimate* (while you watch, the regular session's newest minutes): IEX 1-minute bars every minute,
+  scaled up by each stock's own IEX share learned from the confirmed bars (shrunk to the market's, itself to
+  2.5%) and by how today runs from it: the last hour's confirmed dollars over what IEX said of them, by sector
+  (that hour is asked for once when the tab opens), IEX's rising share in the hour before the close allowed for.
+  Before the open and after the close there is none: IEX has 0.15% and 0.01% of the dollars then (about 5% in the
+  session; 19 sessions), so EXT is confirmed data on either lane. In the first 20 minutes of the session ALL
+  leaves out the pre-market's last minutes, not confirmed yet, and so do its baselines. The estimate is
   labelled **LIVE est.**, shaded, replaced bucket by bucket by the confirmed data. Its first round (the tab
   opened, or back after a break) asks from where the confirmed data end, so the 16-21 minutes in between are
   estimated too; each round asks from its last minute on, and a round that failed is asked again. A failed
@@ -594,10 +599,10 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   out of what it learns (IEX takes no part in them), and the closing auction's bucket is not estimated:
   **auction pending** until SIP has it (about 16:21; `window.auction_pending`).
 - **Each lane is read against the buckets its data cover.** A window runs to where its lane's data reach
-  (`window.end`): the confirmed lane's to the SIP edge, the live lane's to its last minute (the bucket in
-  progress counted in part), and every baseline (rvol, flow z, sigma) over the same buckets. 1H is the last
-  12 buckets of those data; under the regular session it starts at 09:30 at the earliest, and it is final
-  once the closing auction's bucket is confirmed.
+  (`window.end`): the confirmed lane's to the SIP edge (EXT's on either lane), the live lane's to its last
+  minute (the bucket in progress counted in part), and every baseline (rvol, flow z, sigma) over the same
+  buckets. 1H is the last 12 buckets of those data; under the regular session it starts at 09:30 at the
+  earliest, and it is final once the closing auction's bucket is confirmed.
 - **Splits**: Alpaca's corporate actions, once a trade date (a request). A day file keeps the prices its bars
   had when they were fetched, and is read on today's scale: a split whose ex-date came after the fetch divides
   the stock's prices by its ratio (`fetched_ts` in the file). A split stock's year of daily bars is fetched
@@ -655,18 +660,23 @@ requests, budget and cache folder, and the map pauses its stream while the tab s
   topped up with each session) for 1M's rvol and σ (their volume holds the night's since 7 Dec: 1M's rvol
   reads under 1% high for the market, up to about 4% for a stock like NVDA, until the blocks before it have
   aged out) and for the past sessions' **official closes**: a 5-minute bar holds the closing cross among other
-  trades, so a session is read with the daily bars' close in its last regular bucket (from the next morning on;
-  until then that bucket's first print). rvol and the usual share need 3 sessions, flow z and the price z 8; until then they read "warming
-  up" and the status line counts the sessions in. A day the view did not follow to its end is never written as a
-  session: history fetches its regular session instead. After the stocks' sessions come the funds' (1-2
+  trades, so a session is read with the daily bars' close in its last regular bucket (the same evening: asked for
+  about 35 minutes after the close; until then that bucket's first print). **An early close** (13:00) is compared
+  with its like: its auction with the other days' auctions, its after-hours with as long after their close, its last
+  hour with their last hour; and an afternoon leaves out a past session that was over by then. A week with one in
+  it is compared with ordinary weeks: about 0.9x usual when all else is as usual. rvol and the usual share need 3
+  sessions, flow z and the price z 8; until then they read "warming up" and the status line counts the sessions
+  in. A day the view did not follow to its end is never written as a session: history fetches its regular
+  session instead. After the stocks' sessions come the funds' (1-2
   requests a session) and the **nights** (up to 22, 2-3 requests each), then the **extended hours** of the
   newest 10 sessions (`[us_market] history_ext_hours`, on: their pre- and post-market merged into each day
   file, about 9 requests a session; a day the view follows to 20:00 keeps its whole day anyway), then
-  **IEX priors**: the newest 3 sessions' IEX 5-minute bars against SIP's, so each stock's IEX share is its
-  own from the first live minute (kept across restarts). EXT and ALL then get rvol and flow z against the
-  same clock window of those sessions (no price z: extended-hours prices are indicative; flow z only where
-  70% of the sessions traded within 30 minutes of the same time). Each stage starts on its own work,
-  history complete or not.
+  **IEX priors**: the newest 3 sessions' IEX 5-minute bars against SIP's, so each stock's and each sector
+  fund's IEX share is its own from the first live minute (kept across restarts; on a first run, what was
+  estimated before they are in is estimated again by them). EXT and ALL then get rvol
+  and flow z against the same clock window of those sessions (no price z: extended-hours prices are
+  indicative; flow z only where 70% of the sessions traded within 30 minutes of the same time). Each stage
+  starts on its own work, history complete or not.
 - **Budget**: its own, 40 Alpaca requests a minute at most (of the key's 200), nothing before the map's
   history is in, a 429 pausing only this module, keys it saw refused asked again after 10 minutes. While
   you watch: one or two requests a minute for the live lane and a few every 5 minutes for the confirmed
@@ -1066,11 +1076,11 @@ changes are additive only; GET and a WebSocket, so the token, the Host allow-lis
 | `GET /api/v1/us` | the index and capabilities (not a use: it does not turn the view on) |
 | `GET /api/v1/us/status` | its state, lanes, freshness, budget, history's progress, refused symbols, errors |
 | `GET /api/v1/us/snapshot?tf=today\|1h\|1w\|1m&level=sector\|industry_group\|industry\|sub_industry\|stock\|next&parent=us:mkt&session=reg\|ext\|all\|night&lane=confirmed\|live&sort=&limit=` | the groups (or stocks) of a level under a parent, with the parent's own figures (`parent_group`) and its `path` (1W and 1M: `session=reg`); `level=next`: what a click on the parent opens, its groups past any only child, or its stocks; `edges=relative\|absolute\|flow\|none` the rotation arrows (`edges`, and `no_edge` with each reason) |
-| `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`) |
+| `GET /api/v1/us/movers?tf=&by=flow_z\|net\|rvol\|z&level=&n=` | a level's extremes on both sides (`top`, `bottom`); without `by`: by flow z, and by net for the stocks of TODAY and 1H (a stock has a flow z over 1W and 1M only) |
 | `GET /api/v1/us/groups/{id}` · `/groups/{id}/stocks` · `/stocks/{symbol}` | one group and its children · its stocks (100 unless `limit=`, at most 500; `rows_total` and `truncated` say when the list is cut) · one stock |
 | `GET /api/v1/us/taxonomy?depth=1..4` | the tree |
-| `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]`, and for 5m `band_lo, band_hi` too (the past sessions' p10 and p90 at the same clock; `columns` names them) |
-| `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds) |
+| `GET /api/v1/us/history/{id}?res=1d\|5m` | a derived series of a group: its sessions (the index chained from 100) or today's buckets; rows `[t, index, gross_usd, net_usd, confirmed]`, and for 5m `band_lo, band_hi` too (the past sessions' p10 and p90 at the same clock; `columns` names them); `session_points`: how many rows the whole session has (79; 43 when it closes at 13:00) |
+| `GET /api/v1/us/export/{date}?format=json\|csv\|jsonl` | a session's group summary (one history holds, or today's once its day is over: from about 20:20 New York, 17:20 after an early close) |
 | `GET /api/v1/us/search?q=&limit=` | stocks (by symbol and name) and groups (by name), each with its path |
 | `GET /api/v1/us/sse?topic=snapshot\|group\|movers\|status&…` | a topic as Server-Sent Events (the event named after it), when it changes, at most every 5 s; while its data are not in (warming up, history still coming), an `unavailable` event `{"code", "message"}` with the reason, once a reason; an unknown id: 404 before the stream (a group gone mid-stream: a `not_found` event, then the end) |
 | `GET /api/v1/us/ws` (WebSocket) | `{"op":"subscribe","id":"s1","topic":"snapshot","tf":"today","level":"sector",…}` (the same parameters; `topic=group` takes `"group": <id>`) and `{"op":"unsubscribe","id":"s1"}`; `hello` first, then `{"type": <topic>, "sub", "gen", "data"}` when its data change, at most every 5 s (while they are not in, `{"type": "unavailable", "sub", "error"}` with the reason, once a reason); `fields` as a list or a comma-separated string; a socket that does not read for 5 s is closed (reconnect); at most 8 subscriptions a socket and 32 sockets, 64 KB a message |
@@ -2922,7 +2932,59 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
 - Dollars just under a unit are rounded into it ($1.0M, not $1000K), on both pages.
 - A new night whose first request comes back without a trade is asked again 5 minutes later during its first hour
   (it was an hour later: the last night would have stayed on screen until then).
-- **Tests: 576 pass** (and 1 skipped on a clean copy).
+- **Tests: 577 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view, seen live on Christmas Eve (24 Dec 2026).**
+- After the 13:00 close the after-hours read "0.07x usual", its last hour 0.01x: at the same clock the other days had
+  their regular afternoon. An early close is compared with its like now (section 3.10: 0.30x and 0.28x), the finished
+  short session too (its auction stood against an ordinary 5 minutes), and other days' afternoons leave it out. The
+  status line says "regular to 13:00", and ALL's "04:00-17:00"; the last hour of EXT and ALL says when its day is over
+  ("to 17:00 · final"; it went on as "the last hour" until 20:00).
+- The live estimate was about 20% too low all morning: IEX had 4.2% of the trading, 5.6% in the sessions before, and
+  the learned shares move slowly. It follows the day now: the last hour's confirmed dollars against what IEX said of
+  them, by sector, drawn to the market's and that to 1. In the hour before the close IEX's share rises (to 1.24 times
+  the day's in the last 15 minutes): allowed for too, or the last hour would have read 8% too high. The median error
+  of the dollars over 21 sessions (1,553 stocks, the regular session but its first 5 minutes; the 16-21 minutes not
+  confirmed yet kept hidden from it):
+
+  | | as it was | now |
+  |---|---|---|
+  | The market, 5 minutes | 7.8% | 5.0% |
+  | The market, 20 minutes | 7.1% | 3.6% |
+  | A sector, 5 minutes | 10.0% | 9.0% |
+  | A sector, 20 minutes | 7.7% | 6.3% |
+  | The market in the hour before the close, 5 minutes | 7.7% | 5.1% |
+  | The market, a whole session | 3.1% | 1.0% |
+  | Christmas Eve alone, the market, 20 minutes | 17.7% | 3.7% |
+
+  The first 20 minutes after the open stay as they were (nothing is confirmed yet). A correction by the clock for the
+  whole day was tried too: no better, and worse at the open.
+- The sector funds' newest 16-21 minutes read about three times too high on the live lane: each fund was scaled up as
+  if IEX had 2.5% of its trading, and IEX has 8% of these funds' (4 to 13% by fund; 29 sessions). A fund's last hour
+  showed 1.59 times what had traded (the median), TODAY 2.2 times at 10:00 and 1.27 at 11:00; 0.97, 1.04 and 1.00 with
+  each fund's own share, learned with the stocks' in the same requests. One fund's estimate stays rough: 28% off over
+  20 minutes (IEX has 56 of its 830 trades in 5 minutes). Its net takes the time of day's usual move into account now,
+  as the confirmed figure that replaces it does.
+- The live estimate is the regular session's alone now. Before the open IEX has 0.15% of the dollars and after the close
+  0.01% (about 5% in the session; 19 sessions), so the newest 20 minutes of EXT were next to nothing: on the live lane
+  TODAY showed 0.81 to 0.91 of what had traded by then and 1H 0.42 to 0.77 (medians at 08:30, 09:00, 09:25, 16:30
+  and 16:55 New York), which read as a quiet market. EXT shows confirmed data on either lane, 16-21 minutes late, and
+  the status line says that there is no estimate; IEX is not asked for these hours. At the open the session's first
+  minutes count from 09:31, though the pre-market's last ones are not confirmed yet.
+- The answers come faster. Each read added up the same 1,556 stocks four or five times, each new minute again, longest
+  at the end of a day; once is enough. 53 different reads of a finished day, side by side with the version before on a
+  busy PC: 13 s in all instead of 103 s (EXT 0.25 s instead of 6.7 s, a week 0.3 s instead of 4 s), each of the 61,943
+  values the same.
+- `/api/v1/us/movers` with nothing more said gave two empty lists: it asked for flow z, which a stock has over 1W and
+  1M only. It is by net dollars then. `/api/v1/us/export/{date}` has a session once its day is over; it waited for the
+  next trading day (after Christmas Eve: Monday).
+- A session has its official closes the same evening (it was the next trading morning, after a holiday weekend days
+  later): 30 of 30 stocks to the cent the exchanges' own closing prints.
+- `history?res=5m` called a bucket with nothing in it yet confirmed; it is confirmed once SIP's data reach it.
+- TODAY's strip is drawn to the session's own end (13:00 on an early close; it kept a whole day's width).
+- The view on its own (`python -m moneyflow.usmarket serve`): an address with a group in it (`/#/us/us:sec:45`) opens
+  that group (it opened the market).
+- **Tests: 585 pass** (and 1 skipped on a clean copy).
 
 ---
 
@@ -2938,10 +3000,11 @@ against the trades themselves first, on 1,290 stock-windows of 5 minutes:
 
 More caveats:
 - **The US stocks view** (section 3.10): its **confirmed** figures (SIP, every venue) are 16-21 minutes late
-  (the free plan's embargo); the newest minutes are a **LIVE est.** from IEX's ~2.5% (a minute old, scaled by
-  each stock's own IEX share, shaded, replaced when SIP arrives; its error is in the status line); net buying
-  pressure is always an estimate (bulk-volume classification: every trade has a buyer and a seller). Its
-  pre- and post-market are indicative only, and the night is off until it is verified.
+  (the free plan's embargo); the regular session's newest minutes are a **LIVE est.** from IEX, 4-6% of these
+  stocks' trading (a minute old, scaled by each stock's own IEX share and today's, shaded, replaced when SIP
+  arrives; its error is in the status line); net buying pressure is always an estimate (bulk-volume
+  classification: every trade has a buyer and a seller). Its pre- and post-market are indicative only, and the
+  night's colours are a weak guess.
 - **IEX is one exchange.** Its prices are real-time, but its volume is a sample.
 - **Outside US hours** the HYG/IEF credit component drops out of the risk meter.
 - **After a restart, the dollar needs a first tick from all six FX pairs.** Usually that takes

@@ -3,8 +3,8 @@
 Each round (the connector's) does the next job that is due, in the design's order of priority:
   1. what a first run cannot do without: the classification (Wikipedia), then the universe (the symbol
      directory ranked by 20 sessions of SIP daily bars);
-  2. the lanes: the live lane while someone watches the live estimate (HOT: IEX 1-minute bars every minute,
-     08:00-17:00), then the confirmed lane (SIP 5-minute bars every 5 minutes, a bucket's end + 16 min 20 s),
+  2. the lanes: the live lane while someone watches the live estimate (HOT: IEX 1-minute bars every minute of the
+     regular session), then the confirmed lane (SIP 5-minute bars every 5 minutes, a bucket's end + 16 min 20 s),
      whose first call is today's catch-up (04:00 to 16 minutes ago; a past session's whole day at once);
   3. the close-out (the trade date's day file, after the late session), and the pinned last session's book (the
      regular session before 09:30 shows the last one: read from its day file, no request);
@@ -38,6 +38,10 @@ from .sources import alpaca as A, reference
 log = logging.getLogger("moneyflow.usmarket")
 
 WEEK = 7 * 86400
+HOUR_BUCKETS = 12                       # the live estimate follows today's own IEX share over the last hour confirmed
+# ...and IEX's share rises into the close: its last 15 minutes, the 15 before them, the half hour before those, over the
+# two hours before that (medians of 28 sessions, two of them early closes)
+CLOSE_SHARE = ((3, 1.24), (6, 1.15), (12, 1.06))
 IEX_PRIOR = 0.025                       # IEX's share of US dollars traded: the prior a stock's own share shrinks to
 HOT_S = 600.0                           # the live lane runs while someone asked for it in the last 10 minutes
 CONFIRMED_LAG_S = 16 * 60 + 20          # a bucket is asked for 16 min 20 s after it ends (the SIP embargo: 15 min)
@@ -147,6 +151,12 @@ def _rebase(bars: dict, ratio: dict[str, float]) -> None:
             b.v[i] /= f
 
 
+def close_rise(k: int, auction_k: int) -> float:
+    """IEX's share of the trading in bucket k over the day's ordinary one: more in the last hour before the close."""
+    left = auction_k - k
+    return next((x for n, x in CLOSE_SHARE if 0 < left <= n), 1.0)
+
+
 def _load_day_into(bk: B.TodayBook, head: dict, cols: dict, sym_index: dict[str, int]) -> None:
     """A day file's buckets into a book, as confirmed (SIP)."""
     at = [(j, i) for j, s in enumerate(head["symbols"]) if (i := sym_index.get(s)) is not None]
@@ -179,9 +189,6 @@ def _day_cols(bk: B.TodayBook) -> dict:
     return {"close": close,
             "gross": [array("f", bk.gross[k]) for k in range(bk.K)],
             "net": [array("f", bk.net[k]) for k in range(bk.K)]}
-
-
-IEX_OPEN_K = 48                 # 08:00: IEX's day (08:00-17:00 New York), the live lane's first bucket
 
 
 def _sigma5_of(s5: list[float], u: list[float], i: int, k: int, price: float, td: dt.date,
@@ -252,6 +259,8 @@ class UsMarketService:
         self.past: B.TodayBook | None = None    # the pinned last session's book (its day file), while shown
         self._past_key = None
         self._closes_of: tuple | None = None    # the daily bars' official closes: (the file's time, columns, by date)
+        self.official_for: dt.date | None = None    # the trade date whose book has its own official closes
+        self._official_next = 0.0
         self.tables: tables.Tables | None = None
         self._tables_stale = True
         self._agg_cache: dict = {}              # date -> (key, DayAgg, closes): a day aggregated once per tree
@@ -277,6 +286,9 @@ class UsMarketService:
         self.u = bvc.generic_u()
         self.iex_a: list[float] = []            # matched IEX dollars per stock (the nowcast's numerator)
         self.iex_b: list[float] = []            # ...and SIP dollars (its denominator)
+        self.relearned = False                  # ...learned anew: the next live round estimates all of its buckets again
+        self.hour: dict[int, dict[int, tuple]] = {}    # bucket -> {stock: (IEX dollars, SIP's)}: the last hour confirmed
+        self.day_scale: dict[int, float] = {}          # ...and so what each sector's live estimate is multiplied by
         self.tail: dict[tuple[int, int], dict] = {}    # (stock, bucket) -> {minute: [o, c, dollars]}: IEX 1-min bars
         self.nowcast_err: deque = deque(maxlen=400)       # the market's estimate against SIP, bucket by bucket
         self.nowcast_err_sec: deque = deque(maxlen=2000)  # ...each sector's
@@ -349,7 +361,7 @@ class UsMarketService:
 
     def bump(self) -> None:
         self.gen += 1
-        self._frames.clear()
+        self._frames = OrderedDict()        # (another one: a read under way in the worker keeps its own)
 
     def _kick(self) -> None:
         c = self.connector
@@ -417,7 +429,7 @@ class UsMarketService:
                 return True
             if self._tables_stale:
                 await self._job_tables()
-            if await self._job_closeout(now):
+            if await self._job_official(now) or await self._job_closeout(now):
                 return True
             # 2. the lanes
             if self.hot() and await self._job_live(now):
@@ -486,8 +498,8 @@ class UsMarketService:
         if self.state != "ready" or self._tables_stale:
             return 2.0
         waits = [self.next_confirmed - now]
-        if self.hot():
-            waits.append(self.next_live - now)
+        if self.hot() and (at := self._live_at(now)) is not None:
+            waits.append(at - now)
         if self.backfill["state"] == "waiting":
             waits.append(self._backfill_after - now)
         return max(1.0, min(60.0, min(waits)))
@@ -737,9 +749,12 @@ class UsMarketService:
                 self.prev_close = [float((info.get(s) or {}).get("prev_close") or NAN) for s in symbols]
                 self.anchor_date = _date(u.get("prev_close_date"))
                 self.iex_a, self.iex_b = [0.0] * n, [0.0] * n
+                self.hour, self.day_scale = {}, {}               # (by stock and sector: both are new)
                 self._apply_priors(store.read_json(self.base / "iex_priors.json"))
             self._weigh()
             self.book = book
+            if self.hour:
+                self._rescale()                                  # (the same stocks in other sectors)
             self.past, self._past_key = None, None
             self.tables, self._tables_stale = None, True
             self.night.regroup(tree, keep)
@@ -873,6 +888,8 @@ class UsMarketService:
                 self._err("day file", e)
         def swap():
             self.book, self.confirmed_k, self.tail = new, None, {}
+            self.hour, self.day_scale = {}, {}
+            self.official_for, self._official_next = None, 0.0
             self.live_cov = self.live_next_min = self.live_through = None
             self._tables_stale = True       # (a new trade date: the tables and the anchors from its day files)
         await self.off(swap)
@@ -884,7 +901,7 @@ class UsMarketService:
         IEX dollars (the live lane's tail) against SIP's."""
         bk = self.book
         acc: dict[int, dict[int, list]] = {}        # bucket -> group (the market, a sector) -> [estimate, SIP]
-        cov = self.live_cov
+        hour: dict[int, dict[int, tuple]] = {}      # bucket -> {stock: (IEX dollars, SIP's)}
         for sym, bs in bars.items():
             i = self.sym_index.get(sym)
             if i is None:
@@ -894,16 +911,16 @@ class UsMarketService:
                 if k is None or not (k_lo <= k < k_hi):
                     continue
                 d = b["v"] * b["vw"]
-                # only a bucket the live lane held whole (a part of one pulled the share down), and never a cross
-                # (09:30, 16:00): IEX takes no part in the listing exchanges' auctions
-                whole = (cov is not None and cov[0] <= bvc.bucket_start(bk.date, k)
-                         and bvc.bucket_start(bk.date, k + 1) <= cov[1])
-                if not whole:
+                # only a bucket the live lane held whole (a part of one pulled the share down), and not 09:30's: IEX
+                # takes no part in the listing exchanges' auctions (the closing one's bucket is never the lane's)
+                if not self._held(bk, k):
                     continue
                 iex = sum(v[2] for v in (self.tail.get((i, k)) or {}).values())
-                if iex > 0 and d > 0 and k not in (bvc.REG_OPEN_K, bk.auction_k):
-                    self.iex_a[i] += iex
-                    self.iex_b[i] += d
+                if d > 0 and k > bvc.REG_OPEN_K:
+                    hour.setdefault(k, {})[i] = (iex, d)
+                    if iex > 0:
+                        self.iex_a[i] += iex
+                        self.iex_b[i] += d
                 if d > 0:
                     est = bk.gross[k][i] if bk.state[k][i] == B.EST else 0.0
                     for g in (0, self.tree.anc[i][1]):
@@ -917,8 +934,71 @@ class UsMarketService:
             for g, (e, s_) in gs.items():
                 if s_ > 0 and e > 0:
                     (self.nowcast_err if g == 0 else self.nowcast_err_sec).append(abs(e - s_) / s_)
+        self._keep_hour(hour)
         fill_sip(bk, bars, k_lo, k_hi, self.sym_index, self.symbols, self.s5, self.u, set(self.quarantine))
         self.tail = {key: v for key, v in self.tail.items() if key[1] >= k_hi}
+
+    def _held(self, bk: B.TodayBook, k: int) -> bool:
+        """Whether the live lane held bucket k whole."""
+        cov = self.live_cov
+        return cov is not None and cov[0] <= bvc.bucket_start(bk.date, k) and bvc.bucket_start(bk.date, k + 1) <= cov[1]
+
+    def _keep_hour(self, hour: dict[int, dict[int, tuple]]) -> None:
+        """The last hour's confirmed buckets, each once: one read again for late prints has no IEX minutes left."""
+        for k, x in hour.items():
+            if k not in self.hour and any(iex > 0 for iex, _ in x.values()):
+                self.hour[k] = x
+        for k in sorted(self.hour)[:-HOUR_BUCKETS]:
+            del self.hour[k]
+        self._rescale()
+
+    def _rescale(self) -> None:
+        """How far today is from the learned IEX shares, by sector: the last hour's SIP dollars over its estimate, the
+        market's drawn to 1 by one usual 5 minutes, a sector's to the market's by three. IEX's share is not the same
+        every day: 4.2% on Christmas Eve 2026 against 5.6% in the sessions before, each live dollar 20% too low."""
+        est: dict[int, float] = {}
+        sip: dict[int, float] = {}
+        usual: dict[int, float] = {}
+        s_mkt = self.iex_market()
+        hour = [(x, close_rise(k, self.book.auction_k)) for k, x in self.hour.items()]
+        for i, s in enumerate(self.symbols):
+            g, mine = self.tree.anc[i][1], [(x[i][0] / rise, x[i][1]) for x, rise in hour if i in x]
+            est[g] = est.get(g, 0.0) + sum(iex for iex, _ in mine) / self.iex_share(i, s_mkt)
+            sip[g] = sip.get(g, 0.0) + sum(d for _, d in mine)
+            usual[g] = usual.get(g, 0.0) + ((self.info.get(s) or {}).get("adv20") or 0.0) / 78.0
+        t = max(1.0, sum(usual.values()))
+        f = (sum(sip.values()) + t) / (sum(est.values()) + t)
+        self.day_scale = {g: (sip[g] + 3.0 * u * f) / (est[g] + 3.0 * u) if est[g] + u > 0 else f for g, u in usual.items()}
+
+    async def _ask_hour(self, bk: B.TodayBook) -> None:
+        """The live lane's first round (the tab opened, or back after a break): IEX's 5-minute bars of the last hour
+        confirmed, once, so that today's own share is known from the start and not 20 minutes later."""
+        lo, hi = max(bvc.REG_OPEN_K + 1, self.confirmed_k - HOUR_BUCKETS), min(self.confirmed_k, bk.auction_k)
+        if lo >= hi or self.confirmed_k >= bk.auction_k or any(k in self.hour for k in range(hi - 4, hi)):
+            return                                  # (not after the close: nothing regular is left to estimate)
+        try:
+            bars, _, failed = await A.bars(self.host.session, self.host.keys, self._asked(), timeframe="5Min", feed="iex",
+                                           start=_z(bvc.bucket_start(bk.date, lo)), end=_z(bvc.bucket_start(bk.date, hi) - 1),
+                                           gate=self._bars("live"), note=self.budget.note_headers)
+        except (A.AuthRefused, A.RateLimited):
+            raise
+        except Exception as e:  # noqa: BLE001 - (without it the estimate is as good as the learned shares)
+            self._err("today's IEX share", e)
+            return
+        if bk is not self.book:
+            return
+
+        def match():
+            iex, lost, hour = {}, set(failed), {}
+            for sym, bs in bars.items():
+                for b in bs:
+                    iex[(sym, bvc.bucket_of(clock.parse_iso(b["t"]), bk.date))] = b["v"] * b["vw"]
+            for i, sym in enumerate(self.symbols):
+                for k in range(lo, hi):
+                    if sym not in lost and bk.state[k][i] == B.SIP and bk.gross[k][i] > 0:
+                        hour.setdefault(k, {})[i] = (iex.get((sym, k), 0.0), bk.gross[k][i])
+            self._keep_hour(hour)
+        await self.off(match)
 
     @staticmethod
     def _m0(bk: B.TodayBook) -> int:
@@ -1025,7 +1105,7 @@ class UsMarketService:
             return True
         if self.night.missing(self.host.now()):
             return True
-        have = set((store.read_json(self.base / "iex_priors.json") or {}).get("dates") or [])
+        have = set(self._priors().get("dates") or [])
         return any(d.isoformat() not in have for d in dates[:PRIOR_SESSIONS])
 
     def _stop_backfill(self) -> None:
@@ -1165,12 +1245,17 @@ class UsMarketService:
         await self.off(build)
         return True
 
-    async def _iex_priors(self, snap) -> None:
-        """Each stock's IEX share before the live lane has matched anything: the newest PRIOR_SESSIONS sessions'
-        IEX 5-minute bars against SIP's (the day files), bucket by bucket where both traded; kept in
-        iex_priors.json (a restart keeps them) and added into the nowcast's counts."""
-        tree, symbols, sym_index, s5, u, _ = snap
+    def _priors(self) -> dict:
+        """iex_priors.json, where it has the funds' shares too (one from before that is asked for again, once)."""
         pri = store.read_json(self.base / "iex_priors.json") or {}
+        return pri if pri.get("funds") else {}
+
+    async def _iex_priors(self, snap) -> None:
+        """Each stock's and sector fund's IEX share before the live lane has matched anything: the newest
+        PRIOR_SESSIONS sessions' IEX 5-minute bars against SIP's (the day files), bucket by bucket where both traded;
+        kept in iex_priors.json (a restart keeps them) and added into the nowcast's counts."""
+        tree, symbols, sym_index, s5, u, _ = snap
+        pri = self._priors()
         dates = [d for d in self._history_dates(self.book.date)[:PRIOR_SESSIONS] if d.isoformat() not in (pri.get("dates") or [])]
         if not dates:
             return
@@ -1179,43 +1264,44 @@ class UsMarketService:
             self.backfill["session"] = f"IEX priors {d.isoformat()}"
             k0, k1 = bvc.REG_OPEN_K, bvc.regular_close_k(d)              # (IEX runs no closing auction)
             bars, bad, failed = await A.bars(self.host.session, self.host.keys,
-                                             [s for s in symbols if s not in self.quarantine], timeframe="5Min",
-                                             feed="iex", start=_z(bvc.bucket_start(d, k0)),
+                                             [s for s in symbols if s not in self.quarantine] + self._etf_asked(),
+                                             timeframe="5Min", feed="iex", start=_z(bvc.bucket_start(d, k0)),
                                              end=_z(bvc.bucket_start(d, k1) - 1), gate=self._bars("backfill"),
                                              note=self.budget.note_headers)
             if failed:
                 raise OSError(f"IEX priors for {d}: {len(failed)} symbols failed")
-            def match(d=d, k0=k0, k1=k1, bars=bars):        # (in the worker: ~117,000 bars a session)
-                head, cols = store.read_day(store.day_path(self.base, d))
-                ix = {s: j for j, s in enumerate(head["symbols"])}
-                for sym, bs in bars.items():
-                    j = ix.get(sym)
-                    if j is None:
-                        continue
-                    for bar in bs:
-                        k = bvc.bucket_of(clock.parse_iso(bar["t"]), d)
-                        if k is None or not (k0 <= k < k1):
-                            continue
-                        sip = cols["gross"][k][j]
-                        iex = bar["v"] * bar["vw"]
-                        if sip == sip and sip > 0 and iex > 0:
-                            a[sym] = a.get(sym, 0.0) + iex
-                            b[sym] = b.get(sym, 0.0) + sip
+            def match(d=d, k0=k0, k1=k1, bars=bars):        # (in the worker: ~118,000 bars a session)
+                files = [store.day_path(self.base, d), store.day_path(self.etf.base, d)]
+                for head, cols in [store.read_day(p) for p in files if p == files[0] or p.exists()]:
+                    for j, sym in enumerate(head["symbols"]):
+                        for bar in bars.get(sym) or ():
+                            k = bvc.bucket_of(clock.parse_iso(bar["t"]), d)
+                            if k is None or not (k0 <= k < k1):
+                                continue
+                            sip = cols["gross"][k][j]
+                            iex = bar["v"] * bar["vw"]
+                            if sip == sip and sip > 0 and iex > 0:
+                                a[sym] = a.get(sym, 0.0) + iex
+                                b[sym] = b.get(sym, 0.0) + sip
             try:
                 await self.off(match)
             except store.Corrupt:
                 continue
-            pri = {"dates": sorted(set(pri.get("dates") or []) | {d.isoformat()}), "a": a, "b": b}
+            pri = {"dates": sorted(set(pri.get("dates") or []) | {d.isoformat()}), "a": a, "b": b, "funds": True}
             await self.off(store.write_json, self.base / "iex_priors.json", pri)
         await self.off(self._apply_priors, pri)
 
     def _apply_priors(self, pri: dict | None) -> None:
         pri = pri or {}
         a, b = pri.get("a") or {}, pri.get("b") or {}
-        for i, s in enumerate(self.symbols):
-            if s in a and s in b and i < len(self.iex_a):
-                self.iex_a[i] = max(self.iex_a[i], a[s])
-                self.iex_b[i] = max(self.iex_b[i], b[s])
+        for syms, to_a, to_b in ((self.symbols, self.iex_a, self.iex_b),
+                                 (self.etf.symbols, self.etf.iex_a, self.etf.iex_b)):
+            for i, s in enumerate(syms):
+                if s in a and s in b and i < len(to_a):
+                    to_a[i], to_b[i] = max(to_a[i], a[s]), max(to_b[i], b[s])
+        self.relearned = True               # (what was estimated before is estimated again: the next live round)
+        if self.hour:
+            self._rescale()                 # (against the shares as they are now)
 
     async def _job_tables(self) -> None:
         """The tables from the day files before today's trade date, in the worker, a day at a time (a read gets
@@ -1322,7 +1408,7 @@ class UsMarketService:
         else:
             def apply():                                     # (in the worker, the edge with the data)
                 self._apply_sip(bars, k_lo, k_hi)
-                self.etf.apply_sip(bars, k_lo, k_hi)
+                self.etf.apply_sip(bars, k_lo, k_hi, lambda k: self._held(bk, k))
                 self.confirmed_k = k_hi
             await self.off(apply)
         # the next: when the next bucket has ended 16 min 20 s ago
@@ -1331,10 +1417,18 @@ class UsMarketService:
         self.bump()
         return True
 
-    def _iex_hours(self, now: float) -> bool:
-        d = clock.at(now, clock.NY)
-        hm = d.hour * 60 + d.minute
-        return clock.is_us_trading_day(d.date()) and 8 * 60 <= hm < 17 * 60
+    def _live_at(self, now: float) -> float | None:
+        """When the live lane's next round is due: in the regular session, from its first whole minute on, until its
+        last one is held (a tab opened at 16:10 asks for what SIP has not got yet). None: nothing left to estimate.
+        Before the open and after the close there is nothing to estimate from: IEX has 0.15% and 0.01% of the dollars
+        then, about 5% in the session (19 sessions; EXT's 1H read 0.42 to 0.77 of what had traded)."""
+        bk = self.book
+        if bk is None or self.confirmed_k is None or self.confirmed_k >= bk.auction_k:
+            return None
+        first, end = bvc.bucket_start(bk.date, bvc.REG_OPEN_K), bvc.bucket_start(bk.date, bk.auction_k)
+        if now > end + 180 and self.live_through == end and self.data_edge("live") == end:
+            return None
+        return max(self.next_live, first + 65)
 
     def iex_market(self) -> float:
         """The market's IEX share: its matched dollars shrunk toward the 2.5% prior."""
@@ -1351,26 +1445,32 @@ class UsMarketService:
         return min(0.20, max(0.003, s))
 
     async def _job_live(self, now: float) -> bool:
-        if now < self.next_live or not self._iex_hours(now) or self.confirmed_k is None:
+        at = self._live_at(now)
+        if at is None or now < at:
             return False                                         # (today's catch-up first: it sets the SIP edge)
         bk = self.book
-        last_min = int(now // 60) - 1                           # the last complete minute
+        first, end = (int(bvc.bucket_start(bk.date, k) // 60) for k in (bvc.REG_OPEN_K, bk.auction_k))
+        last_min = min(int(now // 60), end) - 1                 # the session's last complete minute
         # From the minute before the first one this lane does not hold yet (asked again: a late print), or from the
         # SIP edge when that is newer (the lane's first round, the viewer back after it lapsed): the buckets between
         # the edge and now are estimated whole. Asked from the last minute alone, each activation left the 16-21
         # minutes between the edge and now at $0, and a round run late lost the minutes it skipped. Not before
-        # IEX opens (08:00).
+        # the open.
         edge = int(bvc.bucket_start(bk.date, self.confirmed_k) // 60)
         frm = edge if (self.live_next_min is None or self.live_next_min < edge) else self.live_next_min - 1
-        frm = min(max(frm, int(bvc.bucket_start(bk.date, IEX_OPEN_K) // 60)), last_min - 1)
+        frm = max(first, min(frm, last_min - 1))
         self.detail = "live lane"
+        if self.live_next_min is None or self.live_next_min < edge:
+            await self._ask_hour(bk)
+            if bk is not self.book:
+                return True
         bars, bad, failed = await A.bars(self.host.session, self.host.keys, self._asked() + self._etf_asked(),
                                          timeframe="1Min", feed="iex", start=_z(frm * 60),
                                          gate=self._bars("live"), note=self.budget.note_headers)
         if bk is not self.book:
             return True
         await self.off(self._apply_live, bk, bars, frm, last_min, failed)
-        self.next_live = (last_min + 2) * 60 + 5               # the next minute's bars, at :05
+        self.next_live = (int(now // 60) + 1) * 60 + 5         # the next minute's bars, at :05 (after the close too)
         self.bump()
         return True
 
@@ -1378,7 +1478,7 @@ class UsMarketService:
         """The live lane's IEX minutes into today's book (in the worker): each bucket's IEX dollars over the stock's
         learned share, the bucket in progress with its sigma scaled to its minutes; the lane's stretch moved on."""
         m0 = self._m0(bk)
-        self.etf.apply_live(bars, m0, None)
+        self.etf.apply_live(bars, m0, last_min)
         touched = set()
         for sym, bs in bars.items():
             i = self.sym_index.get(sym)
@@ -1387,20 +1487,19 @@ class UsMarketService:
             for b in bs:
                 m = int(clock.parse_iso(b["t"]) // 60)
                 k = (m - m0) // 5
-                if 0 <= k < bvc.DAY_BUCKETS:
+                if bvc.REG_OPEN_K <= k < bk.auction_k:          # (the closing cross: IEX takes no part in it)
                     self.tail.setdefault((i, k), {})[m] = [b["o"], b["c"], b["v"] * b["vw"]]
                     touched.add((i, k))
         s_mkt = self.iex_market()
         k_now, part = (last_min - m0) // 5, ((last_min - m0) % 5 + 1) / 5.0     # the bucket in progress: its minutes
-        for i, k in touched:
-            if k == bk.auction_k:
-                continue        # the closing cross: IEX takes no part, its post-market prints say nothing of it
+        redo, self.relearned = self.relearned, False
+        for i, k in (self.tail if redo else touched):
             mins = sorted((self.tail.get((i, k)) or {}).items())
             if not mins:
                 continue
             o, c = mins[0][1][0], mins[-1][1][1]
             iex = sum(v[2] for _, v in mins)
-            est = iex / self.iex_share(i, s_mkt)
+            est = iex / self.iex_share(i, s_mkt) * self.day_scale.get(self.tree.anc[i][1], 1.0) / close_rise(k, bk.auction_k)
             bk.apply(i, k, o, c, est, "live", _sigma5_of(self.s5, self.u, i, k, c, bk.date, part if k == k_now else 1.0))
         if failed:              # (asked again from the same minute next round: none of it is held whole)
             self._err("live lane", RuntimeError(f"{len(failed)} symbols failed: asked again"))
@@ -1410,6 +1509,40 @@ class UsMarketService:
             self.live_cov = (start, end) if (cov is None or start > cov[1]) else (cov[0], end)
             self.live_next_min = last_min + 1
             self.live_through = end
+
+    async def _job_official(self, now: float) -> bool:
+        """The book's own session at its official closes the same evening (the daily bars proper come the next
+        trading morning: days later over a weekend or a holiday): that day's bars, asked for once (2 requests)
+        when its closing auction is in and no longer asked again; before the close-out, whose file then has them."""
+        bk = self.book
+        if self.official_for == bk.date or now < self._official_next or not (
+                bk.date in self.closed_out or (self.confirmed_k or 0) >= bk.auction_k + 3):
+            return False
+        self.detail = "official closes"
+        day = bvc.day_start(bk.date) - 4 * 3600                 # 00:00 New York
+        self._official_next = now + self.RETRY_FIRST_S
+        try:
+            bars, _, failed = await DY.fetch(self.host.session, self.host.keys, self._asked(), day,
+                                             min(now - CONFIRMED_LAG_S, day + 86400 - 1),
+                                             gate=self._bars("reference"), note=self.budget.note_headers)
+        except (A.AuthRefused, A.RateLimited):
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._err("official closes", e)
+            return True
+        if self.book is None or self.book.o is not bk.o:        # (another day, or other stocks: asked again)
+            return True
+        dates, cols = DY.matrix(bars, self.symbols)
+        got = cols["close"][dates.index(bk.date.isoformat())] if bk.date.isoformat() in dates else None
+        if got is None or failed:                               # (not out yet, or a part of them: asked again)
+            self._official_next = now + self.RETRY_S
+        else:
+            self.official_for = bk.date
+        if got is not None:
+            await self.off(_official, {"symbols": self.symbols, "buckets": bk.K}, {"close": bk.o}, bk.date,
+                           self.sym_index, got)
+            self.bump()
+        return True
 
     async def _job_closeout(self, now: float) -> bool:
         bk = self.book
@@ -1541,15 +1674,10 @@ class UsMarketService:
                         out[s] = {"code": code, "source": "sec_sic"}
         return out
 
-    def _approx_gross(self, w, lane: str, rd, source: str | None = None) -> float:
-        idx = [i for i, s in enumerate(self.symbols) if (self.cls.get(s) or {}).get("approx")
-               and (source is None or (self.cls.get(s) or {}).get("class_source") == source)]
-        if not idx:
-            return 0.0
-        if w.dates:
-            return sum(rd.stock(i)["gross_usd"] for i in idx)
-        bk = self._ctx(w)[0]
-        return sum(reads.lane_sums(bk.stock_window(i, w.k0, w.k1, self._keep(w)), lane)[0] for i in idx)
+    def _approx_gross(self, rd, source: str | None = None) -> float:
+        """A read's dollars in stocks whose group is approximate (`source`: placed by that one)."""
+        return sum(row[0]["gross"] for s, row in zip(self.symbols, rd.stocks) if (c := self.cls.get(s) or {}).get("approx")
+                   and (source is None or c.get("class_source") == source))
 
     def _labels_need(self, now: float) -> tuple[list[str], list[str]]:
         """(symbols whose profile is missing or a month old, symbols whose peers are), for the universe and the
@@ -1841,11 +1969,21 @@ class UsMarketService:
             store.swap_in(new, f)
 
     def export(self, date: str) -> list[dict]:
-        """A session's group summary (one the history holds): the export's rows."""
+        """A session's group summary (one the history holds, or the book's own once its day is closed out: it is history
+        from the next trading day on only): the export's rows."""
         for a in (self.tables.days if self.tables is not None else []):
             if a.date.isoformat() == date:
                 return self._day_rows(a, self.tree)
-        raise KeyError(date)
+        bk = self.book
+        if bk is None or bk.date.isoformat() != date or bk.date not in self.closed_out:
+            raise KeyError(date)
+        try:
+            head, cols = self._read_day(store.day_path(self.base, bk.date), bk.date)
+        except (store.Corrupt, OSError):
+            raise KeyError(date) from None
+        want = sessions.trading_date_on_or_before(bk.date - dt.timedelta(days=1))
+        prev = dict(zip(self.symbols, self.prev_close)) if self.anchor_date == want else {}
+        return self._day_rows(tables.aggregate(head, cols, self.tree, self.sym_index, self.weights, prev), self.tree)
 
     def history(self, gid: str, res: str = "1d", lane: str | None = None) -> dict:
         """A derived series of a group: res=1d its sessions (history's and today's, the index chained from 100),
@@ -1875,6 +2013,7 @@ class UsMarketService:
             bk, prev, _ = self._ctx(w)
             steps = rotation.book_steps(bk, self.tree, self.weights, prev, [g], g, bvc.REG_OPEN_K, w.k1, 1)[g]
             level = 100.0
+            sip_to = bvc.DAY_BUCKETS if bk.date in self.closed_out else (self.confirmed_k or 0)
             tbl = self._ctx(w)[2]
             days = list(tbl.days) if tbl is not None else []
             for k in range(bvc.REG_OPEN_K, w.k1):
@@ -1887,10 +2026,11 @@ class UsMarketService:
                 lo = band[int(0.1 * (len(band) - 1))] if len(band) >= 8 else None
                 hi = band[int(0.9 * (len(band) - 1) + 0.5)] if len(band) >= 8 else None
                 pts.append([_iso(bvc.bucket_start(bk.date, k)), round(level, 4), round(gross, 2), round(net, 2),
-                            est == 0.0, None if lo is None else round(lo, 4), None if hi is None else round(hi, 4)])
+                            est == 0.0 and k < sip_to, None if lo is None else round(lo, 4), None if hi is None else round(hi, 4)])
         cols = ["t", "index", "gross_usd", "net_usd", "confirmed"] + (["band_lo", "band_hi"] if res == "5m" else [])
+        whole = {"session_points": bk.auction_k - bvc.REG_OPEN_K + 1} if res == "5m" else {}
         return {"schema": CONTRACT_ID, "gen": self.gen, "id": gid, "name": self.tree.name[g], "res": res, "lane": lane,
-                "columns": cols, "points": pts, "notices": self.notices()}
+                "columns": cols, **whole, "points": pts, "notices": self.notices()}
 
     def search(self, q: str, limit: int = 20) -> dict:
         """Stocks by symbol (exact, then prefix) and name, groups by name: each with its path (to drill to it)."""
@@ -2013,16 +2153,18 @@ class UsMarketService:
             w = sessions.today_window(now, session) if tf == "today" else sessions.hour_window(now, session)
         return self._cut(w, lane)
 
-    def data_edge(self, lane: str) -> float | None:
+    def data_edge(self, lane: str, session: str = "reg") -> float | None:
         """Where today's data reach on a lane: the confirmed lane's SIP edge (whole buckets), or the live lane's last
-        minute when its estimate runs on from that edge without a break (outside IEX's hours, or before the lane's
-        first round, there is none: the SIP edge then too). None before today's catch-up."""
+        minute when its estimate runs on from that edge, or from the open, without a break (outside the regular
+        session, so for EXT, or before the lane's first round, there is none: the SIP edge then too). None before
+        today's catch-up."""
         bk = self.book
         if bk is None or self.confirmed_k is None:
             return None
         edge = bvc.bucket_start(bk.date, self.confirmed_k)
         cov = self.live_cov
-        if lane == "live" and cov is not None and cov[0] <= edge < cov[1]:
+        if (lane == "live" and session != "ext" and cov is not None and edge < cov[1]
+                and cov[0] <= max(edge, bvc.bucket_start(bk.date, bvc.REG_OPEN_K))):
             return cov[1]
         return edge
 
@@ -2036,9 +2178,11 @@ class UsMarketService:
         bk = self.book
         if bk is None or w.trade_date != bk.date:
             return w
-        t = self.data_edge(lane)
+        t = self.data_edge(lane, w.session)
         if t is None:
             return w
+        if w.session == "all" and self.confirmed_k < bvc.REG_OPEN_K and t > bvc.bucket_start(bk.date, bvc.REG_OPEN_K):
+            w = dataclasses.replace(w, gap=(self.confirmed_k, bvc.REG_OPEN_K))     # (the pre-market's last minutes, until ~09:50)
         if w.pinned:
             if bk.date in self.closed_out or self.confirmed_k >= w.k1:
                 return w
@@ -2046,7 +2190,7 @@ class UsMarketService:
         ak = bk.auction_k
         t_auction = bvc.bucket_start(bk.date, ak)
         if (lane == "live" and w.session in ("reg", "all") and w.k0 <= ak < w.k1 and self.confirmed_k <= ak
-                and t > t_auction):
+                and t >= t_auction):
             # the closing auction's bucket: IEX takes no part in the cross, so it is not estimated; the window stops
             # before it until SIP has it (~16:21), its baselines with it (estimated from IEX's post-market prints,
             # TODAY read the auction at a few percent of its size)
@@ -2088,7 +2232,10 @@ class UsMarketService:
     def _keep(self, w: sessions.Window):
         if w.session == "reg":
             return None
-        return lambda k: sessions.in_set(w.session, w.trade_date, k)
+        on = sessions.in_set_by_k(w.session, w.trade_date)
+        if w.gap:
+            on = tuple(x and not w.gap[0] <= k < w.gap[1] for k, x in enumerate(on))
+        return on.__getitem__
 
     def _rows_for(self, level: str, parent: str) -> list[int]:
         t = self.tree
@@ -2119,15 +2266,16 @@ class UsMarketService:
     def _group(self, g: int, w, lane: str, market_gross: float, ctx) -> dict:
         bk, prev, tbl = ctx
         r = reads.group_read(bk, g, w.k0, w.k1, prev, self.weights, self.symbols, market_gross,
-                             keep=self._keep(w), lane=lane)
+                             keep=self._keep(w), lane=lane, stocks=self._stocks(w, lane, ctx))
         base = {}
         if tbl is not None and len(tbl) and w.session == "reg":
             ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
-            base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac)
+            base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac, bvc.regular_close_k(w.trade_date))
         elif tbl is not None and len(tbl):
             ranges = self._ranges(w)                # (the bucket in progress is the set's only when it ends it: in
             f = w.frac if ranges and ranges[-1][1] == w.k1 else 1.0     # the regular session, EXT's 09:25 is whole)
-            base = tbl.read_set(g, ranges, r["gross_usd"], r["net_usd"], f)
+            close = None if w.session == "night" else bvc.regular_close_k(w.trade_date)
+            base = tbl.read_set(g, ranges, r["gross_usd"], r["net_usd"], f, close)
         return self._finish(r, g, w, base)
 
     def _ranges(self, w) -> list[tuple[int, int]]:
@@ -2163,14 +2311,21 @@ class UsMarketService:
         r["status"] = ("final" if w.pinned else "live_estimate" if r["est_usd"] > 0 else "confirmed")
         return r
 
+    def _stocks(self, w, lane: str, ctx) -> list[tuple]:
+        """Every stock's figures over a TODAY / 1H window (reads.stock_rows), once for all the reads of the same data."""
+        frames = self._frames
+        key = (self.gen, "stocks", ctx[0].gen, w.session, w.trade_date, w.k0, w.k1, lane)
+        got = frames.get(key)
+        if got is None:
+            got = frames[key] = reads.stock_rows(ctx[0], w.k0, w.k1, ctx[1], self._keep(w), lane)
+        return got
+
     def _stock_row(self, i: int, w, lane: str, ctx) -> dict:
-        bk, prev, tbl = ctx
-        sw = bk.stock_window(i, w.k0, w.k1, self._keep(w))
-        g, n, e = reads.lane_sums(sw, lane)
-        ret = reads.stock_return(bk, i, w.k0, w.k1, prev[i], reg=w.session == "reg")
-        base = (tbl.stock_read(self.symbols[i], w.k0, w.k1, g, ret, w.frac)
+        tbl = ctx[2]
+        sw, ret, unknown = self._stocks(w, lane, ctx)[i]
+        base = (tbl.stock_read(self.symbols[i], w.k0, w.k1, sw["gross"], ret, w.frac, bvc.regular_close_k(w.trade_date))
                 if (tbl is not None and len(tbl) and w.session == "reg") else {})
-        return self._stock_dict(i, g, n, e, ret, base, sw["unknown"])
+        return self._stock_dict(i, sw["gross"], sw["net"], sw["est"], ret, base, unknown)
 
     def _stock_dict(self, i: int, g: float, n: float, e: float, ret, base: dict, unknown: bool) -> dict:
         sym = self.symbols[i]
@@ -2203,6 +2358,7 @@ class UsMarketService:
         aggs = [days[d] for d in hist]
         first = aggs[0] if aggs else None
         today_prev = self._ctx(sessions.today_window(self.host.now(), "reg"))[1] if (use_book and first is None) else None
+        today = bk.stock_sums(bvc.REG_OPEN_K, w.k1) if use_book else None
         rows = []
         for i, s in enumerate(self.symbols):
             gross = net = est = 0.0
@@ -2213,7 +2369,7 @@ class UsMarketService:
                     net += a.stock_net.get(s, 0.0)
             p_end = NAN
             if use_book:
-                g_, n_, e_ = reads.lane_sums(bk.stock_window(i, bvc.REG_OPEN_K, w.k1), lane)
+                g_, n_, e_ = reads.lane_sums(today[i], lane)
                 gross, net, est = gross + g_, net + n_, est + e_
                 p_end = bk.price_at(i, w.k1 - 1, bvc.REG_OPEN_K)
             if p_end != p_end:
@@ -2237,7 +2393,8 @@ class UsMarketService:
         if self.tables is not None and len(self.tables):
             ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
             base = self.tables.span_read(g, w.dates[0], len(w.dates), w.k1, r["gross_usd"], r["net_usd"], ret,
-                                         daily=self.daily if w.tf == "1m" else None, frac=w.frac)
+                                         daily=self.daily if w.tf == "1m" else None, frac=w.frac,
+                                         close=bvc.regular_close_k(w.trade_date))
         r = self._finish(r, g, w, base)
         r["rvol_basis"] = base.get("rvol_basis")
         r["sessions"] = len(w.dates)
@@ -2246,12 +2403,13 @@ class UsMarketService:
     def _span_stock(self, i: int, w, lane: str, sp) -> dict:
         sw, ret = sp[0][i]
         base = (self.tables.stock_span_read(self.symbols[i], w.dates[0], len(w.dates), w.k1, sw["gross"], sw["net"],
-                                            ret, w.frac) if (self.tables is not None and len(self.tables)) else {})
+                                            ret, w.frac, bvc.regular_close_k(w.trade_date)) if (self.tables is not None and len(self.tables)) else {})
         return self._stock_dict(i, sw["gross"], sw["net"], sw["est"], ret, base, False)
 
     def _reader(self, w, lane: str):
-        """A window's reads: group(g), stock(i), the market's dollars (mg), the tables of its baselines, the
-        Unclassified group's dollars (ug), and for rotation rel(g, parent, excess) and steps(groups, parent).
+        """A window's reads: group(g), stock(i), every stock's sums and return (stocks), the market's dollars (mg), the
+        tables of its baselines, the Unclassified group's dollars (ug), and for rotation rel(g, parent, excess) and
+        steps(groups, parent).
         TODAY and 1H read a trade date's book; 1W and 1M add whole sessions."""
         from types import SimpleNamespace
         un = self.tree.index.get(T.UNCLASSIFIED)
@@ -2261,7 +2419,7 @@ class UsMarketService:
             dly = self.daily if w.tf == "1m" else None
             return SimpleNamespace(
                 group=lambda g: self._span_group(g, w, lane, mg, sp), stock=lambda i: self._span_stock(i, w, lane, sp),
-                mg=mg, tables=self.tables,
+                stocks=sp[0], mg=mg, tables=self.tables,
                 ug=sum(sp[0][i][0]["gross"] for i in self.tree.members[un]) if un is not None else 0.0,
                 rel=lambda g, par, x: (self.tables.rel_span(g, par, len(w.dates), x, dly)
                                        if self.tables is not None else None),
@@ -2271,9 +2429,10 @@ class UsMarketService:
         tbl = ctx[2] if w.session == "reg" else None
         return SimpleNamespace(
             group=lambda g: self._group(g, w, lane, mg, ctx), stock=lambda i: self._stock_row(i, w, lane, ctx),
-            mg=mg, tables=ctx[2],
+            stocks=self._stocks(w, lane, ctx), mg=mg, tables=ctx[2],
             ug=reads.lane_sums(ctx[0].window(w.k0, w.k1, un, self._keep(w)), lane)[0] if un is not None else 0.0,
-            rel=lambda g, par, x: tbl.rel_read(g, par, w.k0, w.k1, x) if (tbl is not None and len(tbl)) else None,
+            rel=lambda g, par, x: (tbl.rel_read(g, par, w.k0, w.k1, x, bvc.regular_close_k(w.trade_date))
+                                   if (tbl is not None and len(tbl)) else None),
             steps=lambda gs, par: rotation.excess(
                 rotation.book_steps(ctx[0], self.tree, self.weights, ctx[1], gs, par, w.k0, w.k1, 1,
                                     reg=w.session == "reg"), gs, par))
@@ -2329,9 +2488,10 @@ class UsMarketService:
             parent, level = self._next(parent)
         key = (self.gen, "snapshot", tf, level, parent, session, lane, sort, limit, basis,
                (w.trade_date, w.k0, w.k1, round(w.frac, 3), w.pinned, w.dates))
-        if key in self._frames:
-            self._frames.move_to_end(key)
-            return self._frames[key]
+        frames = self._frames
+        if key in frames:
+            frames.move_to_end(key)
+            return frames[key]
         if parent not in self.tree.index:
             raise KeyError(parent)
         rd = self._reader(w, lane)
@@ -2378,8 +2538,8 @@ class UsMarketService:
                "taxonomy": {**self._taxonomy_out(),
                             "unclassified_share": (0.0 if T.UNCLASSIFIED not in self.tree.index
                                                    else (ug / mg) if mg else None),
-                            "approx_share": (self._approx_gross(w, lane, rd) / mg) if mg else None,
-                            **({"ssga_share": (self._approx_gross(w, lane, rd, "ssga") / mg) if mg else None}
+                            "approx_share": (self._approx_gross(rd) / mg) if mg else None,
+                            **({"ssga_share": (self._approx_gross(rd, "ssga") / mg) if mg else None}
                                if self.fallback() else {})},
                "market": {k: mkt.get(k) for k in ("gross_usd", "net_usd", "phi", "flow_z", "rvol", "ret_pct", "z",
                                                    "breadth", "est_share", "members", "traded", "baseline_sessions")},
@@ -2396,9 +2556,9 @@ class UsMarketService:
                                   "of the signed trades' net, at its size; closing-auction bucket net = 0",
                           "live": "IEX 1-min bars ÷ each stock's learned IEX share; the newest 16-21 min only"},
                "notices": self.notices()}
-        self._frames[key] = out
-        while len(self._frames) > 64:
-            self._frames.popitem(last=False)
+        frames[key] = out
+        while len(frames) > 64:
+            frames.popitem(last=False)
         return out
 
     def group(self, gid: str, tf: str = "today", session: str = "reg", lane: str | None = None) -> dict:
@@ -2425,9 +2585,11 @@ class UsMarketService:
                 "lane": lane, "window": self._window_out(w, now), "stock": self._reader(w, lane).stock(i),
                 "notices": self.notices()}
 
-    def movers(self, tf: str = "today", by: str = "flow_z", level: str = "stock", n: int = 10, session: str = "reg",
+    def movers(self, tf: str = "today", by: str | None = None, level: str = "stock", n: int = 10, session: str = "reg",
                lane: str | None = None) -> dict:
-        """The extremes of a level on both sides, by flow z, net dollars, rvol or z (of those that traded)."""
+        """The extremes of a level on both sides, by flow z, net dollars, rvol or z (of those that traded). Not said:
+        by flow z, and by net where there is none (a stock's over TODAY and 1H)."""
+        by = by or ("net" if level == "stock" and tf in ("today", "1h") else "flow_z")
         snap = self.snapshot(tf, level, T.MARKET, session, lane)
         key = MOVER_KEYS[by]
         have = sorted((r for r in (snap.get("stocks") or snap.get("groups") or [])
@@ -2445,12 +2607,15 @@ class UsMarketService:
         return {"schema": CONTRACT_ID, "taxonomy": self._taxonomy_out(), "groups": groups, "notices": self.notices()}
 
     def freshness(self, w=None) -> dict:
-        """How far the data reach (`w`: the window read: the night session's have their own edge, and no estimate)."""
+        """How far the data reach (`w`: the window read: the night session's have their own edge; it and the extended
+        hours have no estimate)."""
         bk = self.book
         ck = None if (bk is None or self.confirmed_k is None) else _iso(bvc.bucket_start(bk.date, self.confirmed_k))
         err, sec, live = self.nowcast_err, self.nowcast_err_sec, self.live_through
+        if w is not None and w.session in ("night", "ext"):
+            err, sec, live = (), (), None
         if w is not None and w.session == "night":
-            ck, err, sec, live = _iso(self.night.edge()), (), (), None
+            ck = _iso(self.night.edge())
         return {"status": self.state, "confirmed_through": ck, "live_through": _iso(live),
                 "lanes": {"live": "on" if self.hot() else "off", "confirmed": "on" if self.active else "off",
                           "night": "on" if (self.night.book is not None and not self.night.off()) else "off"},

@@ -72,7 +72,7 @@ def make_app(service, cfg: dict) -> web.Application:
 
     async def page(request):
         qs = request.query_string                   # (?token= kept: the page reads it from its own address)
-        raise web.HTTPFound("/us.html" + (f"?{qs}" if qs else "") + "#/us")
+        raise web.HTTPFound("/us.html" + (f"?{qs}" if qs else ""))      # (a #/us/... stays: the browser keeps it)
 
     async def us_page(request):
         return web.FileResponse(STATIC / "us.html")

@@ -94,7 +94,9 @@ def price(sym: str, t: float) -> float:
 
 
 def iex_share(sym: str) -> float:
-    """Each synthetic stock's share of its dollars on IEX: 1% to 2.9%."""
+    """Each synthetic stock's share of its dollars on IEX: 1% to 2.9%; a sector fund's: 4% to 12.5% (as the real ones')."""
+    if sym in ETF_SYMBOLS:
+        return 0.04 + 0.005 * ETF_SYMBOLS.index(sym)
     return 0.01 + 0.001 * (_ix(sym) % 20)
 
 
@@ -149,6 +151,7 @@ class FakeSession:
         self.now = now
         self.calls: list[str] = []
         self.splits: list[tuple] = []
+        self.iex_day, self.iex_from = 1.0, 0.0  # IEX's share from `iex_from` on, times this
         self.cross: dict[tuple, float] = {}     # {(symbol, date): its official close over its 16:00 price}
         self.wiki_status = 200                  # (403: Wikipedia refusing, as it does without a contact)
         self.night = False                      # its SIP bars hold the night session (21:00-04:00) too
@@ -289,7 +292,8 @@ class FakeSession:
                       or (self.night and sess == "overnight" and feed == "sip" and trades_at_night(s)))
                 if ok:
                     p0, p1 = px(s, t), px(s, t + step)
-                    dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (iex_share(s) if feed == "iex" else 1.0)
+                    dv = dollars(s, t, step) * (1.0 if sess == "regular" else 0.1) * (
+                        iex_share(s) * (self.iex_day if t >= self.iex_from else 1.0) if feed == "iex" else 1.0)
                     bars.append({"t": clock.iso(t), "o": p0, "h": max(p0, p1) * 1.001, "l": min(p0, p1) * 0.999,
                                  "c": p1, "v": dv / ((p0 + p1) / 2), "vw": (p0 + p1) / 2, "n": 10})
                 t += step

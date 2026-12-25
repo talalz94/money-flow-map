@@ -30,7 +30,7 @@
       <div class="views" role="tablist" aria-label="View"><button data-view="map" role="tab">MONEY FLOW MAP</button><button data-view="us" role="tab" aria-selected="true">US STOCKS</button></div>
       <div class="tfs" id="usTf" role="tablist" aria-label="Window"><button data-v="1h" role="tab">1H</button><button data-v="today" role="tab">TODAY</button><button data-v="1w" role="tab" title="The regular sessions of the last 7 days">1W</button><button data-v="1m" role="tab" title="The regular sessions of the last 30 days">1M</button></div>
       <div class="tfs" id="usSess" role="tablist" aria-label="Session"><button data-v="reg" role="tab" title="Regular session 09:30-16:05 (the closing auction included)">REG</button><button data-v="ext" role="tab" title="Pre-market and post-market">EXT</button><button data-v="all" role="tab" title="04:00-20:00">ALL</button><button data-v="night" role="tab" disabled title="The night session, 21:00-04:00 New York: confirmed prices, 16-21 minutes late (no live estimate). Thin: most stocks do not trade in it">NIGHT</button></div>
-      <div class="tfs" id="usLane" role="tablist" aria-label="Data"><button data-v="live" role="tab" title="The newest 16-21 minutes estimated from IEX, shaded">LIVE est.</button><button data-v="confirmed" role="tab" title="SIP (every venue) only: 16-21 minutes late">CONFIRMED</button></div>
+      <div class="tfs" id="usLane" role="tablist" aria-label="Data"><button data-v="live" role="tab" title="The regular session's newest 16-21 minutes estimated from IEX, shaded">LIVE est.</button><button data-v="confirmed" role="tab" title="SIP (every venue) only: 16-21 minutes late">CONFIRMED</button></div>
       <button class="ghost" id="usMotion" title="The arrows' moving particles (both views)">MOTION ON</button>
       <button class="ghost" id="usTheme" title="Light or dark (both views)">THEME</button>
     </div>
@@ -369,7 +369,10 @@
     const parts = [esc(d.window.label)];
     if (nextOpen) parts.push(`next ${night ? "night" : "session"} ${nextOpen.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} your time`);
     const ap = !!d.window.auction_pending;                // (the closing auction's bucket: not estimated, SIP has it ~16:21)
-    if (live && d.lane === "live" && !d.window.pinned) parts.push(`≈ LIVE est. to ${ap ? et(d.window.end) : live}`);
+    if (d.lane === "live" && !d.window.pinned && !night) {
+      if (live && f.live_through > (f.confirmed_through || "")) parts.push(`≈ LIVE est. to ${ap ? et(d.window.end) : live}`);
+      else if (d.session !== "reg") parts.push("no live estimate before the open or after the close");
+    }
     if (ap) parts.push(`<b>closing auction pending</b> (its dollars come with SIP's, about 16:21 ET)`);
     if (conf && !d.window.pinned) parts.push(`✓ SIP to ${conf}`);
     if (night) parts.push(`${m.traded || 0} of ${m.members || 0} stocks traded, no live estimate at night`);
@@ -436,7 +439,7 @@
       const P = h.points || [];
       if (P.length < 2) { if (sparkKey(S.data) === key) box.innerHTML = ""; return; }
       const W = 276, H = 78, vals = P.flatMap((p) => [p[1], p[5], p[6]]).filter((v) => v != null);
-      const lo = Math.min(...vals), hi = Math.max(...vals), span = (hi - lo) || 1, n = 79;
+      const lo = Math.min(...vals), hi = Math.max(...vals), span = (hi - lo) || 1, n = h.session_points || 79;   // (43 when it closes at 13:00)
       const x = (i) => (i / (n - 1)) * W, y = (v) => H - ((v - lo) / span) * (H - 6) - 3;
       const band = P.filter((p) => p[5] != null && p[6] != null);
       const poly = band.length > 1 ? band.map((p) => `${x(P.indexOf(p)).toFixed(1)},${y(p[6]).toFixed(1)}`).join(" ") + " " +

@@ -144,7 +144,7 @@ def build(service, topic: str, p: dict, q) -> dict:
     if topic == "movers":
         if p.get("level") == "next":
             raise BadParam("level=next is the snapshot's (what a click on its parent opens)")
-        return service.movers(tf, p.get("by", "flow_z"), p.get("level", "stock"), p.get("n", 10), session, lane)
+        return service.movers(tf, p.get("by"), p.get("level", "stock"), p.get("n", 10), session, lane)
     if topic == "status":
         return service.status()
     raise BadParam(f"topic must be one of {', '.join(ALLOWED['topic'])}")
@@ -282,7 +282,7 @@ def add_routes(app: web.Application, service, idle, cors: str = "*") -> None:
         try:
             rows = await service.off(service.export, date)
         except KeyError:
-            return _err("not_found", f"no session {date!r} in history (it holds the last sessions)", 404)
+            return _err("not_found", f"no session {date!r} in history (it holds the last sessions; today's once its day is over)", 404)
         fmt = p.get("format", "json")
         if fmt == "csv":
             return web.Response(text=to_csv(rows, EXPORT_COLUMNS), content_type="text/csv")

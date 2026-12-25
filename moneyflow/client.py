@@ -140,7 +140,7 @@ class UsClient:
     def stock(self, symbol: str, tf: str = "today", lane: str | None = None) -> dict:
         return self._get(f"/stocks/{urllib.parse.quote(symbol)}", tf=tf, lane=lane)
 
-    def movers(self, tf: str = "today", by: str = "flow_z", level: str = "stock", n: int = 10,
+    def movers(self, tf: str = "today", by: str | None = None, level: str = "stock", n: int = 10,
                lane: str | None = None) -> dict:
         return self._get("/movers", tf=tf, by=by, level=level, n=n, lane=lane)
 

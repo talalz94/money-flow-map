@@ -20,7 +20,9 @@ ETFS = {"XLK": "Technology", "XLF": "Financials", "XLV": "Health Care", "XLE": "
         "KRE": "Regional Banks", "XBI": "Biotech", "IGV": "Software", "XOP": "Oil & Gas Exploration",
         "XRT": "Retail", "GDX": "Gold Miners"}
 TITLE = "Sector ETF activity (trading, not fund flow)"
-IEX_SHARE = 0.025                       # the live estimate's IEX share for a fund (the market's prior)
+IEX_SHARE = 0.08                        # IEX's part of the funds' dollars in the regular session (7.9%; 6.7 to 9.3% by the
+                                        # day, 4 to 13% by fund: 29 sessions), where a fund's own is not known yet
+IEX_KAPPA = 2e7                         # ...and what its own share is drawn to it by, in dollars
 SIGMA_DAILY = 0.012                     # a fund's typical day before its own history is in
 NAN = float("nan")
 
@@ -42,6 +44,7 @@ class EtfLayer:
         self.weights = [1.0] * n
         self.s5 = [SIGMA_DAILY / math.sqrt(78)] * n
         self.u = bvc.generic_u()
+        self.iex_a, self.iex_b = [0.0] * n, [0.0] * n       # matched IEX dollars, and SIP's: a fund's IEX share
         self.tail: dict[tuple[int, int], dict] = {}
         self._past: tuple | None = None
         self._sig = None                        # (today, the day files' dates and times): rebuilt when it changes
@@ -60,20 +63,36 @@ class EtfLayer:
                 pass
         self.book, self.tail = bk, {}
 
-    def apply_sip(self, bars: dict, k_lo: int, k_hi: int) -> None:
+    def iex_share(self, i: int) -> float:
+        """A fund's IEX share: its matched dollars (the priors' sessions, then the live lane's own buckets)."""
+        return (self.iex_a[i] + IEX_KAPPA * IEX_SHARE) / (self.iex_b[i] + IEX_KAPPA)
+
+    def apply_sip(self, bars: dict, k_lo: int, k_hi: int, held=lambda k: False) -> None:
+        """SIP's bars into the funds' book, their IEX shares learning from them first (`held(k)`: the live lane held
+        bucket k whole)."""
+        from .. import clock
         from .service import fill_sip
         if self.book is None:
             return
         mine = {s: b for s, b in bars.items() if s in self.sym_index}
+        for s, bs in mine.items():
+            i = self.sym_index[s]
+            for b in bs:
+                k = bvc.bucket_of(clock.parse_iso(b["t"]), self.book.date)
+                iex = sum(v[2] for v in self.tail.get((i, k), {}).values())
+                if iex > 0 and k > bvc.REG_OPEN_K and held(k):
+                    self.iex_a[i] += iex
+                    self.iex_b[i] += b["v"] * b["vw"]
         fill_sip(self.book, mine, k_lo, k_hi, self.sym_index, self.symbols, self.s5, self.u, set())
         self.tail = {key: v for key, v in self.tail.items() if key[1] >= k_hi}
 
-    def apply_live(self, bars: dict, m0: int, sigma5_of) -> None:
-        """IEX 1-minute bars: each bucket's IEX dollars over the funds' IEX share (an estimate, replaced by SIP)."""
+    def apply_live(self, bars: dict, m0: int, last_min: int) -> None:
+        """IEX 1-minute bars up to the minute `last_min` (`m0`: the day's first): each bucket's IEX dollars over the
+        fund's IEX share (an estimate, replaced by SIP), all of them again each round: its share is learned meanwhile."""
         from .. import clock
+        from .service import _sigma5_of
         if self.book is None:
             return
-        touched = set()
         for sym, bs in bars.items():
             i = self.sym_index.get(sym)
             if i is None:
@@ -81,16 +100,14 @@ class EtfLayer:
             for b in bs:
                 m = int(clock.parse_iso(b["t"]) // 60)
                 k = (m - m0) // 5
-                if 0 <= k < bvc.DAY_BUCKETS:
+                if bvc.REG_OPEN_K <= k < self.book.auction_k:       # (the regular session's: service._live_at)
                     self.tail.setdefault((i, k), {})[m] = [b["o"], b["c"], b["v"] * b["vw"]]
-                    touched.add((i, k))
-        for i, k in touched:
-            if k == self.book.auction_k:
-                continue                    # (the closing cross: IEX takes no part; pending until SIP has it)
-            mins = sorted(self.tail[(i, k)].items())
+        k_now, part = (last_min - m0) // 5, ((last_min - m0) % 5 + 1) / 5.0     # the bucket in progress: its minutes
+        for (i, k), got in self.tail.items():
+            mins = sorted(got.items())
             o, c = mins[0][1][0], mins[-1][1][1]
-            self.book.apply(i, k, o, c, sum(v[2] for _, v in mins) / IEX_SHARE, "live",
-                            bvc.sigma5(self.s5[i], 1.0, c))
+            self.book.apply(i, k, o, c, sum(v[2] for _, v in mins) / self.iex_share(i), "live",
+                            _sigma5_of(self.s5, self.u, i, k, c, self.book.date, part if k == k_now else 1.0))
 
     def write_day(self, bk: B.TodayBook | None = None) -> None:
         bk = bk or self.book
@@ -190,14 +207,16 @@ class EtfLayer:
         if got is None:
             return None
         bk, prev, tbl = got
+        stocks = reads.stock_rows(bk, w.k0, w.k1, prev, keep, lane)
         out = []
         for i, s in enumerate(self.symbols):
             g = self.group_of[i]
-            r = reads.group_read(bk, g, w.k0, w.k1, prev, self.weights, self.symbols, 0.0, keep=keep, lane=lane)
+            r = reads.group_read(bk, g, w.k0, w.k1, prev, self.weights, self.symbols, 0.0, keep=keep, lane=lane,
+                                 stocks=stocks)
             base = {}
             if tbl is not None and len(tbl) and w.session == "reg":
                 ret = r["ret_pct"] / 100.0 if r["ret_pct"] is not None else None
-                base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac)
+                base = tbl.read(g, w.k0, w.k1, r["gross_usd"], r["net_usd"], ret, w.frac, bvc.regular_close_k(w.trade_date))
             out.append({"id": f"us:etf:{s}", "symbol": s, "name": ETFS[s], "gross_usd": r["gross_usd"],
                         "net_usd": r["net_usd"], "phi": r["phi"], "est_share": r["est_share"], "ret_pct": r["ret_pct"],
                         "rvol": base.get("rvol"), "flow_z": base.get("flow_z"), "z": base.get("z"),

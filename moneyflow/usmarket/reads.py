@@ -45,20 +45,30 @@ def lane_sums(w: dict, lane: str) -> tuple[float, float, float]:
     return w["gross"], w["net"], est
 
 
+def stock_rows(book: TodayBook, k0: int, k1: int, prev_close, keep=None, lane: str = "live") -> list[tuple]:
+    """Every stock's ({gross, net, est}, return, whether a bucket is unknown) over buckets [k0, k1) (`keep(k)`: the
+    session set's buckets only; `prev_close[i]`: its previous regular close). A read of the market needs each stock for
+    the market, its group and the labels' shares."""
+    out = []
+    for i, s in enumerate(book.stock_sums(k0, k1, keep)):
+        g, n, e = lane_sums(s, lane)
+        out.append(({"gross": g, "net": n, "est": e},
+                    stock_return(book, i, k0, k1, prev_close[i], reg=keep is None), s["unknown"]))
+    return out
+
+
 def group_read(book: TodayBook, g: int, k0: int, k1: int, prev_close, weights, symbols, market_gross: float,
-               keep=None, lane: str = "live") -> dict:
+               keep=None, lane: str = "live", stocks: list | None = None) -> dict:
     """The figures of group g over buckets [k0, k1) (`keep(k)`: the session set's buckets only). `prev_close[i]`,
-    `weights[i]`: each stock's previous regular close and index weight; `symbols[i]`: its symbol."""
+    `weights[i]`: each stock's previous regular close and index weight; `symbols[i]`: its symbol; `stocks`: the
+    window's stock_rows, where the caller has them."""
     t = book.tree
-    gross, net, est = lane_sums(book.window(k0, k1, g, keep), lane)
-    w = {"gross": gross, "net": net, "est": est, "auction": book.window(k0, k1, g, keep)["auction"]}
-    rows = []
-    for i in t.members[g]:
-        g_, n_, e_ = lane_sums(book.stock_window(i, k0, k1, keep), lane)
-        sw = {"gross": g_, "net": n_, "est": e_}
-        r = stock_return(book, i, k0, k1, prev_close[i], reg=keep is None)
-        rows.append((i, sw, r))
-    return figures(t, g, rows, w, weights, symbols, market_gross)
+    sums = book.window(k0, k1, g, keep)
+    gross, net, est = lane_sums(sums, lane)
+    if stocks is None:
+        stocks = stock_rows(book, k0, k1, prev_close, keep, lane)
+    return figures(t, g, [(i, *stocks[i][:2]) for i in t.members[g]],
+                   {"gross": gross, "net": net, "est": est, "auction": sums["auction"]}, weights, symbols, market_gross)
 
 
 def span_group(t, g: int, stock_rows: list, weights, symbols, market_gross: float) -> dict:
