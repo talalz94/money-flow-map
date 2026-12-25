@@ -209,6 +209,22 @@ def test_minutes_are_built_as_alpaca_builds_its_bars():
     assert not t.runs_on(m + 1) and t.newer(0) == {} and t.symbols == []
 
 
+def test_the_view_finds_the_maps_stream_and_the_default_map_leaves_room_for_every_fund(cfg, keys):
+    from moneyflow.engine import Engine
+    from moneyflow.usmarket.host import EngineHost
+    eng, g = Engine(cfg, keys, clock.Clock(fixed=ny_ts(2026, 12, 8, 11, 0))), Guest()
+    host = EngineHost(eng)
+    assert host.lend_stream(F.ETF_SYMBOLS, g) is False          # (the map not started yet: no stream)
+    eng.make_connectors()
+    st = eng.connectors["alpaca"]
+    assert isinstance(st, AlpacaStream) and host.lend_stream(F.ETF_SYMBOLS, g) is True
+    assert st.free.guest is g and st.free.wanted == F.ETF_SYMBOLS
+    own = set(st.subs)
+    assert own and not own & set(F.ETF_SYMBOLS)
+    assert len(own) + len(st.quote_syms & own) + len(F.ETF_SYMBOLS) <= FreeChannels.CHANNELS
+    assert host.lend_stream([], g) is True and st.free.guest is None
+
+
 def _trades(svc, t0, t1, step=5.0):
     """The funds' IEX trades of the synthetic market over [t0, t1), one every `step` seconds, as the stream sends them."""
     n = int(round((t1 - t0) / step))

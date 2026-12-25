@@ -593,7 +593,7 @@ sector funds, below). The dashboard pauses the map's updates while the tab shows
   bucket at a time and re-read twice for late prints; its first call catches today up from 04:00.
   *Live estimate* (while you watch, the regular session's newest minutes): IEX 1-minute bars every minute,
   scaled up by each stock's own IEX share learned from the confirmed bars (shrunk to the market's, itself to
-  2.5%) and by how today runs from it: the last hour's confirmed dollars over what IEX said of them, by sector
+  5.5%) and by how today runs from it: the last hour's confirmed dollars over what IEX said of them, by sector
   (that hour is asked for once when the tab opens), IEX's rising share in the hour before the close allowed for.
   Before the open and after the close there is none: IEX has 0.15% and 0.01% of the dollars then (about 5% in the
   session; 19 sessions), so EXT is confirmed data on either lane. In the first 20 minutes of the session ALL
@@ -603,7 +603,10 @@ sector funds, below). The dashboard pauses the map's updates while the tab shows
   estimated too; each round asks from its last minute on, and a round that failed is asked again. A failed
   request leaves its buckets unknown, never zero. Its error is measured as the screen shows it: each bucket
   the live lane held whole, the market's (and each sector's) estimate against its SIP dollars once they
-  arrive (the status line and `freshness.nowcast_median_err_pct`). The opening and closing crosses are left
+  arrive (the status line and `freshness.nowcast_median_err_pct`). **Its colours hold up:** the net of the newest
+  20 minutes has the side the confirmed data give it later 96% of the time for the market, 93% for a sector, 89% for
+  an industry group and 77 to 89% for a stock (the more it trades, the more often); in 1H, whose last 20 minutes are
+  live, 98%, 95%, 93% and 87 to 92% (3 sessions). The opening and closing crosses are left
   out of what it learns (IEX takes no part in them), and the closing auction's bucket is not estimated:
   **auction pending** until SIP has it (about 16:21; `window.auction_pending`).
 - **Each lane is read against the buckets its data cover.** A window runs to where its lane's data reach
@@ -3009,6 +3012,17 @@ the map's own Alpaca stream while someone watches the live estimate (section 3.1
   0.02 percentage points from the market's (4 funds on 2 sessions). Fresher; the dollars and the net are as rough as before.
 - The trades are laid over a copy of the funds' figures: what is saved and confirmed comes from Alpaca's bars alone.
 - **Tests: 593 pass** (and 1 skipped on a clean copy).
+
+**The US stocks view: how far to trust the live estimate's colours (25 Dec 2026).** Three sessions (16, 18 and 22 Dec) run
+again minute by minute through the view's own live lane, its net set against the confirmed one:
+- The newest 20 minutes: the same side 96% of the time for the market, 93% for the sectors, 89% for the industry groups, and
+  about 10% too large. 1H, its last 20 minutes live: 98, 95 and 93%, and 2 to 4% too large.
+- Tried and left out: a thin stock's bucket, estimated from its first minutes alone, brought up to its five minutes once
+  they are over. Such buckets have 83% of their confirmed net now; they would have 73%.
+- A first run took IEX to have 2.5% of every stock's dollars until it had learned their shares, some minutes later; the 1,500
+  stocks' is 5.1 to 6.2% (28 sessions). It starts from 5.5% now.
+- A test on the map's own object: the view finds its stream, and the map's default symbols leave room for all 18 funds.
+- **Tests: 594 pass** (and 1 skipped on a clean copy).
 
 ---
 

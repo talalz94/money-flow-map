@@ -94,10 +94,10 @@ def price(sym: str, t: float) -> float:
 
 
 def iex_share(sym: str) -> float:
-    """Each synthetic stock's share of its dollars on IEX: 1% to 2.9%; a sector fund's: 4% to 12.5% (as the real ones')."""
+    """Each synthetic stock's share of its dollars on IEX: 3.6% to 7.4%; a sector fund's: 4% to 12.5% (as the real ones')."""
     if sym in ETF_SYMBOLS:
         return 0.04 + 0.005 * ETF_SYMBOLS.index(sym)
-    return 0.01 + 0.001 * (_ix(sym) % 20)
+    return 0.036 + 0.002 * (_ix(sym) % 20)
 
 
 def dollars(sym: str, t: float, step: float) -> float:

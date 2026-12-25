@@ -884,14 +884,15 @@ def test_sector_etf_activity_beside_the_groups(tmp_path, keys, small):
 
 
 def test_a_first_runs_estimates_follow_the_iex_shares_once_learned(tmp_path, keys, small):
-    """A first run just after the open: its first live round knows no share yet (2.5% for every stock, 8% for every
+    """A first run just after the open: its first live round knows no share yet (5.5% for every stock, 8% for every
     fund). Once they are learned the next round estimates all that is not confirmed again, not its newest minutes only."""
     host, svc = make_service(tmp_path, keys, ny_ts(2026, 12, 8, 9, 42) + 30)
     svc.activate("live")
     run_until_ready(svc)
     read = lambda: svc.snapshot("today", "sector", "us:mkt", "reg", "live")                                 # noqa: E731
     d = read()
-    assert abs(d["market"]["rvol"] - 1.0) > 0.1 and d["market"]["est_share"] == 1.0
+    assert max(abs(r["rvol"] - 1.0) for r in d["etf_activity"]["rows"]) > 0.3 and d["market"]["est_share"] == 1.0
+    assert d["market"]["rvol"] == pytest.approx(1.0, abs=0.1)        # (the market's: its start value is about right)
     host.t += 60                                             # (its newest minutes: 09:41 and 09:42, one bucket of three)
     svc.activate("live")
     run_until_ready(svc)

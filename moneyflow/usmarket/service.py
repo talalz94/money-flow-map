@@ -42,7 +42,8 @@ HOUR_BUCKETS = 12                       # the live estimate follows today's own 
 # ...and IEX's share rises into the close: its last 15 minutes, the 15 before them, the half hour before those, over the
 # two hours before that (medians of 28 sessions, two of them early closes)
 CLOSE_SHARE = ((3, 1.24), (6, 1.15), (12, 1.06))
-IEX_PRIOR = 0.025                       # IEX's share of US dollars traded: the prior a stock's own share shrinks to
+IEX_PRIOR = 0.055                       # IEX's share of the 1,500 stocks' regular dollars (5.1 to 6.2% by the day, 28
+                                        # sessions, Nov-Dec 2026): what is known before any stock's own is learned
 HOT_S = 600.0                           # the live lane runs while someone asked for it in the last 10 minutes
 CONFIRMED_LAG_S = 16 * 60 + 20          # a bucket is asked for 16 min 20 s after it ends (the SIP embargo: 15 min)
 BACKFILL_RETRY_S = 120.0                # a history session that failed: the task starts again 2 minutes later
@@ -1491,12 +1492,12 @@ class UsMarketService:
         return max(self.next_live, first + 65)
 
     def iex_market(self) -> float:
-        """The market's IEX share: its matched dollars shrunk toward the 2.5% prior."""
+        """The market's IEX share: its matched dollars shrunk toward the prior."""
         kappa_m = 1e9
         return (sum(self.iex_a) + kappa_m * IEX_PRIOR) / (sum(self.iex_b) + kappa_m)
 
     def iex_share(self, i: int, s_mkt: float | None = None) -> float:
-        """A stock's IEX share: its matched dollars shrunk toward the market's (itself toward the 2.5% prior),
+        """A stock's IEX share: its matched dollars shrunk toward the market's (itself toward the prior),
         clamped to [0.3%, 20%]. `s_mkt`: the market's, worked out once for a round (summed for each stock, a live
         round took 77 ms at 1,500 stocks)."""
         s_mkt = self.iex_market() if s_mkt is None else s_mkt
